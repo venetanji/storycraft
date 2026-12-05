@@ -1,0 +1,105 @@
+# Dedicated Studio Login
+
+`scripts/studio-bootstrap.mjs` initializes API Anything's local encrypted session
+from the dedicated Chrome window after the user completes Discord login. It
+reuses the pinned session store and Storycraft's existing Studio transport.
+It does not submit a generation or change the app's generation/recovery code.
+
+Install the locked dependencies and credential-free request templates first:
+
+```sh
+npm ci --ignore-scripts
+npm run studio:catalog
+```
+
+Use the existing dedicated browser if it is already running. For a fresh Linux
+desktop, start a separate Chrome profile; substitute the installed Chrome
+executable if its name differs:
+
+```sh
+umask 077
+mkdir -p "$HOME/.api-anything/profile" "$HOME/.local/state/storycraft"
+google-chrome-stable \
+  --user-data-dir="$HOME/.api-anything/profile" \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port=9226 \
+  --no-first-run --no-default-browser-check \
+  https://bfl-studio.preview.bfl.ai/
+```
+
+Complete login in that window. Record the dedicated connection locally, keeping
+an existing record and its additional metadata intact:
+
+```sh
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+p = Path.home() / '.local/state/storycraft/bfl-browser.json'
+if not p.exists():
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump({'profile_root': str(Path.home() / '.api-anything/profile'),
+                   'profile': 'Default',
+                   'authorized_site': 'bfl-studio.preview.bfl.ai',
+                   'cdp_url': 'http://127.0.0.1:9226'}, f)
+        f.write('\n')
+PY
+node scripts/studio-bootstrap.mjs --check
+```
+
+The check confirms that CDP belongs to the current Linux user's browser process
+with the recorded profile root, Default profile and debugging port before
+reading cookies. It reads only the exact Studio host's secure, HTTP-only
+access/refresh cookies and verifies admitted library write access. It reports
+role/mode/counts, without printing account IDs or credentials. `--check` does
+not read or write the sealed session file.
+
+Initialize the local jar after a fresh intentional login:
+
+```sh
+node scripts/studio-bootstrap.mjs
+cargo run --locked -- --check-bfl
+```
+
+API Anything normally seals its jar with the user's OS key store. On a headless
+host with a locked/unavailable desktop keyring, its supported `API_ANYTHING_KEY`
+option can seal the jar with a machine-local secret. Choose this before the
+first session is sealed and retain the same key for the CLI and running app.
+Existing sealed files require their original key. This example creates a new
+private key file only when one does not already exist, without printing it:
+
+```sh
+python3 - <<'PY'
+import os, secrets
+from pathlib import Path
+p = Path.home() / '.local/state/storycraft/studio-session.env'
+if not p.exists():
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write('API_ANYTHING_KEY=' + secrets.token_urlsafe(48) + '\n')
+PY
+set -a
+. "$HOME/.local/state/storycraft/studio-session.env"
+set +a
+node scripts/studio-bootstrap.mjs
+cargo run --locked -- --check-bfl
+cargo run --locked
+```
+
+A supervisor can read that same private environment file for the app process.
+Keep it, the browser record/profile and API Anything's sealed data outside Git.
+The bootstrap merges the selected host's cookies under the SDK session lock,
+preserves other session fields, and records the existing
+`storycraft:dedicated-chrome` import marker. Subsequent generation uses the
+app's existing refresh and receipt/recovery lifecycle. Re-import only after an
+intentional browser login, with active generation finished; normal requests
+should keep using the sealed session's refresh lifecycle.
+
+This helper supports a same-host Linux browser with readable `/proc` metadata.
+A browser in another process namespace or an ambiguous CDP context fails before
+cookie access. It neither migrates browser data nor changes another service.
+
+Verification: seven offline tests cover wrong endpoints/profiles/owners,
+exact-host filtering, failed admission, state preservation and check-only
+behavior. Thor also passes the live check against its dedicated signed-in
+browser. API Anything remains 0.6.1 with the existing npm lock; no dependency
+version, model setting, license notice or generation endpoint changes here.
