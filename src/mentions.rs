@@ -245,7 +245,8 @@ impl App {
         let previous = ui
             .ctx()
             .data_mut(|data| data.get_temp::<Suggestions>(popup_id));
-        let focused = ui.ctx().memory(|memory| memory.has_focus(editor_id));
+        let focused =
+            !self.ui.settings_open && ui.ctx().memory(|memory| memory.has_focus(editor_id));
         let (accept, escape, move_down, move_up) = if previous.is_some() && focused {
             ui.input_mut(|input| {
                 (
@@ -266,7 +267,7 @@ impl App {
                 .pointer_hover_pos()
                 .is_some_and(|point| state.rect.contains(point))
         });
-        if escape || !(output.response.has_focus() || over_suggestions) {
+        if self.ui.settings_open || escape || !(output.response.has_focus() || over_suggestions) {
             if escape {
                 output.response.surrender_focus();
             }

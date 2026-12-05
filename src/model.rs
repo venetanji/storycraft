@@ -209,6 +209,8 @@ pub struct Shot {
     pub anchor_asset: Option<String>,
     #[serde(default)]
     pub video_asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_assets: Vec<String>,
     #[serde(default)]
     pub use_anchor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,6 +412,14 @@ impl Project {
             }
             if s.prompt_ids.iter().any(|p| !prompts.contains(p.as_str())) {
                 anyhow::bail!("Shot {} has missing prompt history", s.title);
+            }
+            if s.output_assets.iter().any(|id| {
+                !self
+                    .assets
+                    .iter()
+                    .any(|asset| &asset.id == id && matches!(asset.kind, Kind::Image | Kind::Video))
+            }) {
+                anyhow::bail!("Shot {} has missing or invalid output history", s.title);
             }
         }
         for scene in &self.scenes {

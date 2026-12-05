@@ -78,6 +78,21 @@ blocks Full/Max requests that would silently omit them. Eight appearance referen
 include an optional shot anchor. Appearance conditioning does not pin a first frame;
 Studio's current start-frame workflow excludes other appearance references.
 
+## Shot workspace
+
+Generations lists the shot's images and video takes, including previous downloaded
+outputs. Click a thumbnail to preview it without changing the selected anchor, video
+or source trim. **Use as anchor** or **Use as shot video** explicitly selects that take;
+choosing a different video clears the old take's trim. Imported and retimed takes
+remain associated with their shot across saving and JSON export through the optional
+`output_assets` ID list. Older project files need no migration.
+
+Project settings opens a right drawer over the current workspace. Close it with its
+close button, Escape or the backdrop. The drawer blocks background editing and leaves
+the current shot in place. Ctrl+I toggles the inspector. Long generation validation
+messages open under **Review required inputs**, keeping Generate visible on short
+screens. Image and Video tabs retain their separate prompts.
+
 ## MCP and automation
 
 The app owns `$STORYCRAFT_DATA_DIR/storycraft.sock`. The MCP adapter uses the same

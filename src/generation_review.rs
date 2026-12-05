@@ -2,7 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn generation_review(&mut self, ctx: &egui::Context) {
-        if !self.confirm {
+        if !self.confirm || self.ui.settings_open {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

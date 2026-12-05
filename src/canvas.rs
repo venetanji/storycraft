@@ -415,10 +415,11 @@ impl App {
                 }
             }
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.ui.settings_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.link_from = None;
         }
-        if !ui.ctx().wants_keyboard_input()
+        if !self.ui.settings_open
+            && !ui.ctx().wants_keyboard_input()
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
             if let Some((from, to)) = self.selected_edge.take() {
@@ -442,7 +443,11 @@ impl App {
             }
             x += step;
         }
-        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let pointer = if self.ui.settings_open {
+            None
+        } else {
+            ui.input(|i| i.pointer.hover_pos())
+        };
         for (from, to) in self.p().edges.clone() {
             let nodes = &visible_nodes;
             let Some(a) = nodes.iter().find(|n| n.id == from) else {
@@ -771,7 +776,8 @@ impl App {
                 if !input && (pin.clicked() || pin.drag_started()) {
                     self.link_from = Some(node.id.clone());
                 }
-                if input
+                if !self.ui.settings_open
+                    && input
                     && compatible
                     && (pin.clicked()
                         || (pin.contains_pointer() && ui.input(|i| i.pointer.primary_released())))
@@ -862,6 +868,93 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drawer_fixture() -> (tempfile::TempDir, egui::Context, App) {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut project = Project::new("Drawer keyboard isolation");
+        let from = project.add_node(Kind::Image);
+        let to = project.add_node(Kind::Video);
+        assert!(project.connect(&from, &to));
+        let workspace = Workspace {
+            projects: vec![project],
+            active: 0,
+            ..Default::default()
+        };
+        let store = store::Store::open(&directory.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, directory.path().into(), store, workspace);
+        app.page = Page::Canvas;
+        app.design.view = design_library::DesignView::Project;
+        app.selected_edge = Some((from.clone(), to));
+        app.link_from = Some(from);
+        (directory, ctx, app)
+    }
+
+    fn canvas_frame(app: &mut App, ctx: &egui::Context, key: Option<egui::Key>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.))),
+            focused: true,
+            ..Default::default()
+        };
+        if let Some(key) = key {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+            app.settings_drawer(ctx);
+        });
+    }
+
+    #[test]
+    fn settings_drawer_blocks_destructive_canvas_keys() {
+        let (_directory, ctx, mut app) = drawer_fixture();
+        app.ui.settings_open = true;
+        canvas_frame(&mut app, &ctx, None);
+        canvas_frame(&mut app, &ctx, Some(egui::Key::Delete));
+        assert_eq!(
+            app.p().edges.len(),
+            1,
+            "Delete must not edit the graph behind settings"
+        );
+        app.ui.settings_open = false;
+        canvas_frame(&mut app, &ctx, Some(egui::Key::Delete));
+        assert!(
+            app.p().edges.is_empty(),
+            "The canvas shortcut must still work after closing settings"
+        );
+    }
+
+    #[test]
+    fn escape_closes_settings_without_cancelling_the_canvas_connection() {
+        let (_directory, ctx, mut app) = drawer_fixture();
+        app.ui.settings_open = true;
+        canvas_frame(&mut app, &ctx, None);
+        canvas_frame(&mut app, &ctx, Some(egui::Key::Escape));
+        assert!(!app.ui.settings_open);
+        assert!(
+            app.link_from.is_some(),
+            "Settings owns Escape while the drawer is open"
+        );
+    }
+
+    #[test]
+    fn settings_navigation_retains_the_current_workspace() {
+        let (_directory, _ctx, mut app) = drawer_fixture();
+        app.control_command("ui.navigate", serde_json::json!({"page":"settings"}))
+            .unwrap();
+        assert!(matches!(app.page, Page::Canvas));
+        assert!(app.ui.settings_open);
+        app.control_command("ui.navigate", serde_json::json!({"page":"storyboard"}))
+            .unwrap();
+        assert!(matches!(app.page, Page::Storyboard));
+        assert!(!app.ui.settings_open);
+    }
 
     #[test]
     fn concept_ports_accept_only_existing_shot_inputs() {

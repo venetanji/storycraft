@@ -570,6 +570,7 @@ fn clone_project(
         shot.asset = None;
         shot.anchor_asset = None;
         shot.video_asset = None;
+        shot.output_assets.clear();
         shot.use_anchor = false;
         shot.edit = None;
         shot.continuity = None;
@@ -685,7 +686,7 @@ impl App {
     }
     pub(super) fn control_command(&mut self, method: &str, params: Value) -> Result<Value, String> {
         if method == "ui.navigate" {
-            self.page = match params["page"].as_str().unwrap_or("storyboard") {
+            let page = match params["page"].as_str().unwrap_or("storyboard") {
                 "storyboard" => Page::Storyboard,
                 "canvas" => Page::Canvas,
                 "sequencer" => Page::Sequencer,
@@ -693,6 +694,10 @@ impl App {
                 "library" => Page::Library,
                 _ => return Err("Unknown Storycraft page".into()),
             };
+            self.ui.settings_open = page == Page::Settings;
+            if page != Page::Settings {
+                self.page = page;
+            }
             if let Some(concept) = params["concept_id"].as_str() {
                 if !self
                     .p()
@@ -1414,6 +1419,12 @@ fn mutate_document(
         }
         "shots.update" => {
             let key = string(params, "shot_id")?;
+            if ["asset_id", "anchor_asset_id", "video_asset_id"]
+                .iter()
+                .any(|field| params.get(field).is_some())
+            {
+                p.remember_shot_outputs(&key);
+            }
             let shot = p
                 .shots
                 .iter_mut()
@@ -1577,6 +1588,53 @@ fn import_asset(project: &mut Project, params: &Value, root: &Path) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_slot_changes_retain_imported_outputs_and_template_clones_clear_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::default();
+        let project = &mut workspace.projects[0];
+        project.scenes.push(Scene {
+            id: "scene".into(),
+            ..Default::default()
+        });
+        for id in ["old", "new"] {
+            project.assets.push(Asset {
+                id: id.into(),
+                kind: Kind::Image,
+                ..Default::default()
+            });
+        }
+        project.shots.push(Shot {
+            id: "shot".into(),
+            scene: "scene".into(),
+            duration: 5.,
+            asset: Some("old".into()),
+            anchor_asset: Some("old".into()),
+            ..Default::default()
+        });
+        let project_id = project.id.clone();
+        mutate_document(
+            &mut workspace,
+            "shots.update",
+            &json!({
+                "project_id":project_id, "shot_id":"shot", "anchor_asset_id":"new", "asset_id":"new"
+            }),
+            dir.path(),
+        )
+        .unwrap();
+        let project = &workspace.projects[0];
+        assert!(project.shots[0].output_assets.contains(&"old".to_owned()));
+        assert_eq!(project.shots[0].anchor_asset.as_deref(), Some("new"));
+        assert!(project
+            .shot_outputs("shot")
+            .iter()
+            .any(|asset| asset.id == "old"));
+        let (clone, _) = clone_project(project, "Prompt template", false, false).unwrap();
+        assert!(clone.assets.is_empty());
+        assert!(clone.shots[0].output_assets.is_empty());
+        assert!(clone.validate().is_ok());
+    }
 
     #[test]
     fn portable_import_accepts_workspace_sources_and_refuses_outside_files() {

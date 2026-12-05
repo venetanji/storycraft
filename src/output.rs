@@ -1,6 +1,145 @@
 use crate::model::*;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 impl Project {
+    pub fn remember_shot_outputs(&mut self, shot_id: &str) {
+        let Some(shot) = self.shots.iter_mut().find(|shot| shot.id == shot_id) else {
+            return;
+        };
+        let selected = [
+            shot.asset.clone(),
+            shot.anchor_asset.clone(),
+            shot.video_asset.clone(),
+        ];
+        let mut seen: HashSet<_> = shot.output_assets.iter().cloned().collect();
+        for id in selected.into_iter().flatten() {
+            if self
+                .assets
+                .iter()
+                .any(|asset| asset.id == id && matches!(asset.kind, Kind::Image | Kind::Video))
+                && seen.insert(id.clone())
+            {
+                shot.output_assets.push(id);
+            }
+        }
+    }
+
+    pub fn shot_outputs(&self, shot_id: &str) -> Vec<&Asset> {
+        let Some(shot) = self.shots.iter().find(|shot| shot.id == shot_id) else {
+            return Vec::new();
+        };
+        let mut job_owners: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let mut explicit = HashSet::new();
+        for asset in &self.assets {
+            let selected = match asset.kind {
+                Kind::Image => shot.anchor_asset.as_deref() == Some(asset.id.as_str()),
+                Kind::Video => shot.video_asset.as_deref() == Some(asset.id.as_str()),
+                _ => continue,
+            } || shot.asset.as_deref() == Some(asset.id.as_str())
+                || shot.output_assets.contains(&asset.id);
+            if selected {
+                explicit.insert(asset.id.as_str());
+            }
+        }
+        for job in self
+            .jobs
+            .iter()
+            .filter(|job| job.downloaded && job.status == "completed")
+        {
+            let Some(shot) = job
+                .shot
+                .as_deref()
+                .filter(|id| self.shots.iter().any(|shot| shot.id == *id))
+            else {
+                continue;
+            };
+            let stem = match job.backend {
+                Backend::Easel => &job.id,
+                Backend::BflStudio => &job.submission_id,
+            };
+            let extensions: &[&str] = match (job.backend, &job.kind) {
+                (Backend::Easel, Kind::Image) => &["png"],
+                (Backend::BflStudio, Kind::Image) => &["png", "jpg", "webp"],
+                (_, Kind::Video) => &["mp4"],
+                _ => continue,
+            };
+            if stem.is_empty() {
+                continue;
+            }
+            // Match the actual downloader contract, never names or remote IDs.
+            let mut candidates = self.assets.iter().filter(|asset| {
+                let path = Path::new(&asset.path);
+                asset.kind == job.kind
+                    && asset.backend == job.backend
+                    && asset.origin == job.base
+                    && path.file_stem().and_then(|value| value.to_str()) == Some(stem.as_str())
+                    && path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .is_some_and(|extension| extensions.contains(&extension))
+            });
+            if let Some(asset) = candidates.next().filter(|_| candidates.next().is_none()) {
+                job_owners.entry(&asset.id).or_default().insert(shot);
+            }
+        }
+        // Sharing an explicit selection does not change a take's generating-job provenance.
+        self.assets
+            .iter()
+            .filter(|asset| {
+                explicit.contains(asset.id.as_str())
+                    || job_owners
+                        .get(asset.id.as_str())
+                        .is_some_and(|shots| shots.len() == 1 && shots.contains(shot_id))
+            })
+            .collect()
+    }
+
+    pub fn select_shot_output(&mut self, shot_id: &str, asset_id: &str) -> Result<(), String> {
+        let index = self
+            .shots
+            .iter()
+            .position(|shot| shot.id == shot_id)
+            .ok_or("Shot not found")?;
+        let kind = self
+            .shot_outputs(shot_id)
+            .into_iter()
+            .find(|asset| asset.id == asset_id)
+            .map(|asset| asset.kind.clone())
+            .ok_or("Select an image or video output associated with this shot")?;
+        let shot = &self.shots[index];
+        let same_video = shot.video_asset.as_deref().or_else(|| {
+            shot.asset.as_deref().filter(|id| {
+                self.assets
+                    .iter()
+                    .any(|asset| asset.id == *id && asset.kind == Kind::Video)
+            })
+        }) == Some(asset_id);
+        self.remember_shot_outputs(shot_id);
+        let shot = &mut self.shots[index];
+        match kind {
+            Kind::Image => {
+                shot.anchor_asset = Some(asset_id.into());
+                shot.asset = Some(asset_id.into());
+                shot.use_anchor = true;
+            }
+            Kind::Video => {
+                if !same_video {
+                    shot.edit = None;
+                }
+                shot.video_asset = Some(asset_id.into());
+                if shot.anchor_asset.is_none() {
+                    shot.asset = Some(asset_id.into());
+                }
+            }
+            _ => return Err("Only image and video outputs can be selected".into()),
+        }
+        self.remember_shot_outputs(shot_id);
+        Ok(())
+    }
+
     pub fn normalize_shot_outputs(&mut self) {
         for shot in &mut self.shots {
             if shot.anchor_prompt.is_empty() {
@@ -88,6 +227,13 @@ impl Project {
         {
             node.asset = Some(key.clone());
         }
+        if let Some(shot_id) = job
+            .shot
+            .as_deref()
+            .filter(|_| matches!(job.kind, Kind::Image | Kind::Video))
+        {
+            self.remember_shot_outputs(shot_id);
+        }
         if let Some(shot) = self
             .shots
             .iter_mut()
@@ -110,6 +256,13 @@ impl Project {
                 }
                 _ => {}
             }
+        }
+        if let Some(shot_id) = job
+            .shot
+            .as_deref()
+            .filter(|_| matches!(job.kind, Kind::Image | Kind::Video))
+        {
+            self.remember_shot_outputs(shot_id);
         }
         key
     }
@@ -147,6 +300,596 @@ mod tests {
             ..Default::default()
         });
         project
+    }
+
+    fn review_project() -> Project {
+        let mut project = trimmed_project();
+        project.assets[0].backend = Backend::BflStudio;
+        project.assets[0].origin = "https://bfl-studio.preview.bfl.ai".into();
+        for (asset_id, submission, kind) in [
+            ("earlier", "earlier-submission", Kind::Video),
+            ("anchor", "anchor-submission", Kind::Image),
+        ] {
+            project.assets.push(Asset {
+                id: asset_id.into(),
+                path: format!(
+                    "/workspace/assets/{submission}.{}",
+                    if kind == Kind::Image { "jpg" } else { "mp4" }
+                ),
+                kind: kind.clone(),
+                backend: Backend::BflStudio,
+                origin: "https://bfl-studio.preview.bfl.ai".into(),
+                ..Default::default()
+            });
+            let mut downloaded = job("shot", kind);
+            downloaded.id = format!("native-{asset_id}");
+            downloaded.submission_id = submission.into();
+            downloaded.downloaded = true;
+            project.jobs.push(downloaded);
+        }
+        let mut current = job("shot", Kind::Video);
+        current.submission_id = "current".into();
+        current.downloaded = true;
+        project.jobs.push(current);
+        project
+    }
+
+    #[test]
+    fn shot_outputs_keep_asset_order_and_deduplicate_selected_downloaded_takes() {
+        let mut project = review_project();
+        project.shots[0].anchor_asset = Some("anchor".into());
+        project.shots[0].asset = Some("legacy-image".into());
+        project.assets.push(Asset {
+            id: "legacy-image".into(),
+            path: "/imported/legacy.png".into(),
+            kind: Kind::Image,
+            ..Default::default()
+        });
+        let ids: Vec<_> = project
+            .shot_outputs("shot")
+            .into_iter()
+            .map(|asset| asset.id.as_str())
+            .collect();
+        assert_eq!(ids, ["current", "earlier", "anchor", "legacy-image"]);
+        assert!(project.shot_outputs("missing-shot").is_empty());
+    }
+
+    #[test]
+    fn shot_outputs_require_exact_download_contract_and_never_guess_from_names_or_remote_ids() {
+        let mut project = review_project();
+        let mut easel = job("shot", Kind::Image);
+        easel.id = "easel-job".into();
+        easel.submission_id = "unused-submission".into();
+        easel.backend = Backend::Easel;
+        easel.base = "http://easel.local".into();
+        easel.downloaded = true;
+        project.jobs.push(easel);
+        for (asset_id, filename, backend, origin, kind) in [
+            (
+                "easel",
+                "easel-job.png",
+                Backend::Easel,
+                "http://easel.local",
+                Kind::Image,
+            ),
+            (
+                "wrong-stem",
+                "copy-anchor-submission.jpg",
+                Backend::BflStudio,
+                "https://bfl-studio.preview.bfl.ai",
+                Kind::Image,
+            ),
+            (
+                "wrong-extension",
+                "anchor-submission.gif",
+                Backend::BflStudio,
+                "https://bfl-studio.preview.bfl.ai",
+                Kind::Image,
+            ),
+            (
+                "wrong-backend",
+                "anchor-submission.jpg",
+                Backend::Easel,
+                "https://bfl-studio.preview.bfl.ai",
+                Kind::Image,
+            ),
+            (
+                "wrong-origin",
+                "anchor-submission.jpg",
+                Backend::BflStudio,
+                "https://other.example",
+                Kind::Image,
+            ),
+            (
+                "wrong-kind",
+                "anchor-submission.jpg",
+                Backend::BflStudio,
+                "https://bfl-studio.preview.bfl.ai",
+                Kind::Video,
+            ),
+            (
+                "not-output",
+                "unrelated.png",
+                Backend::BflStudio,
+                "https://bfl-studio.preview.bfl.ai",
+                Kind::Image,
+            ),
+        ] {
+            project.assets.push(Asset {
+                id: asset_id.into(),
+                name: "shot / Anchor".into(),
+                path: format!("/workspace/assets/{filename}"),
+                kind,
+                backend,
+                origin: origin.into(),
+                remote_asset_id: Some("same-remote-id".into()),
+                ..Default::default()
+            });
+        }
+        let mut pending = job("shot", Kind::Image);
+        pending.submission_id = "unrelated".into();
+        project.jobs.push(pending);
+        assert_eq!(
+            project
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "earlier", "anchor", "easel"]
+        );
+    }
+
+    #[test]
+    fn shot_outputs_exclude_ambiguous_inference_without_hiding_explicit_slots() {
+        let mut project = review_project();
+        project.shots.push(Shot {
+            id: "other".into(),
+            video_asset: Some("earlier".into()),
+            ..Default::default()
+        });
+        let mut another = job("other", Kind::Video);
+        another.submission_id = "current".into();
+        another.downloaded = true;
+        project.jobs.push(another);
+        let mut duplicate = project.assets[2].clone();
+        duplicate.id = "duplicate-anchor".into();
+        duplicate.path = "/other-workspace/assets/anchor-submission.jpg".into();
+        project.assets.push(duplicate);
+        assert_eq!(
+            project
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "earlier"]
+        );
+        assert_eq!(
+            project
+                .shot_outputs("other")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["earlier"]
+        );
+    }
+
+    #[test]
+    fn a_historical_take_remains_with_its_generating_shot_when_another_shot_selects_it() {
+        let mut project = review_project();
+        project.shots.push(Shot {
+            id: "other".into(),
+            asset: Some("earlier".into()),
+            video_asset: Some("earlier".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            project
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "earlier", "anchor"]
+        );
+        assert_eq!(
+            project
+                .shot_outputs("other")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["earlier"]
+        );
+        let other = serde_json::to_value(&project.shots[1]).unwrap();
+        project.select_shot_output("shot", "earlier").unwrap();
+        assert_eq!(project.shots[0].video_asset.as_deref(), Some("earlier"));
+        assert!(project.shots[0].edit.is_none());
+        assert_eq!(serde_json::to_value(&project.shots[1]).unwrap(), other);
+    }
+
+    #[test]
+    fn conflicting_downloaded_job_owners_exclude_inference_but_keep_explicit_membership() {
+        let mut project = review_project();
+        project.shots.push(Shot {
+            id: "other".into(),
+            ..Default::default()
+        });
+        project.shots.push(Shot {
+            id: "explicit".into(),
+            video_asset: Some("earlier".into()),
+            ..Default::default()
+        });
+        let mut conflicting = job("other", Kind::Video);
+        conflicting.submission_id = "earlier-submission".into();
+        conflicting.downloaded = true;
+        project.jobs.push(conflicting);
+        assert_eq!(
+            project
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "anchor"]
+        );
+        assert!(project.shot_outputs("other").is_empty());
+        assert_eq!(
+            project
+                .shot_outputs("explicit")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["earlier"]
+        );
+        let before = serde_json::to_value(&project).unwrap();
+        assert!(project.select_shot_output("shot", "earlier").is_err());
+        assert_eq!(serde_json::to_value(&project).unwrap(), before);
+    }
+
+    #[test]
+    fn explicitly_shared_selected_unit_keeps_each_shots_video_anchor_and_trim() {
+        let mut project = review_project();
+        project.shots[0].unit = "shared-unit".into();
+        project.shots[0].anchor_asset = Some("anchor".into());
+        project.shots[0].asset = Some("anchor".into());
+        let mut shared = project.shots[0].clone();
+        shared.id = "shared-shot".into();
+        project.shots.push(shared);
+        assert_eq!(
+            project
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "earlier", "anchor"]
+        );
+        assert_eq!(
+            project
+                .shot_outputs("shared-shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "anchor"]
+        );
+        let before = serde_json::to_value(&project).unwrap();
+        project.select_shot_output("shot", "current").unwrap();
+        project
+            .select_shot_output("shared-shot", "current")
+            .unwrap();
+        let mut expected = before;
+        expected["shots"][0]["output_assets"] = serde_json::json!(["anchor", "current"]);
+        expected["shots"][1]["output_assets"] = serde_json::json!(["anchor", "current"]);
+        assert_eq!(serde_json::to_value(&project).unwrap(), expected);
+    }
+
+    #[test]
+    fn failed_or_undownloaded_jobs_do_not_claim_unselected_assets() {
+        let mut project = review_project();
+        for (submission, status, downloaded) in [
+            ("failed-output", "failed", true),
+            ("pending-output", "completed", false),
+        ] {
+            let mut candidate = job("shot", Kind::Image);
+            candidate.submission_id = submission.into();
+            candidate.status = status.into();
+            candidate.downloaded = downloaded;
+            project.jobs.push(candidate);
+            project.assets.push(Asset {
+                id: submission.into(),
+                path: format!("/workspace/assets/{submission}.png"),
+                kind: Kind::Image,
+                backend: Backend::BflStudio,
+                origin: "https://bfl-studio.preview.bfl.ai".into(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            project
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "earlier", "anchor"]
+        );
+    }
+
+    #[test]
+    fn reselecting_the_same_video_preserves_trim_and_records_history_once() {
+        let mut project = review_project();
+        let before = serde_json::to_value(&project).unwrap();
+        project.select_shot_output("shot", "current").unwrap();
+        project.select_shot_output("shot", "current").unwrap();
+        let mut expected = before;
+        expected["shots"][0]["output_assets"] = serde_json::json!(["current"]);
+        assert_eq!(serde_json::to_value(&project).unwrap(), expected);
+    }
+
+    #[test]
+    fn explicitly_selecting_an_earlier_video_clears_trim_and_preserves_other_provenance() {
+        let mut project = review_project();
+        project.shots[0].anchor_asset = Some("anchor".into());
+        project.shots[0].asset = Some("anchor".into());
+        project.shots[0].description = "Keep the authored action.".into();
+        project.shots[0].prompt_ids = vec!["saved-prompt".into()];
+        let before = serde_json::to_value(&project).unwrap();
+        project.select_shot_output("shot", "earlier").unwrap();
+        let mut expected = before;
+        expected["shots"][0]["video_asset"] = serde_json::json!("earlier");
+        expected["shots"][0].as_object_mut().unwrap().remove("edit");
+        expected["shots"][0]["output_assets"] = serde_json::json!(["anchor", "current", "earlier"]);
+        assert_eq!(serde_json::to_value(&project).unwrap(), expected);
+    }
+
+    #[test]
+    fn explicitly_selecting_an_image_keeps_video_trim_and_records_history() {
+        let mut project = review_project();
+        let before = serde_json::to_value(&project).unwrap();
+        project.select_shot_output("shot", "anchor").unwrap();
+        let mut expected = before;
+        expected["shots"][0]["anchor_asset"] = serde_json::json!("anchor");
+        expected["shots"][0]["asset"] = serde_json::json!("anchor");
+        expected["shots"][0]["use_anchor"] = serde_json::json!(true);
+        expected["shots"][0]["output_assets"] = serde_json::json!(["current", "anchor"]);
+        assert_eq!(serde_json::to_value(&project).unwrap(), expected);
+    }
+
+    #[test]
+    fn selecting_unowned_missing_or_nonvisual_assets_never_mutates_the_project() {
+        let mut project = review_project();
+        project.shots.push(Shot {
+            id: "other".into(),
+            asset: Some("other-image".into()),
+            ..Default::default()
+        });
+        project.assets.push(Asset {
+            id: "other-image".into(),
+            kind: Kind::Image,
+            ..Default::default()
+        });
+        project.assets.push(Asset {
+            id: "audio".into(),
+            kind: Kind::Audio,
+            ..Default::default()
+        });
+        project.shots[0].anchor_asset = Some("audio".into());
+        let before = serde_json::to_value(&project).unwrap();
+        for (shot, asset) in [
+            ("shot", "other-image"),
+            ("shot", "audio"),
+            ("shot", "missing"),
+            ("missing", "current"),
+        ] {
+            assert!(project.select_shot_output(shot, asset).is_err());
+            assert_eq!(serde_json::to_value(&project).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn detached_download_is_reviewable_and_requires_explicit_selection() {
+        let mut project = review_project();
+        let before_shot = serde_json::to_value(&project.shots[0]).unwrap();
+        let mut late = job("shot", Kind::Video);
+        late.submission_id = "late-submission".into();
+        late.detached_reason = Some("A newer take is already selected.".into());
+        project.jobs.push(late.clone());
+        let asset_id = project.accept_output(&late, "/workspace/assets/late-submission.mp4", None);
+        assert_eq!(
+            serde_json::to_value(&project.shots[0]).unwrap(),
+            before_shot
+        );
+        assert_eq!(project.shot_outputs("shot").last().unwrap().id, asset_id);
+        project.select_shot_output("shot", &asset_id).unwrap();
+        assert_eq!(
+            project.shots[0].video_asset.as_deref(),
+            Some(asset_id.as_str())
+        );
+        assert!(project.shots[0].edit.is_none());
+        assert!(project.jobs.last().unwrap().detached_reason.is_some());
+    }
+
+    #[test]
+    fn selecting_video_without_an_anchor_updates_the_legacy_slot() {
+        let mut project = review_project();
+        project.select_shot_output("shot", "earlier").unwrap();
+        assert_eq!(project.shots[0].asset.as_deref(), Some("earlier"));
+        assert_eq!(project.shots[0].video_asset.as_deref(), Some("earlier"));
+        assert!(project.shots[0].anchor_asset.is_none());
+        assert!(!project.shots[0].use_anchor);
+    }
+
+    #[test]
+    fn imported_retimed_video_history_survives_switching_and_project_reload() {
+        let mut project = review_project();
+        project.assets[0].path = "/editor/retimed-import.mp4".into();
+        project.shots[0].description = "Original shot description".into();
+        project.shots[0].anchor_prompt = "Original anchor prompt".into();
+        let before = serde_json::to_value(&project).unwrap();
+        project.select_shot_output("shot", "earlier").unwrap();
+        let serialized = serde_json::to_value(&project).unwrap();
+        assert_eq!(
+            serialized["shots"][0]["output_assets"],
+            serde_json::json!(["current", "earlier"])
+        );
+        let mut reloaded: Project = serde_json::from_value(serialized).unwrap();
+        reloaded.validate().unwrap();
+        assert_eq!(
+            reloaded
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "earlier", "anchor"]
+        );
+        reloaded.select_shot_output("shot", "current").unwrap();
+        reloaded.select_shot_output("shot", "current").unwrap();
+        let after = serde_json::to_value(&reloaded).unwrap();
+        assert_eq!(
+            after["shots"][0]["output_assets"],
+            serde_json::json!(["current", "earlier"])
+        );
+        assert_eq!(after["shots"][0]["video_asset"], "current");
+        assert_eq!(
+            after["shots"][0]["description"],
+            before["shots"][0]["description"]
+        );
+        assert_eq!(
+            after["shots"][0]["anchor_prompt"],
+            before["shots"][0]["anchor_prompt"]
+        );
+        for field in ["assets", "jobs", "prompts"] {
+            assert_eq!(after[field], before[field]);
+        }
+    }
+
+    #[test]
+    fn publishing_a_take_retains_the_prior_imported_anchor_and_video() {
+        let mut project = trimmed_project();
+        project.assets.push(Asset {
+            id: "imported-anchor".into(),
+            path: "/editor/anchor.png".into(),
+            kind: Kind::Image,
+            ..Default::default()
+        });
+        project.shots[0].asset = Some("imported-anchor".into());
+        project.shots[0].anchor_asset = Some("imported-anchor".into());
+        project.shots[0].use_anchor = true;
+        let generated = job("shot", Kind::Video);
+        let chosen = project.accept_output(&generated, "/workspace/assets/new-output.mp4", None);
+        let saved = serde_json::to_value(&project).unwrap();
+        assert_eq!(
+            saved["shots"][0]["output_assets"],
+            serde_json::json!(["imported-anchor", "current", chosen])
+        );
+        let loaded: Project = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            loaded
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "imported-anchor", chosen.as_str()]
+        );
+        assert_eq!(
+            loaded.shots[0].video_asset.as_deref(),
+            Some(chosen.as_str())
+        );
+        assert!(loaded.shots[0].edit.is_none());
+    }
+
+    #[test]
+    fn saved_output_history_has_shared_explicit_membership_without_job_inference() {
+        let mut project = review_project();
+        project.jobs.clear();
+        project.shots.push(Shot {
+            id: "other".into(),
+            ..Default::default()
+        });
+        let mut saved = serde_json::to_value(&project).unwrap();
+        saved["shots"][0]["output_assets"] = serde_json::json!(["anchor"]);
+        saved["shots"][1]["output_assets"] = serde_json::json!(["anchor"]);
+        let loaded: Project = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            loaded
+                .shot_outputs("shot")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "anchor"]
+        );
+        assert_eq!(
+            loaded
+                .shot_outputs("other")
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect::<Vec<_>>(),
+            ["anchor"]
+        );
+    }
+
+    #[test]
+    fn shot_output_history_roundtrips_and_old_documents_keep_the_field_absent() {
+        let legacy = serde_json::to_value(&trimmed_project().shots[0]).unwrap();
+        assert!(legacy.get("output_assets").is_none());
+        let loaded: Shot = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(loaded).unwrap(), legacy);
+        let mut with_history = legacy;
+        with_history["output_assets"] = serde_json::json!(["historical-image", "historical-video"]);
+        let loaded: Shot = serde_json::from_value(with_history.clone()).unwrap();
+        assert_eq!(serde_json::to_value(loaded).unwrap(), with_history);
+        with_history["output_assets"] = serde_json::json!([]);
+        let loaded: Shot = serde_json::from_value(with_history).unwrap();
+        assert!(serde_json::to_value(loaded)
+            .unwrap()
+            .get("output_assets")
+            .is_none());
+        let mut legacy_project = trimmed_project();
+        legacy_project.normalize_shot_outputs();
+        assert!(serde_json::to_value(legacy_project).unwrap()["shots"][0]
+            .get("output_assets")
+            .is_none());
+    }
+
+    #[test]
+    fn remembering_outputs_skips_unknown_nonvisual_ids_and_is_idempotent() {
+        let mut project = review_project();
+        project.assets.push(Asset {
+            id: "audio".into(),
+            kind: Kind::Audio,
+            ..Default::default()
+        });
+        project.shots[0].asset = Some("missing".into());
+        project.shots[0].anchor_asset = Some("audio".into());
+        let before = serde_json::to_value(&project).unwrap();
+        project.remember_shot_outputs("missing-shot");
+        assert_eq!(serde_json::to_value(&project).unwrap(), before);
+        project.remember_shot_outputs("shot");
+        assert_eq!(
+            serde_json::to_value(&project).unwrap()["shots"][0]["output_assets"],
+            serde_json::json!(["current"])
+        );
+        let remembered = serde_json::to_value(&project).unwrap();
+        project.remember_shot_outputs("shot");
+        assert_eq!(serde_json::to_value(&project).unwrap(), remembered);
+    }
+
+    #[test]
+    fn project_validation_rejects_missing_or_nonvisual_output_history() {
+        let mut project = review_project();
+        project.assets.push(Asset {
+            id: "audio".into(),
+            kind: Kind::Audio,
+            ..Default::default()
+        });
+        for ids in [
+            serde_json::json!(["current", "anchor"]),
+            serde_json::json!(["missing"]),
+            serde_json::json!(["audio"]),
+        ] {
+            let mut saved = serde_json::to_value(&project).unwrap();
+            saved["shots"][0]["output_assets"] = ids.clone();
+            let loaded: Project = serde_json::from_value(saved).unwrap();
+            assert_eq!(
+                loaded.validate().is_ok(),
+                ids == serde_json::json!(["current", "anchor"])
+            );
+        }
     }
 
     #[test]

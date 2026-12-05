@@ -1625,9 +1625,8 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Project & connection");
         ui.label("Project name");
-        ui.text_edit_singleline(&mut self.pm().name);
+        ui.add(egui::TextEdit::singleline(&mut self.pm().name).desired_width(f32::INFINITY));
         ui.label("Production notes");
         ui.add(
             egui::TextEdit::multiline(&mut self.pm().notes)
@@ -1647,6 +1646,7 @@ impl App {
         let previous = self.w.backend;
         ui.label("Generation backend");
         egui::ComboBox::from_id_salt("backend")
+            .width(ui.available_width())
             .selected_text(self.w.backend.label())
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.w.backend, Backend::BflStudio, "BFL Studio");
@@ -1706,6 +1706,9 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
+                if self.ui.settings_open {
+                    ui.disable();
+                }
                 if ctx.screen_rect().width() < 900.
                     && self.show_inspector == Some(true)
                     && matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard)
@@ -1725,6 +1728,7 @@ impl eframe::App for App {
                 }
             });
         self.generation_review(ctx);
+        self.settings_drawer(ctx);
         if self.last_save.elapsed() > Duration::from_secs(1) {
             let doc = serde_json::to_string(&self.w).unwrap_or_default();
             if doc != self.last_doc {
