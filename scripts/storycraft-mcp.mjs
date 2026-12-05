@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+import net from 'node:net';
+import {dataRoot,mcpSdkDirectory} from './runtime-paths.mjs';
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+const MAX_REQUEST = 256 * 1024;
+const MAX_RESPONSE = 16 * 1024 * 1024;
+export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
+
+export function command(method, params = {}, socketPath = defaultSocket()) {
+  return new Promise((resolveCall, rejectCall) => {
+    const id = randomUUID();
+    let request;
+    try { request = JSON.stringify({ id, method, params }); } catch (error) { rejectCall(error); return; }
+    if (Buffer.byteLength(request) > MAX_REQUEST) { rejectCall(new Error('Control request exceeds 256 KiB')); return; }
+    const socket = net.createConnection({ path: socketPath });
+    let received = Buffer.alloc(0);
+    let finished = false;
+    const finish = (error, result) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(deadline);
+      socket.destroy();
+      if (error) rejectCall(error); else resolveCall(result);
+    };
+    const deadline = setTimeout(() => finish(new Error('Storycraft response timed out. Reuse the same operation_id when reconciling a mutation.')), 45000);
+    socket.once('connect', () => socket.write(request + '\n'));
+    socket.once('error', error => finish(error));
+    socket.once('end', () => { if (!finished) finish(new Error('Storycraft closed the connection before its newline response')); });
+    socket.on('data', chunk => {
+      received = Buffer.concat([received, chunk]);
+      if (received.length > MAX_RESPONSE) { finish(new Error('Storycraft response exceeds 16 MiB')); return; }
+      const end = received.indexOf(10);
+      if (end < 0) return;
+      try {
+        const response = JSON.parse(received.subarray(0, end).toString('utf8'));
+        if (response.error) throw new Error(response.error.message || JSON.stringify(response.error));
+        if (response.id !== id) throw new Error('Storycraft response ID does not match the request');
+        if (!Object.hasOwn(response, 'result')) throw new Error('Storycraft response has no result');
+        finish(null, response.result);
+      } catch (error) { finish(error); }
+    });
+  });
+}
+
+const text = { type: 'string' };
+const flag = { type: 'boolean' };
+const strings = { type: 'array', items: text };
+const operation = { type: 'string', minLength: 1, description: 'Stable unique operation ID. Reuse it for retries of this exact mutation; never create a new ID after an ambiguous response.' };
+const project = { project_id: text };
+const mutation = { ...project, operation_id: operation };
+const generation = { type: 'object', properties: { model: text, aspect_ratio: text, resolution: text, seconds: { type: 'integer', minimum: 1 } }, required: ['model', 'aspect_ratio', 'resolution', 'seconds'], additionalProperties: false };
+const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+const generatorTask={enum:['Image','CharacterSheet']};
+const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
+const definitions = [
+  ['ping', 'Inspect the live Storycraft control connection.', {}, []],
+  ['workspace.get', 'Read the live workspace document. Runtime bearer tokens are not document fields.', {}, []],
+  ['projects.list', 'List project IDs and document counts.', {}, []],
+  ['projects.get', 'Read one complete project.', project, ['project_id']],
+  ['projects.create', 'Create a fresh project without changing existing projects.', { operation_id: operation, name: text, notes: text, activate: flag }, ['operation_id', 'name']],
+  ['projects.update', 'Edit project name or notes.', { ...mutation, name: text, notes: text }, ['operation_id', 'project_id']],
+  ['projects.activate', 'Show an existing project in the live UI.', mutation, ['operation_id', 'project_id']],
+  ['projects.clone', 'Clone a project with fresh internal IDs and preserved prompt provenance. Jobs and shot output choices are cleared.', { ...mutation, name: text, preserve_assets: flag, preserve_reference_images: flag, collection: text, activate: flag }, ['operation_id', 'project_id', 'name']],
+  ['categories.list', 'List built-in and project-specific concept categories.', project, ['project_id']],
+  ['categories.create', 'Create a project-specific concept category with a semantic provider role.', { ...mutation, name: text, kind: { enum: ['Character', 'Prop', 'Location', 'Style', 'Moodboard'] } }, ['operation_id', 'project_id', 'name']],
+  ['concepts.list', 'List reusable concept outputs and actual image variants.', { ...project, category_id: text, search: text }, ['project_id']],
+  ['concepts.graph', 'Read a concept production graph and its connected inputs.', { ...project, concept_id: text }, ['project_id', 'concept_id']],
+  ['concepts.create', 'Create a reusable output and editable production graph. Description is short semantic identity; put the image-generation instructions in generator_prompt.', { ...mutation, title: text, category_id: text, description: text, reference_name: text, generator_prompt: text, workflow: { enum: ['Blank', 'Simple', 'CharacterSheet', 'CategoryDefault'] } }, ['operation_id', 'project_id', 'title']],
+  ['concepts.update', 'Update a concept output, selected image or short semantic description.', { ...mutation, concept_id: text, title: text, description: text, category_id: text, reference_name: text, asset_id: { type: ['string', 'null'] }, reference_assets: strings, selected_variant: { type: ['string', 'null'] }, reference_consent: flag, source_prompt_ids: strings }, ['operation_id', 'project_id', 'concept_id']],
+  ['nodes.create', 'Add a generator, references, style or prompt stage to a concept graph.', { ...mutation, concept_id: text, title: text, role: { enum: ['Generator', 'References', 'Prompt', 'Style'] },generator_task:generatorTask,character_sheet_options:{anyOf:[characterSheet,{type:"null"}]}, prompt: text, asset_ids: strings, reference_consent: flag }, ['operation_id', 'project_id', 'concept_id', 'title', 'role']],
+  ['nodes.update', 'Edit a graph stage without changing its identity or graph scope.', { ...mutation, node_id: text, title: text, prompt: text,generator_task:generatorTask,character_sheet_options:{anyOf:[characterSheet,{type:"null"}]}, reference_name: text, asset_id: { type: ['string', 'null'] }, reference_assets: strings, selected_variant: { type: ['string', 'null'] }, reference_consent: flag, source_prompt_ids: strings, x: { type: 'number' }, y: { type: 'number' }, graph_position: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 } }, ['operation_id', 'project_id', 'node_id']],
+  ['nodes.connect', 'Connect compatible stages. Concept-to-shot connections require the explicit asset_id.', { ...mutation, from_id: text, to_id: text, asset_id: text }, ['operation_id', 'project_id', 'from_id', 'to_id']],
+  ['nodes.disconnect', 'Disconnect one graph edge without deleting either stage or its media.', { ...mutation, from_id: text, to_id: text }, ['operation_id','project_id','from_id','to_id']],
+  ['concepts.bind', 'Bind one actual concept image variant to a storyboard shot.', { ...mutation, concept_id: text, shot_id: text, asset_id: text }, ['operation_id', 'project_id', 'concept_id', 'shot_id', 'asset_id']],
+  ['concepts.unbind', 'Remove a concept from one shot, preserving the concept, its variants and other shot bindings.', {...mutation,concept_id:text,shot_id:text}, ['operation_id','project_id','concept_id','shot_id']],
+  ['scenes.create', 'Create a scene in an explicit editorial collection.', { ...mutation, title: text, description: text, collection: text, location_ids: strings }, ['operation_id', 'project_id', 'title']],
+  ['scenes.update', 'Update scene metadata. location_ids refer to existing source prompt records.', { ...mutation, scene_id: text, title: text, description: text, collection: text, location_ids: strings }, ['operation_id', 'project_id', 'scene_id']],
+  ['shots.create', 'Create an ordered shot with authored anchor/video prompts and source-history IDs.', { ...mutation, scene_id: text, title: text, description: text, anchor_prompt: text, duration: { type: 'number', exclusiveMinimum: 0 }, generation, prompt_ids: strings, use_anchor: flag }, ['operation_id', 'project_id', 'scene_id', 'title']],
+  ['shots.update', 'Update authored shot metadata or choose existing output assets. edit uses an exclusive out_frame on the selected video asset.', { ...mutation, shot_id: text, scene_id: text, title: text, description: text, prompt: text, anchor_prompt: text, duration: { type: 'number', exclusiveMinimum: 0 }, generation, prompt_ids: strings, use_anchor: flag, asset_id: { type: ['string', 'null'] }, anchor_asset_id: { type: ['string', 'null'] }, video_asset_id: { type: ['string', 'null'] }, edit: { anyOf: [{ type: 'null' }, schema({ asset_id: text, in_frame: { type: 'integer', minimum: 0 }, out_frame: { type: 'integer', minimum: 1 }, fps_num: { type: 'integer', minimum: 1 }, fps_den: { type: 'integer', minimum: 1 } }, ['asset_id', 'in_frame', 'out_frame', 'fps_num', 'fps_den'])] } }, ['operation_id', 'project_id', 'shot_id']],
+  ['shots.capture_boundary', 'Capture the last retained frame of the previous same-scene shot in the background and bind it as the exact start frame. Reuse operation_id to reconcile replay.', { ...mutation, shot_id: text }, ['operation_id', 'project_id', 'shot_id']],
+  ['shots.boundary_status', 'Read a saved outgoing-frame capture status and provenance.', { operation_id: operation }, ['operation_id']],
+  ['assets.import', 'Copy a canonical local project-media file into workspace assets, at most 32 MiB. No remote download.', { ...mutation, path: text, name: text, session: text }, ['operation_id', 'project_id', 'path']],
+  ['variants.select', 'Select one real image variant globally or as an explicit per-shot override.', { ...mutation, node_id: text, concept_id: text, asset_id: text, shot_id: text }, ['operation_id', 'project_id', 'asset_id']],
+  ['generation.prepare', 'Prepare and freeze one reviewed generation. Character Sheet takes one source_asset_id or one connected composed image, plus character_sheet options. Timed keyframes add reviewed images after the selected exact start frame. Does not submit paid work.', { ...mutation, shot_id: text, node_id: text, kind: { enum: ['Image', 'Video'] },source_asset_id:text,character_sheet:characterSheet, prompt: text, model: text, resolution: text, aspect_ratio: text, seconds: { type: 'integer', minimum: 1 }, timed_keyframes: { type: 'array', maxItems: 9, items: schema({seconds:{type:'number',exclusiveMinimum:0,maximum:20},asset_id:text},['seconds','asset_id']) } }, ['operation_id', 'project_id', 'kind']],
+  ['generation.status', 'Inspect a preparation, frozen request or submitted job.', { preparation_id: text }, ['preparation_id']],
+  ['generation.recover', 'Read an existing submission or retry its completed-output download. Never sends a generation POST.', { preparation_id: text }, ['preparation_id']],
+  ['generation.discard', 'Release a local pending or ready preparation without submitting it.', { preparation_id: text }, ['preparation_id']],
+  ['generation.detach', 'Release an unresolved local target reservation while preserving its unknown status and provider receipt. Does not cancel the provider; a late output is retained without selecting it.', { ...mutation, preparation_id: text, reason: {type:'string',minLength:10,maxLength:500}, confirm: {const:true} }, ['operation_id','project_id','preparation_id','reason','confirm']],
+  ['generation.submit', 'Submit an already prepared request only with explicit confirmation. The preparation ID reconciles replay.', { preparation_id: text, confirm: { const: true } }, ['preparation_id', 'confirm']],
+  ['concept.render', 'Prepare and submit one selected generator with explicit authorization.', { ...mutation, node_id: text,source_asset_id:text,character_sheet:characterSheet, confirm: { const: true } }, ['operation_id', 'project_id', 'node_id', 'confirm']],
+  ['scene.render', 'Render a scene or collection serially through Storycraft; originals remain intact. stills lists shot IDs rendered as images instead of video. Requires explicit confirmation.', { ...mutation, scene_id: text, collection: text, confirm: { const: true }, anchors: flag, stills: strings, model: text, resolution: text, aspect_ratio: text, skip_existing: flag, max_shots: { type: 'integer', minimum: 1 } }, ['operation_id', 'project_id', 'confirm']],
+  ['scene.status', 'Inspect a saved scene-render batch and its tasks.', { render_id: text }, ['render_id']],
+  ['scene.resume', 'Resume an existing scene-render batch without duplicating accepted jobs.', { render_id: text, confirm: { const: true } }, ['render_id', 'confirm']],
+  ['timeline.export', 'Export a local collection timeline after its media exists; does not generate media.', { ...mutation, collection: text, scene_id: text, width: { type: 'integer', minimum: 16 }, height: { type: 'integer', minimum: 16 } }, ['operation_id', 'project_id']],
+  ['timeline.status', 'Inspect a local timeline export.', { export_id: text }, ['export_id']],
+];
+
+export const tools = [
+  { name: 'storycraft_command', description: 'Execute a documented Storycraft method against the live GUI document owner. Document mutations require params.operation_id. Generation/render submission requires explicit confirm:true; never retry an ambiguous submission with a new identity.', inputSchema: schema({ method: text, params: { type: 'object', additionalProperties: true } }, ['method', 'params']) },
+  ...definitions.map(([method, description, properties, required]) => ({ name: `storycraft_${method.replaceAll('.', '_')}`, description, inputSchema: schema(properties, required) })),
+];
+const byName = new Map(definitions.map(([method]) => [`storycraft_${method.replaceAll('.', '_')}`, method]));
+
+export async function startMcp(socketPath = defaultSocket()) {
+  const sdk = mcpSdkDirectory();
+  const load = relative => import(pathToFileURL(join(sdk, relative)).href);
+  const [{ Server }, { StdioServerTransport }, { ListToolsRequestSchema, CallToolRequestSchema }] = await Promise.all([load('server/index.js'), load('server/stdio.js'), load('types.js')]);
+  const server = new Server({ name: 'storycraft', version: '0.1.0' }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+  server.setRequestHandler(CallToolRequestSchema, async request => {
+    try {
+      const args = request.params.arguments || {};
+      const method = request.params.name === 'storycraft_command' ? args.method : byName.get(request.params.name);
+      if (typeof method !== 'string') throw new Error('Unknown Storycraft tool');
+      const params = request.params.name === 'storycraft_command' ? args.params : args;
+      const result = await command(method, params || {}, socketPath);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result && typeof result === 'object' && !Array.isArray(result) ? result : { result } };
+    } catch (error) { return { isError: true, content: [{ type: 'text', text: error.message }] }; }
+  });
+  server.onerror = error => process.stderr.write(`Storycraft MCP: ${error.message}\n`);
+  await server.connect(new StdioServerTransport());
+  return server;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let socket = defaultSocket();
+  const socketIndex = args.indexOf('--socket');
+  if (socketIndex >= 0) { if (!args[socketIndex + 1]) throw new Error('--socket needs a path'); socket = resolve(args[socketIndex + 1]); args.splice(socketIndex, 2); }
+  if (args[0] === '--call') {
+    if (!args[1]) throw new Error('--call needs a method and optional JSON params');
+    const result = await command(args[1], args[2] ? JSON.parse(args[2]) : {}, socket);
+    process.stdout.write(JSON.stringify(result) + '\n');
+    return;
+  }
+  if (args.length) throw new Error('Usage: storycraft-mcp.mjs [--socket PATH] [--call METHOD JSON]');
+  await startMcp(socket);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });

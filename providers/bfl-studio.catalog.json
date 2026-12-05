@@ -1,0 +1,321 @@
+{
+  "name": "bfl-studio.preview.bfl.ai",
+  "baseUrl": "https://bfl-studio.preview.bfl.ai",
+  "operations": [
+    {
+      "name": "getStudioConfig",
+      "description": "Read current Studio model availability, generation defaults, limits and pricing revision before preparing an image/video request.",
+      "request": {
+        "method": "GET",
+        "url": "https://bfl-studio.preview.bfl.ai/api/studio/config",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "slots": [],
+      "volatile": [],
+      "trigger": {
+        "url": "https://bfl-studio.preview.bfl.ai/api/studio/config"
+      },
+      "match": {
+        "method": "GET",
+        "path": "/api/studio/config"
+      },
+      "response": {
+        "format": "json",
+        "contentType": "application/json",
+        "pick": [
+          "configured",
+          "capabilities",
+          "limits",
+          "pricingRevision",
+          "experience"
+        ]
+      },
+      "params": [],
+      "readOnly": true,
+      "minTier": 1,
+      "learnedLoggedIn": true,
+      "links": [
+        {
+          "from": "pricingRevision",
+          "to": {
+            "op": "generateVideo",
+            "arg": "pricingRevision"
+          }
+        }
+      ]
+    },
+    {
+      "name": "getRequestsBySubmissionIds",
+      "description": "Recover Studio requests by caller-chosen submission UUID(s), including after an ambiguous video POST. Comma-separated IDs. Private local operation.",
+      "request": {
+        "method": "GET",
+        "url": "https://bfl-studio.preview.bfl.ai/api/cloud/requests?submissionIds=11111111-1111-4111-8111-111111111111",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "slots": [
+        {
+          "param": "submissionIds",
+          "at": [
+            "query:submissionIds"
+          ]
+        }
+      ],
+      "volatile": [],
+      "trigger": {
+        "url": "https://bfl-studio.preview.bfl.ai/api/cloud/requests?submissionIds={submissionIds}"
+      },
+      "match": {
+        "method": "GET",
+        "path": "/api/cloud/requests"
+      },
+      "response": {
+        "format": "json",
+        "contentType": "application/json",
+        "extract": "requests",
+        "pick": [
+          "id",
+          "model",
+          "state",
+          "request",
+          "accounting",
+          "outputs"
+        ],
+        "shape": {
+          "requests": "array",
+          "requests[]": "object",
+          "requests[].id": "string",
+          "requests[].idempotencyKey": "string",
+          "requests[].task": "string",
+          "requests[].model": "string",
+          "requests[].state": "string",
+          "requests[].request": "object",
+          "requests[].request.task": "string",
+          "requests[].request.model": "string",
+          "requests[].request.input": "object",
+          "requests[].request.input.prompt": "null",
+          "requests[].request.input.references": "null",
+          "requests[].request.input.references[]": "null",
+          "requests[].request.input.duration": "null",
+          "requests[].request.input.aspect_ratio": "null",
+          "requests[].request.input.prompt_upsampling": "null",
+          "requests[].request.submissionId": "string",
+          "requests[].accounting": "object",
+          "requests[].accounting.points": "number",
+          "requests[].accounting.credits": "number",
+          "requests[].accounting.source": "string",
+          "requests[].outputs": "array",
+          "requests[].outputs[]": "object",
+          "requests[].outputs[].id": "string",
+          "requests[].outputs[].kind": "string",
+          "requests[].outputs[].origin": "string",
+          "requests[].outputs[].title": "null",
+          "requests[].outputs[].createdByMe": "boolean",
+          "requests[].outputs[].createdAt": "string",
+          "requests[].outputs[].requestId": "string",
+          "requests[].outputs[].renditions": "array",
+          "requests[].outputs[].renditions[]": "string",
+          "requests[].providerStatus": "string",
+          "requests[].startedAt": "string",
+          "requests[].createdAt": "string",
+          "requests[].updatedAt": "string",
+          "next": "null"
+        }
+      },
+      "params": [
+        {
+          "name": "submissionIds",
+          "type": "string",
+          "required": true,
+          "example": "11111111-1111-4111-8111-111111111111"
+        }
+      ],
+      "readOnly": true,
+      "minTier": 1,
+      "learnedLoggedIn": true
+    },
+    {
+      "name": "generateImage",
+      "description": "Submit ONE FLUX 3.1 Image through the same captured Studio cloud request endpoint. Image envelope adapted from the successful Studio image receipt. Explicit input, pricingRevision, saved submissionId; direct HTTP only, inert browser fallback.",
+      "request": {
+        "method": "POST",
+        "url": "https://bfl-studio.preview.bfl.ai/api/cloud/requests",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json",
+          "origin": "https://bfl-studio.preview.bfl.ai"
+        },
+        "body": "{\"task\":\"image\",\"model\":\"flux-3-1-image\",\"input\":{\"prompt\":\"Synthetic request template; caller must supply reviewed inputs.\"},\"pricingRevision\":\"caller-supplied-current-revision\",\"submissionId\":\"11111111-1111-4111-8111-111111111111\"}"
+      },
+      "slots": [
+        {
+          "param": "input",
+          "at": [
+            "body",
+            "json:/input"
+          ]
+        },
+        {
+          "param": "pricingRevision",
+          "at": [
+            "body",
+            "json:/pricingRevision"
+          ]
+        },
+        {
+          "param": "submissionId",
+          "at": [
+            "body",
+            "json:/submissionId"
+          ]
+        }
+      ],
+      "volatile": [],
+      "trigger": {
+        "url": "https://bfl-studio.preview.bfl.ai/api/studio/config"
+      },
+      "match": {
+        "method": "POST",
+        "path": "/api/cloud/requests"
+      },
+      "response": {
+        "format": "json"
+      },
+      "params": [
+        {
+          "name": "input",
+          "type": "object",
+          "required": true,
+          "description": "Studio image input: prompt, aspect_ratio, resolution, quality, and optional ordered images. Independent casting omits images."
+        },
+        {
+          "name": "pricingRevision",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "submissionId",
+          "type": "string",
+          "required": true,
+          "description": "Generate a UUID once per intended shot and save it with the args BEFORE sending. Keep it after a timeout; getRequestsBySubmissionIds recovers it. Each different intended render needs a new UUID.",
+          "pattern": "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        }
+      ],
+      "readOnly": false,
+      "minTier": 1,
+      "learnedLoggedIn": true,
+      "readback": {
+        "op": "getRequestsBySubmissionIds",
+        "args": {
+          "submissionIds": "{submissionId}"
+        },
+        "find": {
+          "field": "request.submissionId",
+          "equals": "{submissionId}"
+        }
+      }
+    },
+    {
+      "name": "generateVideo",
+      "description": "Submit ONE BFL Studio video by direct HTTP. Explicit model, model-specific input object, current pricingRevision, and caller-saved submissionId UUID. Use CLI --dry then --allow-writes --max-tier 1 with the same idempotency key. Lookup a timeout by submissionId; never resubmit blindly. Browser fallback is deliberately inert. No live video was submitted during learning.",
+      "request": {
+        "method": "POST",
+        "url": "https://bfl-studio.preview.bfl.ai/api/cloud/requests",
+        "headers": {
+          "accept": "application/json",
+          "content-type": "application/json",
+          "origin": "https://bfl-studio.preview.bfl.ai"
+        },
+        "body": "{\"task\":\"video\",\"model\":\"flux-3-omni\",\"input\":{\"prompt\":\"Synthetic request template; caller must supply reviewed inputs.\"},\"pricingRevision\":\"caller-supplied-current-revision\",\"submissionId\":\"11111111-1111-4111-8111-111111111111\"}"
+      },
+      "slots": [
+        {
+          "param": "input",
+          "at": [
+            "body",
+            "json:/input"
+          ]
+        },
+        {
+          "param": "model",
+          "at": [
+            "body",
+            "json:/model"
+          ]
+        },
+        {
+          "param": "pricingRevision",
+          "at": [
+            "body",
+            "json:/pricingRevision"
+          ]
+        },
+        {
+          "param": "submissionId",
+          "at": [
+            "body",
+            "json:/submissionId"
+          ]
+        }
+      ],
+      "volatile": [],
+      "trigger": {
+        "url": "https://bfl-studio.preview.bfl.ai/api/studio/config"
+      },
+      "match": {
+        "method": "POST",
+        "path": "/api/cloud/requests"
+      },
+      "response": {
+        "format": "json"
+      },
+      "params": [
+        {
+          "name": "model",
+          "type": "string",
+          "required": true,
+          "description": "Exact Studio model ID; FLUX 3.1 Preview = flux-3-omni, FLUX 3 Max = flux-3-max. Full set from the model picker includes legacy flux-3-video.",
+          "enum": [
+            "flux-3-omni",
+            "flux-3-max",
+            "flux-3-video"
+          ]
+        },
+        {
+          "name": "input",
+          "type": "object",
+          "required": true,
+          "description": "Full model-specific JSON input, including prompt, duration and reference assets when supported. See the local Studio API examples."
+        },
+        {
+          "name": "pricingRevision",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "submissionId",
+          "type": "string",
+          "required": true,
+          "description": "Generate a UUID once per intended shot and save it with the args BEFORE sending. Keep it after a timeout; getRequestsBySubmissionIds recovers it. Each different intended render needs a new UUID.",
+          "pattern": "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        }
+      ],
+      "readOnly": false,
+      "minTier": 1,
+      "learnedLoggedIn": true,
+      "readback": {
+        "op": "getRequestsBySubmissionIds",
+        "args": {
+          "submissionIds": "{submissionId}"
+        },
+        "find": {
+          "field": "request.submissionId",
+          "equals": "{submissionId}"
+        }
+      }
+    }
+  ]
+}

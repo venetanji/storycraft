@@ -1,0 +1,257 @@
+use crate::model::{Asset, Kind, Shot};
+
+pub struct Clip {
+    pub shot_id: String,
+    pub title: String,
+    pub description: String,
+    pub start: f64,
+    pub duration: f64,
+    pub source_start: f64,
+    pub video: Option<Asset>,
+    pub anchor: Option<Asset>,
+}
+
+pub struct Timeline {
+    pub clips: Vec<Clip>,
+    pub duration: f64,
+}
+
+impl Timeline {
+    pub fn new(shots: &[Shot], assets: &[Asset]) -> Self {
+        let mut start = 0.;
+        let clips = shots
+            .iter()
+            .map(|shot| {
+                let planned = if shot.duration.is_finite() && shot.duration > 0. {
+                    shot.duration as f64
+                } else {
+                    1.
+                };
+                let media = |slot: &Option<String>, kind: Kind| {
+                    assets
+                        .iter()
+                        .find(|a| Some(&a.id) == slot.as_ref() && a.kind == kind)
+                        .cloned()
+                };
+                let video = media(&shot.video_asset, Kind::Video)
+                    .or_else(|| media(&shot.asset, Kind::Video));
+                let edit = shot.edit.as_ref().filter(|e| {
+                    video.as_ref().is_some_and(|a| a.id == e.asset_id)
+                        && e.in_frame < e.out_frame
+                        && e.fps_num > 0
+                        && e.fps_den > 0
+                });
+                let duration = edit.map_or(planned, |e| e.duration());
+                let clip = Clip {
+                    shot_id: shot.id.clone(),
+                    title: shot.title.clone(),
+                    description: shot.description.clone(),
+                    start,
+                    duration,
+                    source_start: edit.map_or(0., |e| e.start()),
+                    video,
+                    anchor: media(&shot.anchor_asset, Kind::Image)
+                        .or_else(|| media(&shot.asset, Kind::Image)),
+                };
+                start += duration;
+                clip
+            })
+            .collect();
+        Self {
+            clips,
+            duration: start,
+        }
+    }
+
+    pub fn at(&self, time: f64) -> Option<(&Clip, f64)> {
+        let time = if time.is_finite() {
+            time.clamp(0., self.duration)
+        } else {
+            0.
+        };
+        self.clips
+            .iter()
+            .find(|clip| time < clip.start + clip.duration)
+            .or_else(|| self.clips.last())
+            .map(|clip| (clip, (time - clip.start).clamp(0., clip.duration)))
+    }
+
+    pub fn video_position(&self, index: usize, source_position: f64, eof: bool) -> f64 {
+        let clip = &self.clips[index];
+        let position = if source_position.is_finite() {
+            (source_position - clip.source_start).max(0.)
+        } else {
+            0.
+        };
+        clip.start
+            + if eof {
+                clip.duration
+            } else {
+                position.min(clip.duration)
+            }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Asset, Kind, Shot};
+
+    #[test]
+    fn trims_seek_the_retained_source_and_do_not_follow_replacement_takes() {
+        let mut shot = Shot {
+            id: "a".into(),
+            duration: 18.,
+            video_asset: Some("take-a".into()),
+            edit: Some(crate::continuity::ShotEdit {
+                asset_id: "take-a".into(),
+                in_frame: 24,
+                out_frame: 72,
+                fps_num: 24,
+                fps_den: 1,
+            }),
+            ..Default::default()
+        };
+        let assets = vec![
+            Asset {
+                id: "take-a".into(),
+                kind: Kind::Video,
+                ..Default::default()
+            },
+            Asset {
+                id: "take-b".into(),
+                kind: Kind::Video,
+                ..Default::default()
+            },
+        ];
+        let cut = Timeline::new(
+            &[
+                shot.clone(),
+                Shot {
+                    id: "b".into(),
+                    duration: 3.,
+                    ..Default::default()
+                },
+            ],
+            &assets,
+        );
+        assert_eq!(cut.clips[0].source_start, 1.);
+        assert_eq!(cut.clips[0].duration, 2.);
+        assert_eq!(cut.video_position(0, 1.5, false), 0.5);
+        assert_eq!(
+            cut.at(cut.video_position(0, 3., false)).unwrap().0.shot_id,
+            "b"
+        );
+        shot.video_asset = Some("take-b".into());
+        let replacement = Timeline::new(&[shot], &assets);
+        assert_eq!(replacement.duration, 18.);
+        assert_eq!(replacement.clips[0].source_start, 0.);
+    }
+
+    #[test]
+    fn scene_cut_uses_editorial_order_and_keeps_ungenerated_shots() {
+        let shots = vec![
+            Shot {
+                id: "first".into(),
+                duration: 2.,
+                video_asset: Some("video".into()),
+                ..Default::default()
+            },
+            Shot {
+                id: "gap".into(),
+                duration: 3.,
+                anchor_asset: Some("anchor".into()),
+                ..Default::default()
+            },
+            Shot {
+                id: "last".into(),
+                duration: 4.,
+                ..Default::default()
+            },
+        ];
+        let assets = vec![
+            Asset {
+                id: "video".into(),
+                kind: Kind::Video,
+                path: "first.mp4".into(),
+                ..Default::default()
+            },
+            Asset {
+                id: "anchor".into(),
+                kind: Kind::Image,
+                path: "gap.png".into(),
+                ..Default::default()
+            },
+        ];
+        let cut = Timeline::new(&shots, &assets);
+        assert_eq!(cut.duration, 9.);
+        assert_eq!(cut.clips.len(), 3);
+        assert_eq!(cut.at(1.5).unwrap().0.shot_id, "first");
+        let (gap, offset) = cut.at(2.).unwrap();
+        assert_eq!(gap.shot_id, "gap");
+        assert_eq!(offset, 0.);
+        assert!(gap.video.is_none());
+        assert_eq!(gap.anchor.as_ref().unwrap().id, "anchor");
+        let (last, offset) = cut.at(9.).unwrap();
+        assert_eq!(last.shot_id, "last");
+        assert_eq!(offset, 4.);
+    }
+
+    #[test]
+    fn video_end_advances_to_the_next_shot_without_losing_editorial_timing() {
+        let cut = Timeline::new(
+            &[
+                Shot {
+                    id: "a".into(),
+                    duration: 18.,
+                    ..Default::default()
+                },
+                Shot {
+                    id: "b".into(),
+                    duration: 17.,
+                    ..Default::default()
+                },
+            ],
+            &[],
+        );
+        assert_eq!(cut.video_position(0, 17.8, false), 17.8);
+        assert_eq!(cut.video_position(0, 18.04, false), 18.);
+        assert_eq!(
+            cut.at(cut.video_position(0, 18.04, false))
+                .unwrap()
+                .0
+                .shot_id,
+            "b"
+        );
+        assert_eq!(cut.video_position(1, 12., true), 35.);
+        assert_eq!(cut.at(35.).unwrap().0.shot_id, "b");
+    }
+
+    #[test]
+    fn invalid_durations_cannot_stall_the_cut_and_video_slots_stay_distinct() {
+        let shots = vec![Shot {
+            id: "a".into(),
+            duration: f32::NAN,
+            asset: Some("legacy-image".into()),
+            video_asset: Some("movie".into()),
+            ..Default::default()
+        }];
+        let assets = vec![
+            Asset {
+                id: "legacy-image".into(),
+                kind: Kind::Image,
+                ..Default::default()
+            },
+            Asset {
+                id: "movie".into(),
+                kind: Kind::Video,
+                ..Default::default()
+            },
+        ];
+        let cut = Timeline::new(&shots, &assets);
+        assert!(cut.duration.is_finite() && cut.duration > 0.);
+        assert_eq!(cut.clips[0].video.as_ref().unwrap().id, "movie");
+        assert_eq!(cut.clips[0].anchor.as_ref().unwrap().id, "legacy-image");
+        assert!(Timeline::new(&[], &[]).at(0.).is_none());
+    }
+}

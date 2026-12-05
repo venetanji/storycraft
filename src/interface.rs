@@ -1,0 +1,2123 @@
+use super::*;
+
+const BACKGROUND: Color32 = Color32::from_rgb(16, 16, 16);
+const PANEL: Color32 = Color32::from_rgb(25, 25, 25);
+const FIELD: Color32 = Color32::from_rgb(18, 18, 18);
+const BORDER: Color32 = Color32::from_rgb(43, 43, 43);
+const TEXT: Color32 = Color32::from_rgb(238, 238, 238);
+const MUTED: Color32 = Color32::from_rgb(160, 160, 160);
+const BLUE: Color32 = Color32::from_rgb(29, 139, 218);
+const ACTIVE: Color32 = Color32::from_rgb(13, 72, 111);
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum ShotMedia {
+    Image,
+    #[default]
+    Video,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum StoryboardView {
+    Board,
+    #[default]
+    Generations,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum OutputFilter {
+    #[default]
+    All,
+    Images,
+    Videos,
+}
+
+#[derive(Default)]
+pub(super) struct UiState {
+    pub shot_media: ShotMedia,
+    pub storyboard_view: StoryboardView,
+    pub output_filter: OutputFilter,
+}
+
+pub(super) fn install_style(ctx: &egui::Context) {
+    if let Ok(bytes) = std::fs::read("/usr/share/fonts/TTF/OpenSans-Regular.ttf") {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("open-sans".into(), egui::FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "open-sans".into());
+        ctx.set_fonts(fonts);
+    }
+    let mut style = (*ctx.style()).clone();
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(13.));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(18.));
+    style.spacing.item_spacing = Vec2::new(8., 6.);
+    style.spacing.button_padding = Vec2::new(10., 5.);
+    style.spacing.interact_size = Vec2::new(30., 28.);
+    style.spacing.text_edit_width = 260.;
+    style.spacing.combo_width = 240.;
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = BACKGROUND;
+    style.visuals.window_fill = PANEL;
+    style.visuals.extreme_bg_color = FIELD;
+    style.visuals.faint_bg_color = PANEL;
+    style.visuals.override_text_color = Some(TEXT);
+    style.visuals.selection.bg_fill = ACTIVE;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, BLUE);
+    style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+    style.visuals.window_corner_radius = 14.into();
+    for widget in [
+        &mut style.visuals.widgets.noninteractive,
+        &mut style.visuals.widgets.inactive,
+        &mut style.visuals.widgets.hovered,
+        &mut style.visuals.widgets.active,
+        &mut style.visuals.widgets.open,
+    ] {
+        widget.corner_radius = 7.into();
+        widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        widget.fg_stroke = Stroke::new(1.5_f32, TEXT);
+        widget.expansion = 0.;
+    }
+    style.visuals.widgets.noninteractive.bg_fill = PANEL;
+    style.visuals.widgets.noninteractive.weak_bg_fill = PANEL;
+    style.visuals.widgets.inactive.bg_fill = Color32::from_gray(38);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(38);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_gray(52);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(52);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(84));
+    style.visuals.widgets.active.bg_fill = ACTIVE;
+    style.visuals.widgets.active.weak_bg_fill = ACTIVE;
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BLUE);
+    style.visuals.widgets.open = style.visuals.widgets.active;
+    ctx.set_style(style);
+}
+
+fn panel_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .corner_radius(10)
+        .inner_margin(12)
+        .outer_margin(egui::Margin {
+            left: 4,
+            right: 6,
+            top: 6,
+            bottom: 6,
+        })
+}
+
+fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(Color32::WHITE))
+            .fill(Color32::from_rgb(12, 108, 174))
+            .stroke(Stroke::NONE)
+            .min_size(Vec2::new(132., 38.)),
+    )
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(6.);
+    ui.label(RichText::new(text).size(13.).color(MUTED));
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Board,
+    Canvas,
+    Generate,
+    Library,
+    Sequence,
+    Settings,
+    Outline,
+    Inspector,
+    Image,
+}
+
+fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale: f32) {
+    let s = Stroke::new(1.5_f32, color);
+    let point = |x: f32, y: f32| center + Vec2::new(x, y) * scale;
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        p.line_segment([point(a.0, a.1), point(b.0, b.1)], s);
+    };
+    let outline = |a: (f32, f32), b: (f32, f32)| {
+        p.rect_stroke(
+            Rect::from_min_max(point(a.0, a.1), point(b.0, b.1)),
+            2,
+            s,
+            egui::StrokeKind::Inside,
+        );
+    };
+    match icon {
+        Icon::Board => {
+            outline((-9., -9.), (9., 9.));
+            line((-3., -9.), (-3., 9.));
+            line((3., -9.), (3., 9.));
+            line((-9., -3.), (9., -3.));
+            line((-9., 3.), (9., 3.));
+        }
+        Icon::Canvas => {
+            outline((-9., -8.), (9., 8.));
+            line((-5., 4.), (4., -4.));
+            line((2., -5.), (5., -2.));
+            line((-5., 4.), (-6., 6.));
+        }
+        Icon::Generate => {
+            line((0., -10.), (2., -2.));
+            line((2., -2.), (10., 0.));
+            line((10., 0.), (2., 2.));
+            line((2., 2.), (0., 10.));
+            line((0., 10.), (-2., 2.));
+            line((-2., 2.), (-10., 0.));
+            line((-10., 0.), (-2., -2.));
+            line((-2., -2.), (0., -10.));
+        }
+        Icon::Library => {
+            line((-10., -5.), (-3., -5.));
+            line((-3., -5.), (0., -2.));
+            line((0., -2.), (10., -2.));
+            line((10., -2.), (8., 8.));
+            line((8., 8.), (-10., 8.));
+            line((-10., 8.), (-10., -5.));
+        }
+        Icon::Sequence => {
+            outline((-10., -7.), (10., 8.));
+            line((-10., -2.), (10., -2.));
+            line((-6., -7.), (-2., -2.));
+            line((1., -7.), (5., -2.));
+            line((-3., 1.), (3., 3.));
+            line((3., 3.), (-3., 5.));
+            line((-3., 5.), (-3., 1.));
+        }
+        Icon::Settings => {
+            for (x, y) in [(-7., -3.), (0., 4.), (7., -5.)] {
+                line((x, -9.), (x, 9.));
+                p.circle_filled(point(x, y), 3. * scale, PANEL);
+                p.circle_stroke(point(x, y), 3. * scale, s);
+            }
+        }
+        Icon::Outline | Icon::Inspector => {
+            outline((-10., -8.), (10., 8.));
+            let x = if matches!(icon, Icon::Outline) {
+                -3.
+            } else {
+                3.
+            };
+            line((x, -8.), (x, 8.));
+        }
+        Icon::Image => {
+            outline((-12., -10.), (12., 10.));
+            p.circle_stroke(point(-5., -3.), 2.5 * scale, s);
+            line((-10., 7.), (-2., 0.));
+            line((-2., 0.), (3., 4.));
+            line((3., 4.), (7., 0.));
+            line((7., 0.), (11., 5.));
+        }
+    }
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
+    });
+    if selected || response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            8,
+            if selected {
+                ACTIVE
+            } else {
+                Color32::from_gray(35)
+            },
+        );
+    }
+    paint_icon(
+        ui.painter(),
+        rect.center(),
+        icon,
+        if selected {
+            Color32::from_rgb(111, 196, 255)
+        } else {
+            MUTED
+        },
+        0.9,
+    );
+    response.on_hover_text(label)
+}
+
+fn empty_state(ui: &mut egui::Ui, title: &str, body: &str, icon: Icon) {
+    ui.add_space((ui.available_height() * 0.18).clamp(28., 120.));
+    ui.vertical_centered(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(56., 48.), egui::Sense::hover());
+        paint_icon(
+            ui.painter(),
+            rect.center(),
+            icon,
+            Color32::from_gray(118),
+            1.4,
+        );
+        ui.add_space(12.);
+        ui.label(RichText::new(title).size(18.).color(TEXT));
+        ui.add_space(2.);
+        ui.label(RichText::new(body).size(14.).color(MUTED));
+        ui.add_space(16.);
+    });
+}
+
+fn frame_preview(ui: &mut egui::Ui, asset: Option<&Asset>, width: f32) {
+    let size = Vec2::new(width, width * 9. / 16.);
+    if let Some(path) = asset.and_then(Asset::preview_path) {
+        ui.add(
+            egui::Image::from_uri(format!("file://{}", path.display()))
+                .fit_to_exact_size(size)
+                .corner_radius(7),
+        );
+    } else {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 7, FIELD);
+        ui.painter().rect_stroke(
+            rect,
+            7,
+            Stroke::new(1.0_f32, BORDER),
+            egui::StrokeKind::Inside,
+        );
+        paint_icon(
+            ui.painter(),
+            rect.center() - Vec2::new(0., 12.),
+            if asset.is_some_and(|a| a.kind == Kind::Video) {
+                Icon::Sequence
+            } else {
+                Icon::Image
+            },
+            Color32::from_gray(111),
+            1.15,
+        );
+        let text = asset.map(|a| a.kind.label()).unwrap_or("No frame selected");
+        ui.painter().text(
+            rect.center() + Vec2::new(0., 23.),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(12.),
+            MUTED,
+        );
+    }
+}
+
+fn page_name(page: Page) -> &'static str {
+    match page {
+        Page::Storyboard => "STORYBOARD",
+        Page::Canvas => "DESIGN CANVAS",
+        Page::Generate => "GENERATOR",
+        Page::Library => "ASSET LIBRARY",
+        Page::Sequencer => "SEQUENCER",
+        Page::Settings => "PROJECT SETTINGS",
+        Page::Prompts => "PROMPT LIBRARY",
+    }
+}
+
+fn model_name(model: &str) -> &str {
+    match model {
+        "qwen-image-2.1" => "Qwen Image 2.1",
+        "ltx-2.5" => "LTX 2.5",
+        "yue2" => "YuE2 Music",
+        "suno" => "Suno",
+        "flux-3-1-image" => "FLUX 3.1 Image",
+        "flux-3-omni" => "FLUX 3 Omni / references",
+        "flux-3-video" => "FLUX 3 / exact start frame",
+        "flux-3-max" => "FLUX 3 Max",
+        "minimax-h3" => "MiniMax H3",
+        _ => model,
+    }
+}
+
+impl App {
+    pub(super) fn header(&mut self, ctx: &egui::Context) {
+        let width = ctx.screen_rect().width();
+        egui::TopBottomPanel::top("header")
+            .exact_height(48.)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(RichText::new("Workspace").color(MUTED));
+                    ui.label(RichText::new("/").color(Color32::from_gray(92)));
+                    let previous = self.w.active;
+                    egui::ComboBox::from_id_salt("project")
+                        .width(if width < 1050. { 160. } else { 210. })
+                        .selected_text(RichText::new(&self.p().name).strong())
+                        .show_ui(ui, |ui| {
+                            for (i, project) in self.w.projects.iter().enumerate() {
+                                ui.selectable_value(&mut self.w.active, i, &project.name);
+                            }
+                            ui.separator();
+                            if ui.button("New project").clicked() {
+                                self.w.projects.push(Project::new("Untitled film"));
+                                self.w.active = self.w.projects.len() - 1;
+                            }
+                        });
+                    if previous != self.w.active {
+                        self.reset_selection();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Settings,
+                            "Project settings",
+                            self.page == Page::Settings,
+                        )
+                        .clicked()
+                        {
+                            self.page = Page::Settings;
+                        }
+                        if matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard) {
+                            let inspector = self.show_inspector.unwrap_or(width >= 900.);
+                            if icon_button(ui, Icon::Inspector, "Toggle inspector", inspector)
+                                .clicked()
+                            {
+                                self.show_inspector = Some(!inspector);
+                            }
+                            let outline = self.show_outline.unwrap_or(width >= 1050.);
+                            if icon_button(ui, Icon::Outline, "Toggle outline", outline).clicked() {
+                                self.show_outline = Some(!outline);
+                            }
+                        }
+                        if ui.button("Import media").clicked() {
+                            self.import();
+                        }
+                        if width >= 1180. {
+                            ui.add_space(18.);
+                            ui.label(RichText::new(page_name(self.page)).size(13.).strong());
+                        }
+                    });
+                });
+            });
+        egui::TopBottomPanel::bottom("status")
+            .exact_height(28.)
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("STORYCRAFT").size(12.).strong());
+                    ui.separator();
+                    ui.add_sized(
+                        [(ui.available_width() - 135.).max(0.), 18.],
+                        egui::Label::new(RichText::new(&self.notice).size(12.).color(MUTED))
+                            .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} assets  /  {} jobs",
+                                self.p().assets.len(),
+                                self.p().jobs.len()
+                            ))
+                            .size(12.)
+                            .color(MUTED),
+                        );
+                    });
+                });
+            });
+        egui::SidePanel::left("navigation_rail")
+            .exact_width(46.)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(6, 10)),
+            )
+            .show(ctx, |ui| {
+                for (page, icon, label) in [
+                    (Page::Storyboard, Icon::Board, "Storyboard"),
+                    (Page::Canvas, Icon::Canvas, "Design canvas"),
+                    (Page::Sequencer, Icon::Sequence, "Sequencer"),
+                    (Page::Generate, Icon::Generate, "Generator"),
+                    (Page::Prompts, Icon::Outline, "Prompt library"),
+                    (Page::Library, Icon::Library, "Asset library"),
+                ] {
+                    if icon_button(ui, icon, label, self.page == page).clicked() {
+                        self.page = page;
+                    }
+                    ui.add_space(6.);
+                }
+            });
+        if self.show_outline.unwrap_or(width >= 1050.)
+            && !(width < 900. && self.show_inspector == Some(true))
+            && matches!(self.page, Page::Storyboard | Page::Generate)
+        {
+            egui::SidePanel::left("context_outline")
+                .default_width(222.)
+                .resizable(true)
+                .width_range(190. ..=300.)
+                .frame(panel_frame())
+                .show(ctx, |ui| match self.page {
+                    Page::Generate => {
+                        ui.heading("Sessions");
+                        ui.add_space(16.);
+                        for (i, session) in self.p().sessions.clone().iter().enumerate() {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 38.],
+                                    egui::Button::new(session).selected(self.session == i),
+                                )
+                                .clicked()
+                            {
+                                self.session = i;
+                            }
+                        }
+                        ui.add_space(16.);
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 36.],
+                                egui::Button::new("Create new session"),
+                            )
+                            .clicked()
+                        {
+                            let n = self.p().sessions.len() + 1;
+                            self.pm().sessions.push(format!("Session {n}"));
+                            self.session = n - 1;
+                        }
+                    }
+                    Page::Storyboard => {
+                        ui.heading("Shot list");
+                        self.collection_picker(ui);
+                        ui.add_space(10.);
+                        if ui
+                            .selectable_label(
+                                self.selected_scene.is_none(),
+                                "All scenes in collection",
+                            )
+                            .clicked()
+                        {
+                            self.selected_scene = None;
+                        }
+                        let scenes = self.visible_scenes();
+                        let selected_scene = self
+                            .selected_shot
+                            .as_ref()
+                            .and_then(|key| self.p().shots.iter().find(|s| &s.id == key))
+                            .map(|s| s.scene.clone());
+                        let expanded = scenes.len() <= 6;
+                        egui::ScrollArea::vertical()
+                            .id_salt("shot_outline")
+                            .max_height((ui.available_height() - 42.).max(80.))
+                            .show(ui, |ui| {
+                                for scene in scenes {
+                                    let shots: Vec<_> = self
+                                        .p()
+                                        .shots
+                                        .iter()
+                                        .filter(|s| s.scene == scene.id)
+                                        .cloned()
+                                        .collect();
+                                    let response = egui::CollapsingHeader::new(format!(
+                                        "{} ({})",
+                                        scene.title,
+                                        shots.len()
+                                    ))
+                                    .id_salt(("outline_scene", &scene.id))
+                                    .default_open(
+                                        expanded || selected_scene.as_ref() == Some(&scene.id),
+                                    )
+                                    .show(ui, |ui| {
+                                        for shot in shots {
+                                            if ui
+                                                .add_sized(
+                                                    [ui.available_width(), 28.],
+                                                    egui::Button::new(&shot.title)
+                                                        .frame(false)
+                                                        .truncate()
+                                                        .selected(
+                                                            self.selected_shot.as_ref()
+                                                                == Some(&shot.id),
+                                                        ),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{} / {:.2}s",
+                                                    shot.title, shot.duration
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.selected_shot = Some(shot.id.clone());
+                                                self.selected_scene = Some(scene.id.clone());
+                                                self.show_inspector = Some(true);
+                                            }
+                                        }
+                                    });
+                                    if response.header_response.clicked() {
+                                        self.selected_scene = Some(scene.id.clone());
+                                    }
+                                }
+                            });
+                        ui.horizontal(|ui| {
+                            if ui.button("Add scene").clicked() {
+                                self.add_scene();
+                            }
+                            if ui.button("Add shot").clicked() {
+                                self.add_shot();
+                            }
+                        });
+                    }
+                    Page::Canvas => {
+                        ui.heading("Canvas");
+                        ui.label(
+                            RichText::new(format!(
+                                "{} nodes  /  {} connections",
+                                self.p().nodes.len(),
+                                self.p().edges.len()
+                            ))
+                            .size(12.)
+                            .color(MUTED),
+                        );
+                        ui.add_space(16.);
+                        for node in self.p().nodes.clone() {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 34.],
+                                    egui::Button::new(&node.title)
+                                        .selected(self.selected.as_ref() == Some(&node.id)),
+                                )
+                                .clicked()
+                            {
+                                self.selected = Some(node.id);
+                                self.selected_edge = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                });
+        }
+    }
+
+    pub(super) fn composer(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(self.w.backend.label()).strong());
+        if let Some(key) = &self.generation_shot {
+            if let Some(shot) = self.p().shots.iter().find(|s| &s.id == key) {
+                ui.label(format!("For: {}", shot.title));
+            }
+        }
+        ui.horizontal(|ui| {
+            let button_width = (ui.available_width() - 12.) / 3.;
+            for (kind, label) in [
+                (Kind::Image, "Image"),
+                (Kind::Video, "Video"),
+                (Kind::Audio, "Audio"),
+            ] {
+                if ui
+                    .add_sized(
+                        [button_width, 34.],
+                        egui::Button::new(label).selected(self.kind == kind),
+                    )
+                    .clicked()
+                    && self.kind != kind
+                {
+                    self.kind = kind.clone();
+                    self.model = self.w.backend.default_model(&kind).into();
+                    self.generation_shot = None;
+                    self.generation_node = None;
+                    self.anchor_asset_id = None;
+                    self.resolution = if kind == Kind::Image { "2k" } else { "hd" }.into();
+                    self.size = if kind == Kind::Video {
+                        "1280x720"
+                    } else {
+                        "1024x1024"
+                    }
+                    .into();
+                    self.seconds = if kind == Kind::Audio { 30 } else { 5 };
+                }
+            }
+        });
+        ui.add_space(14.);
+        field_label(
+            ui,
+            if self.kind == Kind::Audio {
+                "Audio model"
+            } else {
+                "Model"
+            },
+        );
+        let mut choices = self.models.clone();
+        if self.w.backend == Backend::BflStudio {
+            choices = if self.kind == Kind::Image {
+                vec!["flux-3-1-image".into()]
+            } else if self.kind == Kind::Video {
+                vec![
+                    "flux-3-omni".into(),
+                    "flux-3-video".into(),
+                    "flux-3-max".into(),
+                ]
+            } else {
+                vec!["suno".into()]
+            };
+        }
+        if !choices.contains(&self.model) {
+            choices.insert(0, self.model.clone());
+        }
+        egui::ComboBox::from_id_salt("generation_model")
+            .width(ui.available_width())
+            .selected_text(model_name(&self.model))
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    ui.selectable_value(&mut self.model, choice.clone(), model_name(&choice));
+                }
+            });
+        if self.kind != Kind::Audio && self.w.backend == Backend::Easel {
+            field_label(ui, "Image reference");
+            let label = self
+                .reference
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Add a reference image\nPNG, JPG or WEBP".into());
+            if ui
+                .add_sized(
+                    [ui.available_width(), 84.],
+                    egui::Button::new(RichText::new(label).color(MUTED)).fill(FIELD),
+                )
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file()
+                {
+                    self.reference = Some(path);
+                }
+            }
+            if self.reference.is_some() && ui.small_button("Remove reference").clicked() {
+                self.reference = None;
+                self.anchor_asset_id = None;
+            }
+        }
+        field_label(
+            ui,
+            if self.kind == Kind::Audio {
+                "Music style"
+            } else {
+                "Prompt"
+            },
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("composer_prompt")
+            .max_height(240.)
+            .show(ui, |ui| {
+                let mut prompt = self.prompt.clone();
+                let shot = self.generation_shot.clone();
+                self.concept_prompt_editor(
+                    ui,
+                    &mut prompt,
+                    shot.as_deref(),
+                    egui::Id::new("composer_text"),
+                );
+                self.prompt = prompt;
+            });
+        if self.kind == Kind::Audio {
+            field_label(ui, "Lyrics");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.lyrics)
+                    .margin(egui::Margin::symmetric(12, 8))
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4)
+                    .hint_text("Lyrics for this music generation..."),
+            );
+        } else if self.w.backend == Backend::BflStudio {
+            field_label(ui, "Aspect ratio");
+            egui::ComboBox::from_id_salt("bfl_aspect")
+                .width(ui.available_width())
+                .selected_text(&self.aspect_ratio)
+                .show_ui(ui, |ui| {
+                    for value in ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"] {
+                        ui.selectable_value(&mut self.aspect_ratio, value.into(), value);
+                    }
+                });
+            if self.kind == Kind::Image
+                || ["flux-3-omni", "flux-3-max", "flux-3-video"].contains(&self.model.as_str())
+            {
+                field_label(ui, "Resolution");
+                let resolutions = if self.kind == Kind::Image {
+                    vec!["1k", "2k", "4k"]
+                } else {
+                    if self.model == "flux-3-max" {
+                        vec!["hd", "fhd"]
+                    } else {
+                        vec!["hd", "fhd", "qhd", "uhd"]
+                    }
+                };
+                if !resolutions.contains(&self.resolution.as_str()) {
+                    self.resolution = resolutions[0].into();
+                }
+                egui::ComboBox::from_id_salt("bfl_resolution")
+                    .width(ui.available_width())
+                    .selected_text(&self.resolution)
+                    .show_ui(ui, |ui| {
+                        for value in resolutions {
+                            ui.selectable_value(&mut self.resolution, value.into(), value);
+                        }
+                    });
+            }
+            match inputs::compile_with_variants(
+                self.p(),
+                self.generation_shot.as_deref(),
+                self.generation_node.as_deref(),
+                &self.kind,
+                &self.model,
+                &self.prompt,
+                &self.generation_variants,
+            ) {
+                Ok(inputs) => {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} concept image(s) / {} pinned start frame(s)",
+                            inputs.references.len(),
+                            usize::from(inputs.first_frame.is_some())
+                        ))
+                        .size(12.)
+                        .color(MUTED),
+                    );
+                }
+                Err(error) => {
+                    ui.colored_label(Color32::from_rgb(231, 166, 155), error);
+                }
+            }
+        } else {
+            field_label(ui, "Output size");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.size)
+                    .margin(egui::Margin::symmetric(12, 8))
+                    .desired_width(f32::INFINITY)
+                    .hint_text("1280x720"),
+            );
+        }
+        if self.kind != Kind::Image {
+            field_label(ui, "Duration");
+            ui.add(
+                egui::Slider::new(
+                    &mut self.seconds,
+                    (if self.w.backend == Backend::BflStudio && self.kind == Kind::Video {
+                        5
+                    } else {
+                        1
+                    })..=if self.kind == Kind::Audio {
+                        300
+                    } else if self.w.backend == Backend::BflStudio {
+                        20
+                    } else {
+                        12
+                    },
+                )
+                .text("seconds"),
+            );
+            if self.model == "minimax-h3" {
+                ui.small("H3 uses a fixed 124-frame duration.");
+            }
+        }
+        ui.add_space(10.);
+        if self.w.backend == Backend::Easel {
+            ui.collapsing("Advanced", |ui| {
+                ui.label(RichText::new("Easel model ID").size(12.).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.model)
+                        .margin(egui::Margin::symmetric(12, 8))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label(
+                    RichText::new("Model availability is supplied by your Easel connection.")
+                        .size(12.)
+                        .color(MUTED),
+                );
+            });
+        }
+        ui.add_space(12.);
+        let valid = !self.prompt.trim().is_empty() && self.kind != Kind::Audio;
+        if self.kind == Kind::Audio {
+            ui.label("Suno is the default. Its generation connection is not implemented yet.");
+        }
+        if !valid {
+            ui.label(
+                RichText::new(if self.kind == Kind::Audio {
+                    "Add a style and lyrics to continue."
+                } else {
+                    "Add a prompt to continue."
+                })
+                .size(13.)
+                .color(MUTED),
+            );
+        }
+        if ui
+            .add_enabled(
+                valid && self.preparing.is_none(),
+                egui::Button::new(RichText::new("Generate").strong())
+                    .fill(Color32::from_rgb(12, 108, 174))
+                    .min_size(Vec2::new(ui.available_width(), 40.)),
+            )
+            .clicked()
+        {
+            self.review_generation();
+        }
+        ui.label(
+            RichText::new("Review the request before submission.")
+                .size(12.)
+                .color(MUTED),
+        );
+    }
+
+    pub(super) fn inspector(&mut self, ctx: &egui::Context) {
+        if !self
+            .show_inspector
+            .unwrap_or(ctx.screen_rect().width() >= 900.)
+        {
+            return;
+        }
+        let compact = ctx.screen_rect().width() < 900.;
+        let panel = egui::SidePanel::right("inspector");
+        let panel = if compact {
+            panel
+                .exact_width(ctx.available_rect().width())
+                .resizable(false)
+        } else {
+            panel.default_width(320.).width_range(286. ..=440.)
+        };
+        panel.frame(panel_frame()).show(ctx, |ui| {
+                if compact && ui.button("Back to workspace").clicked() {
+                    self.show_inspector = Some(false);
+                    return;
+                }
+                if self.page == Page::Storyboard {
+                    if let Some(index)=self.selected_shot.as_ref().and_then(|key|self.p().shots.iter().position(|s|&s.id==key)) { self.shot_inspector(ui,index); }
+                    else {ui.label("Select a shot to edit its anchor and video.");}
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("inspector_scroll").show(ui, |ui| {
+                    if self.page == Page::Generate { self.composer(ui); return; }
+                    ui.heading("Inspector"); ui.add_space(12.);
+                    if let Some((from, to)) = self.selected_edge.clone() {
+                        let source = self.p().nodes.iter().find(|n| n.id == from).map(|n| n.title.clone()).unwrap_or_else(|| "Missing source".into());
+                        let target = self.p().nodes.iter().find(|n| n.id == to).map(|n| n.title.clone()).unwrap_or_else(|| "Missing target".into());
+                        field_label(ui, "Connection"); ui.label(source); ui.label(RichText::new("to").color(MUTED)); ui.label(target);
+                        ui.add_space(12.);
+                        if ui.button("Disconnect").clicked() {
+                            self.checkpoint(); self.pm().disconnect(&from, &to); self.selected_edge = None;
+                        }
+                        ui.add_space(12.);
+                        let semantic=self.p().nodes.iter().any(|n|n.id==from && n.concept_kind.is_some()) && self.p().nodes.iter().any(|n|n.id==to && n.shot_id.is_some());
+                        ui.label(RichText::new(if semantic { "This concept supplies its selected image to the shot. Review attached inputs before generation." } else { "Connected image outputs supply inputs to downstream generators. Notes organize the graph." }).size(13.).color(MUTED));
+                    } else if let Some(index) = self.selected.as_ref().and_then(|key| self.p().nodes.iter().position(|n| &n.id == key)) {
+                        if self.p().nodes[index].concept_kind.is_some() || self.p().nodes[index].shot_id.is_some() || self.p().nodes[index].design_role.is_some() {
+                            let node_id=self.p().nodes[index].id.clone();
+                            self.concept_inspector(ui,index);
+                            if self.p().nodes.get(index).is_some_and(|node|node.id==node_id) {
+                                self.concept_source_history(ui,index);
+                                self.concept_library_controls(ui,index);
+                            }
+                            return;
+                        }
+                        field_label(ui, "Name");
+                        ui.add(egui::TextEdit::singleline(&mut self.pm().nodes[index].title).margin(egui::Margin::symmetric(12, 8)).desired_width(f32::INFINITY));
+                        field_label(ui, "Prompt / annotation");
+                        ui.add(egui::TextEdit::multiline(&mut self.pm().nodes[index].prompt).margin(egui::Margin::symmetric(12, 8)).desired_width(f32::INFINITY).desired_rows(6));
+                        ui.add_space(12.);
+                        if ui.button("Copy prompt to generator").clicked() {
+                            let node = self.p().nodes[index].clone();
+                            let kind = if node.kind == Kind::Text { Kind::Image } else { node.kind };
+                            let generation = Generation { model: self.w.backend.default_model(&kind).into(), resolution: if kind == Kind::Image { "2k" } else { "hd" }.into(), ..Default::default() };
+                            self.prepare_generation(node.prompt,kind,generation,None,Some(node.id));
+                        }
+                        let key = self.p().nodes[index].id.clone();
+                        if ui.button("Start connection here").clicked() { self.link_from = Some(key.clone()); }
+                        if let Some(from) = self.link_from.clone() {
+                            let name = self.p().nodes.iter().find(|n| n.id == from).map(|n| n.title.as_str()).unwrap_or("Source");
+                            ui.label(RichText::new(format!("Connecting from {name}")).size(12.).color(BLUE));
+                            if ui.add_enabled(from != key, egui::Button::new("Connect to this node")).clicked() {
+                                self.checkpoint(); self.pm().connect(&from, &key); self.link_from = None;
+                            }
+                            if ui.button("Cancel connection").clicked() { self.link_from = None; }
+                        }
+                        ui.add_space(16.); ui.separator();
+                        if ui.button(RichText::new("Remove node").color(Color32::from_rgb(231, 155, 150))).clicked() {
+                            self.checkpoint(); self.pm().remove_node(&key); self.selected = None; self.selected_edge = None;
+                        }
+                        ui.add_space(12.);
+                        ui.label(RichText::new("Drag between ports to connect nodes. Select a wire to inspect or disconnect it.").size(13.).color(MUTED));
+                    } else {
+                        ui.label(RichText::new("Select a node or connection to inspect it.").color(MUTED));
+                    }
+                });
+            });
+    }
+
+    fn shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
+        let shot = self.p().shots[index].clone();
+        ui.add(egui::Label::new(RichText::new(&shot.title).size(16.).strong()).wrap());
+        ui.label(
+            RichText::new(format!(
+                "{} / {:.2}s",
+                self.p().scene_title(&shot.scene),
+                shot.duration
+            ))
+            .size(12.)
+            .color(MUTED),
+        );
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+            for (media, label) in [(ShotMedia::Image, "Image"), (ShotMedia::Video, "Video")] {
+                if ui
+                    .add_sized(
+                        [width, 30.],
+                        egui::Button::new(label).selected(self.ui.shot_media == media),
+                    )
+                    .clicked()
+                {
+                    self.ui.shot_media = media;
+                }
+            }
+        });
+        ui.separator();
+        ui.label(RichText::new(self.w.backend.label()).size(12.).color(MUTED));
+        let image = self.ui.shot_media == ShotMedia::Image;
+        let height = (ui.available_height() - 76.).max(80.);
+        egui::ScrollArea::vertical()
+            .id_salt(("shot_settings", &shot.id, image))
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.shot_settings(ui, index, image));
+        if !self
+            .p()
+            .shots
+            .get(index)
+            .is_some_and(|current| current.id == shot.id)
+        {
+            return;
+        }
+        ui.separator();
+        let kind = if image { Kind::Image } else { Kind::Video };
+        let busy = self.preparing.is_some()
+            || self
+                .p()
+                .jobs
+                .iter()
+                .filter(|j| j.shot.as_ref() == Some(&shot.id) && j.kind == kind)
+                .any(|j| !j.terminal() || self.busy.contains(&format!("download:{}", j.id)));
+        let current = &self.p().shots[index];
+        let has_prompt = !(if image {
+            &current.anchor_prompt
+        } else {
+            &current.description
+        })
+        .trim()
+        .is_empty();
+        let model = if image {
+            self.w.backend.default_model(&Kind::Image)
+        } else {
+            &current.generation.model
+        };
+        let readiness = inputs::compile(
+            self.p(),
+            Some(&shot.id),
+            None,
+            &kind,
+            model,
+            if image {
+                &current.anchor_prompt
+            } else {
+                &current.description
+            },
+        );
+        let supported = readiness.is_ok();
+        let label = match (
+            image,
+            shot.anchor_asset.is_some(),
+            shot.video_asset.is_some(),
+        ) {
+            (true, true, _) => "Regenerate anchor image",
+            (true, false, _) => "Generate anchor image",
+            (false, _, true) => "Generate another take",
+            (false, _, false) => "Generate shot",
+        };
+        if ui
+            .add_enabled(
+                !busy && has_prompt && supported,
+                egui::Button::new(label)
+                    .fill(BLUE)
+                    .min_size(Vec2::new(ui.available_width(), 36.)),
+            )
+            .clicked()
+        {
+            self.stage_shot_generation(index, kind);
+        }
+        ui.label(
+            RichText::new(if busy {
+                "Generation is in progress."
+            } else if !has_prompt {
+                "Add a prompt to continue."
+            } else if !supported {
+                readiness
+                    .as_ref()
+                    .err()
+                    .map(String::as_str)
+                    .unwrap_or("Review the shot inputs.")
+            } else {
+                "Review the request before submission."
+            })
+            .size(12.)
+            .color(MUTED),
+        );
+    }
+
+    fn shot_settings(&mut self, ui: &mut egui::Ui, index: usize, image: bool) {
+        let shot = self.p().shots[index].clone();
+        if image {
+            field_label(ui, "Image model");
+            ui.label(
+                RichText::new(model_name(self.w.backend.default_model(&Kind::Image))).strong(),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Aspect ratio").size(12.).color(MUTED));
+                egui::ComboBox::from_id_salt("shot_aspect")
+                    .width(100.)
+                    .selected_text(&self.p().shots[index].generation.aspect_ratio)
+                    .show_ui(ui, |ui| {
+                        for ratio in ["16:9", "9:16", "1:1", "4:3"] {
+                            ui.selectable_value(
+                                &mut self.pm().shots[index].generation.aspect_ratio,
+                                ratio.into(),
+                                ratio,
+                            );
+                        }
+                    });
+                ui.label(RichText::new("2k").size(12.).color(MUTED));
+            });
+            field_label(ui, "Anchor image prompt");
+            egui::ScrollArea::vertical()
+                .id_salt(("prompt_editor", &shot.id, image))
+                .max_height(150.)
+                .show(ui, |ui| {
+                    let mut prompt = self.p().shots[index].anchor_prompt.clone();
+                    self.concept_prompt_editor(
+                        ui,
+                        &mut prompt,
+                        Some(&shot.id),
+                        egui::Id::new(("shot_prompt", &shot.id, true)),
+                    );
+                    self.pm().shots[index].anchor_prompt = prompt;
+                });
+            ui.collapsing("Prompt tools", |ui| {
+                if ui.button("Use opening paragraph of video prompt").clicked() {
+                    self.pm().shots[index].anchor_prompt = self.p().shots[index]
+                        .description
+                        .split("\n\n")
+                        .next()
+                        .unwrap_or("")
+                        .into();
+                }
+            });
+            ui.add_space(8.);
+            let jobs: Vec<_> = self
+                .p()
+                .jobs
+                .iter()
+                .filter(|j| j.shot.as_ref() == Some(&shot.id) && j.kind == Kind::Image)
+                .cloned()
+                .collect();
+            if let Some(job) = jobs.last() {
+                ui.collapsing(format!("Anchor activity / {}", job.status), |ui| {
+                    self.job_list(ui, vec![job.clone()])
+                });
+            }
+        } else {
+            field_label(ui, "Video model");
+            let mut choices: Vec<&str> = if self.w.backend == Backend::BflStudio {
+                vec!["flux-3-omni", "flux-3-video", "flux-3-max"]
+            } else {
+                vec!["ltx-2.5", "minimax-h3"]
+            };
+            let current_model = self.p().shots[index].generation.model.clone();
+            if !choices.contains(&current_model.as_str()) {
+                choices.insert(0, &current_model);
+            }
+            egui::ComboBox::from_id_salt("shot_video_model")
+                .width(ui.available_width())
+                .selected_text(model_name(&current_model))
+                .show_ui(ui, |ui| {
+                    for model in choices {
+                        ui.selectable_value(
+                            &mut self.pm().shots[index].generation.model,
+                            model.into(),
+                            model_name(model),
+                        );
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Duration").size(12.).color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut self.pm().shots[index].generation.seconds)
+                        .range(5..=20)
+                        .suffix(" s"),
+                );
+            });
+            if self.w.backend == Backend::BflStudio {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Resolution").size(12.).color(MUTED));
+                    let resolutions: &[&str] = if current_model == "flux-3-max" {
+                        &["hd", "fhd"]
+                    } else {
+                        &["hd", "fhd", "qhd", "uhd"]
+                    };
+                    egui::ComboBox::from_id_salt(("shot_video_resolution", &shot.id))
+                        .width(104.)
+                        .selected_text(self.p().shots[index].generation.resolution.to_uppercase())
+                        .show_ui(ui, |ui| {
+                            for value in resolutions {
+                                ui.selectable_value(
+                                    &mut self.pm().shots[index].generation.resolution,
+                                    (*value).into(),
+                                    value.to_uppercase(),
+                                );
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Aspect ratio").size(12.).color(MUTED));
+                    egui::ComboBox::from_id_salt(("shot_video_aspect", &shot.id))
+                        .width(104.)
+                        .selected_text(&self.p().shots[index].generation.aspect_ratio)
+                        .show_ui(ui, |ui| {
+                            for ratio in ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"] {
+                                ui.selectable_value(
+                                    &mut self.pm().shots[index].generation.aspect_ratio,
+                                    ratio.into(),
+                                    ratio,
+                                );
+                            }
+                        });
+                });
+            }
+            let anchor = self
+                .p()
+                .assets
+                .iter()
+                .find(|a| Some(&a.id) == shot.anchor_asset.as_ref())
+                .cloned();
+            let usable_anchor = anchor.as_ref().is_some_and(|a| {
+                self.w.backend == Backend::Easel
+                    || ["flux-3-video", "flux-3-max"].contains(&shot.generation.model.as_str())
+                    || (a.backend == Backend::BflStudio
+                        && a.origin == crate::bfl::BASE
+                        && a.remote_asset_id.is_some())
+            });
+            field_label(ui, "Image reference");
+            ui.add_enabled(
+                usable_anchor,
+                egui::Checkbox::new(
+                    &mut self.pm().shots[index].use_anchor,
+                    "Use this shot's anchor",
+                ),
+            );
+            if self.p().shots[index].use_anchor && usable_anchor {
+                ui.label(
+                    RichText::new(
+                        if ["flux-3-video", "flux-3-max"].contains(&shot.generation.model.as_str())
+                        {
+                            "Pins this image as the exact first frame."
+                        } else {
+                            "Guides appearance; does not pin the first frame."
+                        },
+                    )
+                    .size(12.)
+                    .color(MUTED),
+                );
+            } else if !usable_anchor {
+                ui.label(
+                    RichText::new("Generate an anchor in the Image tab to use a reference.")
+                        .size(12.)
+                        .color(MUTED),
+                );
+            }
+            self.continuity_controls(ui, index);
+            field_label(ui, "Video prompt");
+            egui::ScrollArea::vertical()
+                .id_salt(("prompt_editor", &shot.id, image))
+                .max_height(150.)
+                .show(ui, |ui| {
+                    let mut prompt = self.p().shots[index].description.clone();
+                    self.concept_prompt_editor(
+                        ui,
+                        &mut prompt,
+                        Some(&shot.id),
+                        egui::Id::new(("shot_prompt", &shot.id, false)),
+                    );
+                    self.pm().shots[index].description = prompt;
+                });
+            let jobs: Vec<_> = self
+                .p()
+                .jobs
+                .iter()
+                .filter(|j| j.shot.as_ref() == Some(&shot.id) && j.kind == Kind::Video)
+                .cloned()
+                .collect();
+            if let Some(job) = jobs.last() {
+                ui.collapsing(format!("Video activity / {}", job.status), |ui| {
+                    self.job_list(ui, vec![job.clone()])
+                });
+            }
+            if !shot.unit.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "Unit {} / editorial shot {:.2}s",
+                        shot.unit, shot.duration
+                    ))
+                    .size(12.)
+                    .color(MUTED),
+                );
+            }
+        }
+        self.shot_concept_inputs(ui, index);
+        ui.add_space(10.);
+        ui.separator();
+        ui.collapsing("Shot & scene details", |ui| {
+            field_label(ui, "Shot name");
+            ui.text_edit_singleline(&mut self.pm().shots[index].title);
+            let scenes = self.p().scenes.clone();
+            egui::ComboBox::from_id_salt("shot_scene")
+                .selected_text(self.p().scene_title(&shot.scene))
+                .show_ui(ui, |ui| {
+                    for scene in scenes {
+                        ui.selectable_value(
+                            &mut self.pm().shots[index].scene,
+                            scene.id,
+                            scene.title,
+                        );
+                    }
+                });
+            ui.add(
+                egui::Slider::new(&mut self.pm().shots[index].duration, 0.5..=60.)
+                    .text("editorial seconds"),
+            );
+            for (image, label) in [(true, "Selected anchor"), (false, "Selected video")] {
+                field_label(ui, label);
+                let assets: Vec<_> = self
+                    .p()
+                    .assets
+                    .iter()
+                    .filter(|a| a.kind == if image { Kind::Image } else { Kind::Video })
+                    .cloned()
+                    .collect();
+                let selected = if image {
+                    self.p().shots[index].anchor_asset.clone()
+                } else {
+                    self.p().shots[index].video_asset.clone()
+                };
+                egui::ComboBox::from_id_salt(("shot_asset", image))
+                    .width(ui.available_width())
+                    .selected_text(
+                        assets
+                            .iter()
+                            .find(|a| Some(&a.id) == selected.as_ref())
+                            .map(|a| a.name.as_str())
+                            .unwrap_or("None"),
+                    )
+                    .show_ui(ui, |ui| {
+                        let target = if image {
+                            &mut self.pm().shots[index].anchor_asset
+                        } else {
+                            &mut self.pm().shots[index].video_asset
+                        };
+                        ui.selectable_value(target, None, "None");
+                        for asset in assets {
+                            ui.selectable_value(target, Some(asset.id), asset.name);
+                        }
+                    });
+            }
+            let current = &mut self.pm().shots[index];
+            current.asset = current
+                .anchor_asset
+                .clone()
+                .or_else(|| current.video_asset.clone());
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(index > 0, egui::Button::new("Move up"))
+                    .clicked()
+                {
+                    self.pm().shots.swap(index, index - 1);
+                }
+                if ui
+                    .add_enabled(
+                        index + 1 < self.p().shots.len(),
+                        egui::Button::new("Move down"),
+                    )
+                    .clicked()
+                {
+                    self.pm().shots.swap(index, index + 1);
+                }
+            });
+            if ui.button("Remove shot").clicked() {
+                self.pm().shots.retain(|s| s.id != shot.id);
+                self.selected_shot = None;
+            }
+        });
+        if !self
+            .p()
+            .shots
+            .get(index)
+            .is_some_and(|current| current.id == shot.id)
+        {
+            return;
+        }
+        ui.collapsing(
+            format!("Prompt history ({})", shot.prompt_ids.len()),
+            |ui| {
+                for key in &shot.prompt_ids {
+                    if let Some(record) = self.p().prompts.iter().find(|p| &p.id == key).cloned() {
+                        ui.label(&record.title);
+                        if ui
+                            .button(format!(
+                                "Use {} version {}",
+                                record.kind.label(),
+                                &key[..key.len().min(8)]
+                            ))
+                            .clicked()
+                        {
+                            if record.kind == Kind::Image {
+                                self.pm().shots[index].anchor_prompt = record.text;
+                            } else {
+                                self.pm().shots[index].description = record.text;
+                            }
+                        }
+                        for source in record.sources {
+                            ui.add(
+                                egui::Label::new(RichText::new(source).size(12.).color(MUTED))
+                                    .wrap(),
+                            );
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    pub(super) fn library(&mut self, ui: &mut egui::Ui, session_only: bool) {
+        ui.add_space(12.);
+        ui.horizontal(|ui| {
+            ui.heading(if session_only {
+                self.p()
+                    .sessions
+                    .get(self.session)
+                    .map(String::as_str)
+                    .unwrap_or("Session outputs")
+            } else {
+                "Asset library"
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Import media").clicked() {
+                    self.import();
+                }
+            });
+        });
+        ui.add_space(12.);
+        let session = self
+            .p()
+            .sessions
+            .get(self.session)
+            .cloned()
+            .unwrap_or_default();
+        let available: Vec<_> = self
+            .p()
+            .assets
+            .iter()
+            .filter(|a| !session_only || a.session == session)
+            .cloned()
+            .collect();
+        ui.horizontal(|ui| {
+            for (kind, label) in [
+                (None, "All"),
+                (Some(Kind::Image), "Images"),
+                (Some(Kind::Video), "Videos"),
+                (Some(Kind::Audio), "Audio"),
+            ] {
+                let count = available
+                    .iter()
+                    .filter(|a| kind.as_ref().is_none_or(|k| k == &a.kind))
+                    .count();
+                ui.selectable_value(&mut self.asset_filter, kind, format!("{label}  {count}"));
+            }
+        });
+        ui.add_space(8.);
+        ui.separator();
+        ui.add_space(10.);
+        if !available.is_empty() {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .margin(egui::Margin::symmetric(12, 8))
+                    .desired_width(ui.available_width().min(360.))
+                    .hint_text("Search assets"),
+            );
+            ui.add_space(10.);
+        }
+        let assets: Vec<_> = available
+            .iter()
+            .filter(|a| {
+                self.asset_filter.as_ref().is_none_or(|k| &a.kind == k)
+                    && a.name.to_lowercase().contains(&self.search.to_lowercase())
+            })
+            .cloned()
+            .collect();
+        egui::ScrollArea::vertical()
+            .id_salt("asset_collection")
+            .show(ui, |ui| {
+                if !self.p().jobs.is_empty() {
+                    ui.heading("Generation activity");
+                    self.jobs(ui);
+                    ui.add_space(18.);
+                }
+                if assets.is_empty() {
+                    empty_state(
+                        ui,
+                        if available.is_empty() && !self.p().jobs.is_empty() {
+                            "Outputs appear here after download"
+                        } else if available.is_empty() {
+                            "Your next frame starts here"
+                        } else {
+                            "No matching assets"
+                        },
+                        if session_only {
+                            "Use the generator to create an asset, or import a reference."
+                        } else {
+                            "Import references and finished media to build your film."
+                        },
+                        Icon::Image,
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 150.).max(0.) / 2.);
+                        if primary(ui, "Import media").clicked() {
+                            self.import();
+                        }
+                    });
+                } else {
+                    let columns = ((ui.available_width() + 16.) / 250.).floor().max(1.) as usize;
+                    let width = ((ui.available_width() - 16. * (columns - 1) as f32)
+                        / columns as f32
+                        - 24.)
+                        .max(140.);
+                    egui::Grid::new("asset_grid")
+                        .spacing(Vec2::new(16., 16.))
+                        .num_columns(columns)
+                        .show(ui, |ui| {
+                            for (i, asset) in assets.iter().enumerate() {
+                                egui::Frame::new()
+                                    .fill(PANEL)
+                                    .corner_radius(12)
+                                    .inner_margin(12)
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.set_width(width);
+                                                frame_preview(ui, Some(asset), width);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&asset.name).strong(),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(asset.kind.label())
+                                                        .size(12.)
+                                                        .color(MUTED),
+                                                );
+                                                if ui.button("Add to storyboard").clicked() {
+                                                    let key = id();
+                                                    let scene = self.ensure_scene();
+                                                    self.pm().shots.push(Shot {
+                                                        id: key.clone(),
+                                                        scene,
+                                                        title: asset.name.clone(),
+                                                        description: String::new(),
+                                                        duration: 4.,
+                                                        asset: Some(asset.id.clone()),
+                                                        ..Default::default()
+                                                    });
+                                                    self.selected_shot = Some(key);
+                                                    self.page = Page::Storyboard;
+                                                }
+                                                if asset.kind == Kind::Video
+                                                    && ui.button("Play video").clicked()
+                                                {
+                                                    self.open_output(&asset.path);
+                                                }
+                                                if ui.button("Export original").clicked() {
+                                                    if let Some(path) = rfd::FileDialog::new()
+                                                        .set_file_name(&asset.name)
+                                                        .save_file()
+                                                    {
+                                                        self.notice = match std::fs::copy(
+                                                            &asset.path,
+                                                            path,
+                                                        ) {
+                                                            Ok(_) => "Original exported".into(),
+                                                            Err(e) => e.to_string(),
+                                                        };
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                if (i + 1) % columns == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                }
+            });
+    }
+
+    pub(super) fn collection_picker(&mut self, ui: &mut egui::Ui) {
+        let mut collections = Vec::new();
+        for scene in &self.p().scenes {
+            if !collections.contains(&scene.collection) {
+                collections.push(scene.collection.clone());
+            }
+        }
+        let before = self.collection.clone();
+        egui::ComboBox::from_id_salt("story_collection")
+            .width(ui.available_width().min(260.))
+            .selected_text(if self.collection.is_empty() {
+                "Choose collection"
+            } else {
+                &self.collection
+            })
+            .show_ui(ui, |ui| {
+                for collection in collections {
+                    ui.selectable_value(&mut self.collection, collection.clone(), collection);
+                }
+            });
+        if before != self.collection {
+            self.selected_scene = None;
+            self.selected_shot = self.visible_shots().first().map(|s| s.id.clone());
+        }
+    }
+
+    pub(super) fn prompt_library(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Prompt library");
+        ui.label(
+            RichText::new(format!(
+                "{} authored prompts / source history preserved",
+                self.p().prompts.len()
+            ))
+            .color(MUTED),
+        );
+        ui.add_space(12.);
+        let mut categories = vec!["All".to_string()];
+        for prompt in &self.p().prompts {
+            if !categories.contains(&prompt.category) {
+                categories.push(prompt.category.clone());
+            }
+        }
+        if !categories.contains(&self.prompt_category) {
+            self.prompt_category = "All".into();
+        }
+        ui.horizontal_wrapped(|ui| {
+            for category in categories {
+                let label = if category == "Props and ships" {
+                    "Props"
+                } else {
+                    category.as_str()
+                };
+                if ui
+                    .selectable_label(self.prompt_category == category, label)
+                    .clicked()
+                {
+                    self.prompt_category = category;
+                }
+            }
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .desired_width(f32::INFINITY)
+                .hint_text("Find a prompt or source..."),
+        );
+        ui.add_space(12.);
+        let query = self.search.to_lowercase();
+        let records: Vec<_> = self
+            .p()
+            .prompts
+            .iter()
+            .filter(|p| {
+                (self.prompt_category == "All" || p.category == self.prompt_category)
+                    && (query.is_empty()
+                        || p.title.to_lowercase().contains(&query)
+                        || p.text.to_lowercase().contains(&query)
+                        || p.sources.iter().any(|s| s.to_lowercase().contains(&query)))
+            })
+            .cloned()
+            .collect();
+        ui.label(format!("{} prompts", records.len()));
+        egui::ScrollArea::vertical().id_salt("prompt_catalog").show(ui,|ui| {
+            for record in records {
+                ui.push_id(&record.id,|ui| {
+                    ui.separator();ui.add_space(10.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&record.title).strong());
+                        ui.label(RichText::new(record.kind.label()).size(12.).color(MUTED));
+                        if ui.button("Use prompt").clicked() { self.prepare_generation(record.text.clone(),record.kind.clone(),record.generation.clone(),None,None); }
+                    });
+                    let excerpt: String=record.text.chars().take(220).collect();
+                    ui.add(egui::Label::new(RichText::new(excerpt).size(13.).color(MUTED)).wrap());
+                    ui.collapsing("Full prompt & sources",|ui| {
+                        ui.add(egui::Label::new(&record.text).wrap());
+                        ui.add_space(8.);
+                        for source in &record.sources { ui.small(source); }
+                        if record.needs_references { ui.small("Originally authored with references. This test does not attach them."); }
+                    });
+                    ui.add_space(10.);
+                });
+            }
+        });
+    }
+
+    pub(super) fn storyboard(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Shots");
+            ui.add_space(8.);
+            ui.selectable_value(
+                &mut self.ui.storyboard_view,
+                StoryboardView::Generations,
+                "Generations",
+            );
+            ui.selectable_value(
+                &mut self.ui.storyboard_view,
+                StoryboardView::Board,
+                "Storyboard",
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Add shot").clicked() {
+                    self.add_shot();
+                }
+            });
+        });
+        ui.add_space(4.);
+        ui.separator();
+        if self.ui.storyboard_view == StoryboardView::Board {
+            self.storyboard_board(ui);
+            return;
+        }
+        let shots = self.visible_shots();
+        if shots.is_empty() {
+            self.collection_picker(ui);
+            empty_state(
+                ui,
+                "Plan this scene",
+                "Add a shot, or choose another collection to begin.",
+                Icon::Board,
+            );
+            return;
+        }
+        if self
+            .selected_shot
+            .as_ref()
+            .is_none_or(|id| !shots.iter().any(|s| &s.id == id))
+        {
+            self.selected_shot = Some(shots[0].id.clone());
+        }
+        ui.add_space(4.);
+        if !self
+            .show_outline
+            .unwrap_or(ui.ctx().screen_rect().width() >= 1050.)
+        {
+            self.collection_picker(ui);
+            let scene_label = self
+                .selected_scene
+                .as_ref()
+                .map(|key| self.p().scene_title(key))
+                .unwrap_or("All scenes")
+                .to_string();
+            egui::ComboBox::from_id_salt("focused_scene_filter")
+                .width(ui.available_width().min(260.))
+                .selected_text(scene_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.selected_scene, None, "All scenes");
+                    for scene in self.visible_scenes() {
+                        ui.selectable_value(&mut self.selected_scene, Some(scene.id), scene.title);
+                    }
+                });
+        }
+        let selected = shots
+            .iter()
+            .position(|s| Some(&s.id) == self.selected_shot.as_ref())
+            .unwrap_or(0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(selected > 0, egui::Button::new("<"))
+                .on_hover_text("Previous shot")
+                .clicked()
+            {
+                self.selected_shot = Some(shots[selected - 1].id.clone());
+            }
+            egui::ComboBox::from_id_salt("focused_shot")
+                .width((ui.available_width() - 78.).clamp(140., 380.))
+                .selected_text(&shots[selected].title)
+                .show_ui(ui, |ui| {
+                    for shot in &shots {
+                        ui.selectable_value(
+                            &mut self.selected_shot,
+                            Some(shot.id.clone()),
+                            &shot.title,
+                        );
+                    }
+                });
+            if ui
+                .add_enabled(selected + 1 < shots.len(), egui::Button::new(">"))
+                .on_hover_text("Next shot")
+                .clicked()
+            {
+                self.selected_shot = Some(shots[selected + 1].id.clone());
+            }
+            ui.label(
+                RichText::new(format!("{} / {}", selected + 1, shots.len()))
+                    .size(12.)
+                    .color(MUTED),
+            );
+        });
+        let shot = shots
+            .iter()
+            .find(|s| Some(&s.id) == self.selected_shot.as_ref())
+            .unwrap_or(&shots[0])
+            .clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} / {:.2}s",
+                    self.p().scene_title(&shot.scene),
+                    shot.duration
+                ))
+                .size(12.)
+                .color(MUTED),
+            );
+            if ui.small_button("Preview scene").clicked() {
+                self.open_scene_preview(&shot.scene);
+            }
+        });
+        ui.add_space(4.);
+        let outputs: Vec<_> = self
+            .p()
+            .assets
+            .iter()
+            .filter(|a| {
+                Some(&a.id) == shot.anchor_asset.as_ref()
+                    || Some(&a.id) == shot.video_asset.as_ref()
+            })
+            .cloned()
+            .collect();
+        ui.horizontal(|ui| {
+            for (filter, label, count) in [
+                (OutputFilter::All, "All", outputs.len()),
+                (
+                    OutputFilter::Images,
+                    "Images",
+                    outputs.iter().filter(|a| a.kind == Kind::Image).count(),
+                ),
+                (
+                    OutputFilter::Videos,
+                    "Videos",
+                    outputs.iter().filter(|a| a.kind == Kind::Video).count(),
+                ),
+            ] {
+                ui.selectable_value(
+                    &mut self.ui.output_filter,
+                    filter,
+                    format!("{label}  {count}"),
+                );
+            }
+        });
+        ui.separator();
+        let output = outputs
+            .iter()
+            .find(|a| match self.ui.output_filter {
+                OutputFilter::Images => a.kind == Kind::Image,
+                OutputFilter::Videos | OutputFilter::All => a.kind == Kind::Video,
+            })
+            .or_else(|| {
+                if self.ui.output_filter == OutputFilter::All {
+                    outputs.first()
+                } else {
+                    None
+                }
+            })
+            .cloned();
+        if let Some(asset) = output {
+            ui.add_space(8.);
+            egui::ScrollArea::vertical()
+                .id_salt(("shot_output", &shot.id))
+                .show(ui, |ui| {
+                    let width = ui.available_width();
+                    if asset.kind == Kind::Video {
+                        self.video_preview(
+                            ui,
+                            &asset,
+                            Vec2::new(width, (ui.available_height() - 132.).max(100.)),
+                        );
+                    } else {
+                        frame_preview(ui, Some(&asset), width);
+                    }
+                    ui.add_space(8.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(if asset.kind == Kind::Video {
+                                "Selected video"
+                            } else {
+                                "Anchor image"
+                            })
+                            .strong(),
+                        );
+                        if asset.kind != Kind::Video && ui.button("Open original").clicked() {
+                            self.open_output(&asset.path);
+                        }
+                    });
+                    ui.label(RichText::new(&asset.name).size(12.).color(MUTED));
+                });
+        } else {
+            let (title, body) = match self.ui.output_filter {
+                OutputFilter::Images => (
+                    "No anchor image yet",
+                    "Choose Image in the inspector to create this shot's anchor.",
+                ),
+                OutputFilter::Videos => (
+                    "No video generated yet",
+                    "Choose Video in the inspector to generate this shot.",
+                ),
+                OutputFilter::All => (
+                    "No outputs generated yet",
+                    "Use Image or Video in the inspector to create this shot's first output.",
+                ),
+            };
+            empty_state(ui, title, body, Icon::Image);
+            if !self
+                .show_inspector
+                .unwrap_or(ui.ctx().screen_rect().width() >= 900.)
+            {
+                ui.vertical_centered(|ui| {
+                    if ui.button("Show generation settings").clicked() {
+                        self.show_inspector = Some(true);
+                    }
+                });
+            }
+        }
+    }
+
+    fn storyboard_board(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.);
+        if !self
+            .show_outline
+            .unwrap_or(ui.ctx().screen_rect().width() >= 1050.)
+        {
+            self.collection_picker(ui);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let label = self
+                .selected_scene
+                .as_ref()
+                .map(|id| self.p().scene_title(id))
+                .unwrap_or("All scenes")
+                .to_string();
+            egui::ComboBox::from_id_salt("scene_filter")
+                .width(ui.available_width().min(240.))
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.selected_scene, None, "All scenes");
+                    for scene in self.visible_scenes() {
+                        ui.selectable_value(&mut self.selected_scene, Some(scene.id), scene.title);
+                    }
+                });
+            if ui.button("Add scene").clicked() {
+                self.add_scene();
+            }
+            ui.menu_button("More", |ui| {
+                if ui.button("Locations & concepts").clicked() {
+                    self.prompt_category = "Locations".into();
+                    self.search.clear();
+                    self.page = Page::Prompts;
+                    ui.close_menu();
+                }
+                if ui.button("Import project").clicked() {
+                    self.import_project();
+                    ui.close_menu();
+                }
+                if ui.button("Import script").clicked() {
+                    self.import_script();
+                    ui.close_menu();
+                }
+            });
+        });
+        let shots = self.visible_shots();
+        let scenes = self.visible_scenes();
+        ui.add_space(8.);
+        ui.label(
+            RichText::new(format!(
+                "{} scenes / {} shots / {:.1} seconds",
+                scenes
+                    .iter()
+                    .filter(|scene| shots.iter().any(|shot| shot.scene == scene.id))
+                    .count(),
+                shots.len(),
+                shots.iter().map(|s| s.duration).sum::<f32>()
+            ))
+            .size(13.)
+            .color(MUTED),
+        );
+        if shots.is_empty() {
+            empty_state(
+                ui,
+                "Plan this scene",
+                "Add a shot to the scene, or import your project JSON.",
+                Icon::Board,
+            );
+            if let Some(key) = self.selected_scene.clone() {
+                if let Some(index) = self.p().scenes.iter().position(|s| s.id == key) {
+                    ui.label("Scene name");
+                    ui.text_edit_singleline(&mut self.pm().scenes[index].title);
+                }
+            }
+            return;
+        }
+        if self
+            .selected_shot
+            .as_ref()
+            .is_none_or(|id| !shots.iter().any(|s| &s.id == id))
+        {
+            self.selected_shot = Some(shots[0].id.clone());
+        }
+        let assets = self.p().assets.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("storyboard_cards")
+            .show(ui, |ui| {
+                let columns = ((ui.available_width() + 12.) / 250.).floor().clamp(1., 3.) as usize;
+                let width = ((ui.available_width() - 12. * (columns - 1) as f32) / columns as f32
+                    - 24.)
+                    .max(140.);
+                for scene in scenes {
+                    let group: Vec<_> = shots.iter().filter(|s| s.scene == scene.id).collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    ui.add_space(12.);
+                    ui.heading(&scene.title);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            group.len(),
+                            if group.len() == 1 { "shot" } else { "shots" }
+                        ))
+                        .size(12.)
+                        .color(MUTED),
+                    );
+                    ui.add_space(10.);
+                    egui::Grid::new(("scene_shot_grid", &scene.id))
+                        .num_columns(columns)
+                        .spacing(Vec2::new(12., 12.))
+                        .show(ui, |ui| {
+                            for (index, shot) in group.iter().enumerate() {
+                                let selected = self.selected_shot.as_ref() == Some(&shot.id);
+                                let card = egui::Frame::new()
+                                    .fill(PANEL)
+                                    .corner_radius(12)
+                                    .inner_margin(12)
+                                    .stroke(Stroke::new(
+                                        if selected { 1.5_f32 } else { 1.0_f32 },
+                                        if selected { BLUE } else { BORDER },
+                                    ))
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.set_width(width);
+                                                frame_preview(
+                                                    ui,
+                                                    assets.iter().find(|a| {
+                                                        Some(&a.id) == shot.asset.as_ref()
+                                                    }),
+                                                    width,
+                                                );
+                                                ui.add_sized(
+                                                    [width, 24.],
+                                                    egui::Label::new(
+                                                        RichText::new(&shot.title).strong(),
+                                                    )
+                                                    .truncate()
+                                                    .halign(egui::Align::LEFT),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Shot {} / {:.2}s",
+                                                        index + 1,
+                                                        shot.duration
+                                                    ))
+                                                    .size(12.)
+                                                    .color(MUTED),
+                                                );
+                                                let description: String =
+                                                    shot.description.chars().take(100).collect();
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(description)
+                                                            .size(13.)
+                                                            .color(MUTED),
+                                                    )
+                                                    .wrap()
+                                                    .halign(egui::Align::LEFT),
+                                                );
+                                                ui.label(
+                                                    RichText::new(
+                                                        if shot.anchor_asset.is_some()
+                                                            && shot.video_asset.is_some()
+                                                        {
+                                                            "Anchor + video ready"
+                                                        } else if shot.video_asset.is_some() {
+                                                            "Video ready"
+                                                        } else if shot.anchor_asset.is_some() {
+                                                            "Anchor ready"
+                                                        } else {
+                                                            "Prompt ready / no media"
+                                                        },
+                                                    )
+                                                    .size(12.)
+                                                    .color(MUTED),
+                                                );
+                                            },
+                                        );
+                                    });
+                                if ui
+                                    .interact(
+                                        card.response.rect,
+                                        egui::Id::new(("shot_card", &shot.id)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.selected_shot = Some(shot.id.clone());
+                                    self.show_inspector = Some(true);
+                                }
+                                if (index + 1) % columns == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                }
+            });
+    }
+}

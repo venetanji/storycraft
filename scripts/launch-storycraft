@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+app_dir=$(dirname -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")")
+state_dir="${XDG_STATE_HOME:-${HOME}/.local/state}/storycraft"
+mkdir -p "$state_dir"
+log_file="$state_dir/launcher.log"
+
+# Keep one document owner; another process would overwrite the same SQLite document.
+exec 9>"${XDG_RUNTIME_DIR:-$state_dir}/storycraft.lock"
+if ! flock -n 9; then
+    notify-send --app-name=Storycraft Storycraft \
+        "Storycraft is already running. Close and reopen it to load source updates." || true
+    exit 0
+fi
+
+cargo_bin="${STORYCRAFT_CARGO:-${HOME}/.cargo/bin/cargo}"
+if [[ ! -x "$cargo_bin" ]]; then
+    cargo_bin=$(command -v cargo || true)
+fi
+cd "$app_dir"
+if [[ -z "$cargo_bin" ]]; then
+    notify-send --urgency=critical --app-name=Storycraft Storycraft \
+        "Cargo is unavailable. Install Rust or set STORYCRAFT_CARGO." || true
+    exit 1
+fi
+
+export STORYCRAFT_DATA_DIR="${STORYCRAFT_DATA_DIR:-${SHOWCRAFT_DATA_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/storycraft}}"
+# Cargo selects the fresh artifact even when build.target changes its location.
+if ! "$cargo_bin" run --locked --quiet --target-dir "$app_dir/target" --bin storycraft -- "$@" >>"$log_file" 2>&1; then
+    notify-send --urgency=critical --app-name=Storycraft Storycraft \
+        "Storycraft could not build or run. See $log_file. No older build was substituted." || true
+    exit 1
+fi

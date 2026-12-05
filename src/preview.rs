@@ -1,0 +1,1011 @@
+use eframe::egui::{self, Color32, ColorImage, TextureHandle, Vec2};
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub struct Frame {
+    pub size: [usize; 2],
+    pub pixels: Arc<[u8]>,
+    pub sequence: u64,
+}
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub token: u64,
+    pub frame: Option<Frame>,
+    pub position: f64,
+    pub duration: f64,
+    pub paused: bool,
+    pub muted: bool,
+    pub eof: bool,
+    pub loading: bool,
+    pub seeking: bool,
+    pub error: Option<String>,
+}
+enum Command {
+    Load(PathBuf, u64),
+    LoadAt {
+        path: PathBuf,
+        token: u64,
+        position: f64,
+        playing: bool,
+    },
+    Pause(bool),
+    Seek(f64),
+    Mute(bool),
+    Stop,
+}
+pub struct PlaybackControl<'a> {
+    pub segment: &'a str,
+    pub position: f64,
+    pub playing: bool,
+    pub seek: bool,
+}
+pub struct VideoPreview {
+    worker: Option<Worker>,
+    source: Option<PathBuf>,
+    segment: Option<String>,
+    pending_seek: Option<f64>,
+    token: u64,
+    texture: Option<TextureHandle>,
+    sequence: u64,
+    snapshot: Snapshot,
+    last_shown: Instant,
+    hidden_paused: bool,
+}
+impl Default for VideoPreview {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            source: None,
+            segment: None,
+            pending_seek: None,
+            token: 0,
+            texture: None,
+            sequence: 0,
+            snapshot: Snapshot::default(),
+            last_shown: Instant::now(),
+            hidden_paused: false,
+        }
+    }
+}
+impl VideoPreview {
+    pub fn position_for(&self, path: &str) -> Option<f64> {
+        (self.source.as_deref() == Some(std::path::Path::new(path))
+            && !self.snapshot.loading
+            && self.snapshot.error.is_none()
+            && self.snapshot.frame.is_some())
+        .then_some(self.snapshot.position)
+    }
+    pub fn show(&mut self, ui: &mut egui::Ui, path: &str, max_size: Vec2) {
+        self.show_inner(ui, path, max_size, None);
+    }
+    pub fn show_controlled(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &str,
+        max_size: Vec2,
+        control: PlaybackControl<'_>,
+    ) -> Snapshot {
+        self.show_inner(ui, path, max_size, Some(control))
+    }
+    pub fn pause(&mut self) {
+        if let Some(worker) = &self.worker {
+            let _ = worker.tx.send(Command::Pause(true));
+        }
+    }
+    fn show_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &str,
+        max_size: Vec2,
+        control: Option<PlaybackControl<'_>>,
+    ) -> Snapshot {
+        self.last_shown = Instant::now();
+        self.hidden_paused = false;
+        let path = PathBuf::from(path);
+        if self.worker.is_none() {
+            self.worker = Some(Worker::spawn(ui.ctx().clone(), None));
+        }
+        let worker = self.worker.as_ref().unwrap();
+        if self.source.as_ref() != Some(&path)
+            || self.segment.as_deref() != control.as_ref().map(|c| c.segment)
+        {
+            self.token += 1;
+            self.source = Some(path.clone());
+            self.segment = control.as_ref().map(|c| c.segment.to_string());
+            self.pending_seek = None;
+            self.sequence = 0;
+            self.texture = None;
+            self.snapshot = Snapshot {
+                token: self.token,
+                paused: true,
+                loading: true,
+                ..Default::default()
+            };
+            let load = if let Some(c) = &control {
+                Command::LoadAt {
+                    path,
+                    token: self.token,
+                    position: c.position,
+                    playing: c.playing,
+                }
+            } else {
+                Command::Load(path, self.token)
+            };
+            if worker.tx.send(load).is_err() {
+                self.snapshot.loading = false;
+                self.snapshot.error =
+                    Some("The preview player stopped. Retry preview to reload it.".into());
+            }
+        }
+        if let Ok(snapshot) = worker.shared.try_lock() {
+            if snapshot.token == self.token || snapshot.error.is_some() && snapshot.token == 0 {
+                self.snapshot = snapshot.clone();
+            }
+        }
+        if let Some(c) = &control {
+            if c.seek {
+                self.pending_seek = Some(c.position);
+            }
+            if !self.snapshot.loading && self.snapshot.error.is_none() {
+                if let Some(position) = self.pending_seek.take() {
+                    let _ = worker.tx.send(Command::Seek(position));
+                    self.snapshot.seeking = true;
+                }
+            }
+            if self.snapshot.loading || self.snapshot.paused == c.playing {
+                let _ = worker.tx.send(Command::Pause(!c.playing));
+            }
+        }
+        if let Some(frame) = self
+            .snapshot
+            .frame
+            .as_ref()
+            .filter(|f| f.sequence != self.sequence)
+        {
+            let image = ColorImage::from_rgba_unmultiplied(frame.size, &frame.pixels);
+            if let Some(texture) = self.texture.as_mut() {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                self.texture = Some(ui.ctx().load_texture(
+                    "storycraft-video",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            self.sequence = frame.sequence;
+        }
+        let bounds = Vec2::new(
+            max_size.x.min(ui.available_width()).max(1.),
+            max_size.y.max(1.),
+        );
+        if let Some(texture) = &self.texture {
+            let size = texture.size_vec2();
+            let scale = (bounds.x / size.x).min(bounds.y / size.y);
+            let response = ui.add(
+                egui::Image::new(texture)
+                    .fit_to_exact_size(size * scale)
+                    .sense(if control.is_none() {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    }),
+            );
+            if control.is_none() && response.clicked() {
+                let _ = worker.tx.send(Command::Pause(!self.snapshot.paused));
+            }
+        } else {
+            let size = Vec2::new(bounds.x, bounds.y.min(bounds.x * 9. / 16.));
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 6., Color32::BLACK);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.snapshot.error.is_some() {
+                    "Preview unavailable"
+                } else {
+                    "Loading preview..."
+                },
+                egui::FontId::proportional(14.),
+                Color32::LIGHT_GRAY,
+            );
+        }
+        if let Some(error) = &self.snapshot.error {
+            ui.add(egui::Label::new(error).wrap());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if control.is_none()
+                && ui
+                    .add_enabled(
+                        !self.snapshot.loading && self.snapshot.error.is_none(),
+                        egui::Button::new(if self.snapshot.paused || self.snapshot.eof {
+                            "Play"
+                        } else {
+                            "Pause"
+                        }),
+                    )
+                    .clicked()
+            {
+                if self.snapshot.eof {
+                    let _ = worker.tx.send(Command::Seek(0.));
+                }
+                let _ = worker.tx.send(Command::Pause(if self.snapshot.eof {
+                    false
+                } else {
+                    !self.snapshot.paused
+                }));
+            }
+            if control.is_none()
+                && ui
+                    .add_enabled(
+                        !self.snapshot.loading && self.snapshot.error.is_none(),
+                        egui::Button::new("Rewind"),
+                    )
+                    .clicked()
+            {
+                let _ = worker.tx.send(Command::Seek(0.));
+            }
+            ui.label(format!(
+                "{} / {}",
+                clock(self.snapshot.position),
+                clock(self.snapshot.duration)
+            ));
+            let mut muted = self.snapshot.muted;
+            if ui.checkbox(&mut muted, "Mute").changed() {
+                let _ = worker.tx.send(Command::Mute(muted));
+            }
+        });
+        let mut position = self.snapshot.position;
+        if control.is_none()
+            && ui
+                .add_enabled(
+                    !self.snapshot.loading
+                        && self.snapshot.error.is_none()
+                        && self.snapshot.duration > 0.,
+                    egui::Slider::new(&mut position, 0.0..=self.snapshot.duration.max(0.01))
+                        .show_value(false)
+                        .text("Seek"),
+                )
+                .changed()
+        {
+            let _ = worker.tx.send(Command::Seek(position));
+        }
+        if !self.snapshot.paused || self.snapshot.loading || self.snapshot.seeking {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        if self.snapshot.error.is_some() && ui.button("Retry preview").clicked() {
+            self.worker = None;
+            self.source = None;
+            ui.ctx().request_repaint();
+        }
+        self.snapshot.clone()
+    }
+    pub fn finish_frame(&mut self) {
+        if !self.hidden_paused && self.last_shown.elapsed() > Duration::from_millis(250) {
+            if let Some(worker) = &self.worker {
+                let _ = worker.tx.send(Command::Pause(true));
+            }
+            self.hidden_paused = true;
+        }
+    }
+}
+fn clock(value: f64) -> String {
+    let seconds = value.max(0.) as u64;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+struct Worker {
+    tx: mpsc::Sender<Command>,
+    shared: Arc<Mutex<Snapshot>>,
+}
+impl Worker {
+    fn spawn(ctx: egui::Context, audio: Option<String>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let output = shared.clone();
+        std::thread::Builder::new()
+            .name("storycraft-preview".into())
+            .spawn(move || {
+                if let Err(error) = run(rx, &output, &ctx, audio) {
+                    if let Ok(mut state) = output.lock() {
+                        state.error = Some(error.to_string());
+                        state.loading = false;
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .expect("start preview worker");
+        Self { tx, shared }
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::Stop);
+    }
+}
+
+fn run(
+    commands: mpsc::Receiver<Command>,
+    shared: &Arc<Mutex<Snapshot>>,
+    ctx: &egui::Context,
+    audio: Option<String>,
+) -> anyhow::Result<()> {
+    use libmpv2::{
+        events::{Event, PropertyData},
+        Format, Mpv,
+    };
+    let mpv = Mpv::with_initializer(|options| {
+        for (name, value) in [
+            ("vo", "libmpv"),
+            ("hwdec", "no"),
+            ("vd-lavc-threads", "2"),
+            ("pause", "yes"),
+            ("keep-open", "yes"),
+            ("terminal", "no"),
+            ("osd-level", "0"),
+            ("sub-visibility", "no"),
+        ] {
+            options.set_option(name, value)?;
+        }
+        if let Some(audio) = &audio {
+            options.set_option("ao", audio.as_str())?;
+        }
+        Ok(())
+    })?;
+    for (index, (name, format)) in [
+        ("time-pos", Format::Double),
+        ("duration", Format::Double),
+        ("pause", Format::Flag),
+        ("mute", Format::Flag),
+        ("eof-reached", Format::Flag),
+        ("video-params/w", Format::Int64),
+        ("video-params/h", Format::Int64),
+    ]
+    .iter()
+    .enumerate()
+    {
+        mpv.observe_property(name, *format, index as u64)?;
+    }
+    let render = SoftwareRenderer::new(&mpv)?;
+    let mut state = Snapshot {
+        paused: true,
+        ..Default::default()
+    };
+    let mut source_size = [960usize, 528];
+    let mut size = source_size;
+    let mut pixels = AlignedPixels::new(size);
+    let mut loaded = false;
+    let mut initial_transport = None;
+    let mut sequence = 0;
+    let mut loading_since = Instant::now();
+    loop {
+        let mut changed = false;
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(load @ (Command::Load(..) | Command::LoadAt { .. })) => {
+                    let (path, token, position, playing) = match load {
+                        Command::Load(path, token) => (path, token, 0., false),
+                        Command::LoadAt {
+                            path,
+                            token,
+                            position,
+                            playing,
+                        } => (path, token, position, playing),
+                        _ => unreachable!(),
+                    };
+                    initial_transport = Some((position, playing));
+                    state = Snapshot {
+                        token,
+                        paused: true,
+                        muted: state.muted,
+                        loading: true,
+                        ..Default::default()
+                    };
+                    loaded = false;
+                    changed = true;
+                    loading_since = Instant::now();
+                    command(&mpv, &["set", "pause", "yes"])?;
+                    if !path.is_file() {
+                        command(&mpv, &["stop"])?;
+                        state.error =
+                            Some("The video file is missing. Download the output again.".into());
+                        state.loading = false;
+                        continue;
+                    }
+                    command(&mpv, &["loadfile", &path.to_string_lossy(), "replace"])?;
+                }
+                Ok(Command::Pause(paused)) => {
+                    if let Some((_, playing)) = initial_transport.as_mut() {
+                        *playing = !paused;
+                    }
+                    command(&mpv, &["set", "pause", if paused { "yes" } else { "no" }])?;
+                }
+                Ok(Command::Seek(position))
+                    if loaded && state.error.is_none() && position.is_finite() =>
+                {
+                    command(
+                        &mpv,
+                        &[
+                            "seek",
+                            &position.max(0.).min(state.duration.max(0.)).to_string(),
+                            "absolute+exact",
+                        ],
+                    )?;
+                    state.seeking = true;
+                    changed = true;
+                }
+                Ok(Command::Seek(_)) => {}
+                Ok(Command::Mute(muted)) => {
+                    command(&mpv, &["set", "mute", if muted { "yes" } else { "no" }])?;
+                }
+            }
+        }
+        // After renderer creation only the documented nonblocking client calls run here.
+        while let Some(event) = mpv.wait_event(0.) {
+            changed = true;
+            let event = match event {
+                Ok(event) => event,
+                Err(error) => {
+                    // Decoder and asynchronous command errors belong to this file, not the worker.
+                    state.error = Some(format!("Could not preview this video: {error}. Download it again or choose another clip."));
+                    state.loading = false;
+                    state.frame = None;
+                    loaded = false;
+                    continue;
+                }
+            };
+            match event {
+                Event::PropertyChange { name, change, .. } => match (name, change) {
+                    ("time-pos", PropertyData::Double(value)) => state.position = value,
+                    ("time-pos", PropertyData::None) => state.position = 0.,
+                    ("duration", PropertyData::Double(value)) => state.duration = value,
+                    ("duration", PropertyData::None) => state.duration = 0.,
+                    ("pause", PropertyData::Flag(value)) => state.paused = value,
+                    ("mute", PropertyData::Flag(value)) => state.muted = value,
+                    ("eof-reached", PropertyData::Flag(value)) => state.eof = value,
+                    ("video-params/w", PropertyData::Int64(value)) if value > 0 => {
+                        source_size[0] = value as usize
+                    }
+                    ("video-params/h", PropertyData::Int64(value)) if value > 0 => {
+                        source_size[1] = value as usize
+                    }
+                    _ => {}
+                },
+                Event::FileLoaded => {
+                    state.position = 0.;
+                    loaded = true;
+                    state.loading = false;
+                    state.error = None;
+                    if let Some((position, playing)) = initial_transport.take() {
+                        if position.is_finite() && position > 0. {
+                            command(&mpv, &["seek", &position.to_string(), "absolute+exact"])?;
+                            state.seeking = true;
+                        }
+                        command(&mpv, &["set", "pause", if playing { "no" } else { "yes" }])?;
+                    }
+                }
+                Event::PlaybackRestart => {
+                    loaded = true;
+                    state.loading = false;
+                    state.seeking = false;
+                }
+                Event::Seek => state.seeking = true,
+                Event::EndFile(reason) if reason == libmpv2::mpv_end_file_reason::Error => {
+                    state.error = Some("The media decoder could not open this video.".into());
+                    state.loading = false;
+                    loaded = false;
+                }
+                Event::Shutdown => return Ok(()),
+                _ => {}
+            }
+        }
+        if loaded && render.changed() {
+            let target = fit_size(source_size);
+            if size != target {
+                size = target;
+                pixels = AlignedPixels::new(size);
+            }
+            render.render(size, pixels.as_mut_ptr())?;
+            sequence += 1;
+            state.frame = Some(Frame {
+                size,
+                pixels: pixels.rgba(),
+                sequence,
+            });
+            changed = true;
+        }
+        if state.loading && loading_since.elapsed() > Duration::from_secs(8) {
+            state.loading = false;
+            state.error =
+                Some("Video preview did not become ready. Select the clip again to retry.".into());
+            changed = true;
+        }
+        if changed {
+            if let Ok(mut target) = shared.lock() {
+                *target = state.clone();
+            }
+            ctx.request_repaint();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn command(mpv: &libmpv2::Mpv, args: &[&str]) -> anyhow::Result<()> {
+    use std::ffi::CString;
+    let arguments: Vec<_> = args
+        .iter()
+        .map(|arg| CString::new(*arg))
+        .collect::<Result<_, _>>()?;
+    let mut pointers: Vec<_> = arguments.iter().map(|arg| arg.as_ptr()).collect();
+    pointers.push(std::ptr::null());
+    // mpv copies arguments before this nonblocking API returns.
+    let code =
+        unsafe { libmpv2_sys::mpv_command_async(mpv.ctx.as_ptr(), 0, pointers.as_mut_ptr()) };
+    if code < 0 {
+        anyhow::bail!("Could not queue preview command ({code})");
+    }
+    Ok(())
+}
+fn fit_size(source: [usize; 2]) -> [usize; 2] {
+    let scale = (960. / source[0].max(1) as f64)
+        .min(540. / source[1].max(1) as f64)
+        .min(1.);
+    [
+        ((source[0] as f64 * scale) as usize / 16 * 16).max(16),
+        ((source[1] as f64 * scale) as usize).max(1),
+    ]
+}
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct PixelBlock([u8; 64]);
+struct AlignedPixels {
+    data: Vec<PixelBlock>,
+    size: [usize; 2],
+}
+impl AlignedPixels {
+    fn new(size: [usize; 2]) -> Self {
+        Self {
+            data: vec![PixelBlock([0; 64]); (size[0] * size[1] * 4).div_ceil(64)],
+            size,
+        }
+    }
+    fn as_mut_ptr(&mut self) -> *mut std::ffi::c_void {
+        self.data.as_mut_ptr().cast()
+    }
+    fn rgba(&self) -> Arc<[u8]> {
+        let mut bytes = Vec::with_capacity(self.size[0] * self.size[1] * 4);
+        for block in &self.data {
+            bytes.extend_from_slice(&block.0);
+        }
+        bytes.truncate(self.size[0] * self.size[1] * 4);
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        bytes.into()
+    }
+}
+struct SoftwareRenderer<'a> {
+    context: *mut libmpv2_sys::mpv_render_context,
+    changed: Box<std::sync::atomic::AtomicBool>,
+    _owner: std::marker::PhantomData<&'a libmpv2::Mpv>,
+}
+impl<'a> SoftwareRenderer<'a> {
+    fn new(mpv: &'a libmpv2::Mpv) -> anyhow::Result<Self> {
+        use libmpv2_sys::*;
+        let mut context = std::ptr::null_mut();
+        let mut params = [
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+                data: c"sw".as_ptr().cast_mut().cast(),
+            },
+            mpv_render_param {
+                type_: 0,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let result = unsafe {
+            mpv_render_context_create(&mut context, mpv.ctx.as_ptr(), params.as_mut_ptr())
+        };
+        if result < 0 {
+            anyhow::bail!("Could not initialize the embedded video renderer ({result})");
+        }
+        let mut changed = Box::new(std::sync::atomic::AtomicBool::new(true));
+        unsafe {
+            mpv_render_context_set_update_callback(
+                context,
+                Some(render_changed),
+                (&mut *changed as *mut std::sync::atomic::AtomicBool).cast(),
+            );
+        }
+        Ok(Self {
+            context,
+            changed,
+            _owner: std::marker::PhantomData,
+        })
+    }
+    fn changed(&self) -> bool {
+        if !self
+            .changed
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return false;
+        }
+        unsafe {
+            libmpv2_sys::mpv_render_context_update(self.context)
+                & libmpv2_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64
+                != 0
+        }
+    }
+    fn render(&self, size: [usize; 2], pixels: *mut std::ffi::c_void) -> anyhow::Result<()> {
+        use libmpv2_sys::*;
+        let mut dimensions = [size[0] as i32, size[1] as i32];
+        let mut stride = size[0] * 4;
+        let mut block = 0i32;
+        let mut params = [
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
+                data: dimensions.as_mut_ptr().cast(),
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT,
+                data: c"rgb0".as_ptr().cast_mut().cast(),
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_STRIDE,
+                data: (&mut stride as *mut usize).cast(),
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_POINTER,
+                data: pixels,
+            },
+            mpv_render_param {
+                type_: mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: (&mut block as *mut i32).cast(),
+            },
+            mpv_render_param {
+                type_: 0,
+                data: std::ptr::null_mut(),
+            },
+        ];
+        let result = unsafe { mpv_render_context_render(self.context, params.as_mut_ptr()) };
+        if result < 0 {
+            anyhow::bail!("Video frame rendering failed ({result})");
+        }
+        Ok(())
+    }
+}
+unsafe extern "C" fn render_changed(data: *mut std::ffi::c_void) {
+    // Callback data is owned until the renderer is freed; it never calls back into mpv.
+    let changed = unsafe { &*data.cast::<std::sync::atomic::AtomicBool>() };
+    changed.store(true, std::sync::atomic::Ordering::Release);
+}
+impl Drop for SoftwareRenderer<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            libmpv2_sys::mpv_render_context_set_update_callback(
+                self.context,
+                None,
+                std::ptr::null_mut(),
+            );
+            libmpv2_sys::mpv_render_context_free(self.context);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn wait(worker: &Worker, predicate: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let start = Instant::now();
+        loop {
+            let state = worker.shared.lock().unwrap().clone();
+            assert!(state.error.is_none(), "{:?}", state.error);
+            if predicate(&state) {
+                return state;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "preview timed out: {} / {}",
+                state.position,
+                state.duration
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn real_video_decodes_plays_seeks_and_switches_without_blocking_the_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x176:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100",
+                "-t",
+                "3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker.tx.send(Command::Load(path.clone(), 1)).unwrap();
+        let loaded = wait(&worker, |s| {
+            s.token == 1 && s.frame.is_some() && s.duration > 2.9
+        });
+        assert!(loaded.paused);
+        let frame = loaded.frame.unwrap();
+        assert_eq!(frame.pixels.len(), frame.size[0] * frame.size[1] * 4);
+        assert!(frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[0] > 30 || p[1] > 30 || p[2] > 30));
+        worker.tx.send(Command::Pause(false)).unwrap();
+        let playing = wait(&worker, |s| {
+            s.position > 0.25
+                && !s.paused
+                && s.frame
+                    .as_ref()
+                    .is_some_and(|f| f.sequence > frame.sequence + 2)
+        });
+        assert_ne!(
+            &*playing.frame.unwrap().pixels,
+            &*frame.pixels,
+            "playback must advance decoded pictures, not just its clock"
+        );
+        worker.tx.send(Command::Pause(true)).unwrap();
+        wait(&worker, |s| s.paused);
+        worker.tx.send(Command::Seek(1.8)).unwrap();
+        wait(&worker, |s| (s.position - 1.8).abs() < 0.2);
+        worker.tx.send(Command::Mute(true)).unwrap();
+        wait(&worker, |s| s.muted);
+        worker.tx.send(Command::Load(path, 2)).unwrap();
+        let switched = wait(&worker, |s| s.token == 2 && s.frame.is_some() && s.paused);
+        assert!(switched.position < 0.2);
+    }
+    #[test]
+    fn missing_media_reports_an_error_instead_of_waiting_on_the_ui() {
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker
+            .tx
+            .send(Command::Load(
+                PathBuf::from("/missing/storycraft-clip.mp4"),
+                9,
+            ))
+            .unwrap();
+        let start = Instant::now();
+        while worker.shared.lock().unwrap().error.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker
+            .shared
+            .lock()
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("missing"));
+    }
+    #[test]
+    fn a_missing_source_stops_the_previous_clip_and_can_be_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x176:rate=24",
+                "-t",
+                "3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker.tx.send(Command::Load(path.clone(), 1)).unwrap();
+        wait(&worker, |s| s.token == 1 && s.frame.is_some());
+        worker.tx.send(Command::Mute(true)).unwrap();
+        wait(&worker, |s| s.muted);
+        worker.tx.send(Command::Pause(false)).unwrap();
+        wait(&worker, |s| s.position > 0.2 && !s.paused);
+        worker
+            .tx
+            .send(Command::Load(dir.path().join("missing.mp4"), 2))
+            .unwrap();
+        let started = Instant::now();
+        while worker.shared.lock().unwrap().error.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let missing = worker.shared.lock().unwrap().clone();
+        assert_eq!(missing.token, 2);
+        assert!(missing.frame.is_none());
+        assert!(
+            missing.position < 0.05,
+            "the old clip must not continue playing after source failure: {}",
+            missing.position
+        );
+        worker.tx.send(Command::Load(path, 3)).unwrap();
+        let started = Instant::now();
+        while worker.shared.lock().unwrap().token != 3 {
+            assert!(started.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let recovered = wait(&worker, |s| s.token == 3 && s.frame.is_some() && s.paused);
+        assert!(
+            recovered.muted,
+            "source changes must preserve the audio preference"
+        );
+    }
+    #[test]
+    fn a_corrupt_video_does_not_prevent_previewing_the_next_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("truncated.mp4");
+        std::fs::write(&corrupt, b"not a valid mp4 file").unwrap();
+        let valid = dir.path().join("valid.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=320x176:rate=24",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&valid)
+            .status()
+            .unwrap()
+            .success());
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker.tx.send(Command::Load(corrupt, 1)).unwrap();
+        let started = Instant::now();
+        while worker.shared.lock().unwrap().error.is_none() {
+            assert!(started.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker
+            .tx
+            .send(Command::Load(valid, 2))
+            .expect("a per-file decoder error must keep the preview worker available");
+        let started = Instant::now();
+        while worker.shared.lock().unwrap().token != 2 {
+            assert!(started.elapsed() < Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let recovered = wait(&worker, |s| s.token == 2 && s.frame.is_some() && s.paused);
+        assert!(recovered.duration > 0.9);
+    }
+
+    #[test]
+    fn scene_transport_loads_at_the_requested_time_and_preserves_pause_intent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x176:rate=24",
+                "-t",
+                "3",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker
+            .tx
+            .send(Command::LoadAt {
+                path: path.clone(),
+                token: 1,
+                position: 0.7,
+                playing: true,
+            })
+            .unwrap();
+        let playing = wait(&worker, |s| {
+            s.token == 1 && !s.paused && s.position >= 0.7 && s.frame.is_some()
+        });
+        worker
+            .tx
+            .send(Command::LoadAt {
+                path,
+                token: 2,
+                position: 1.8,
+                playing: false,
+            })
+            .unwrap();
+        let paused = wait(&worker, |s| {
+            s.token == 2 && s.paused && (s.position - 1.8).abs() < 0.1 && s.frame.is_some()
+        });
+        assert!(paused.frame.unwrap().sequence > playing.frame.unwrap().sequence);
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(worker.shared.lock().unwrap().paused);
+    }
+
+    #[test]
+    fn pausing_during_load_prevents_delayed_autoplay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scene.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=320x176:rate=24",
+                "-t",
+                "2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker
+            .tx
+            .send(Command::LoadAt {
+                path,
+                token: 1,
+                position: 0.,
+                playing: true,
+            })
+            .unwrap();
+        worker.tx.send(Command::Pause(true)).unwrap();
+        wait(&worker, |s| s.token == 1 && s.frame.is_some());
+        std::thread::sleep(Duration::from_millis(150));
+        let state = worker.shared.lock().unwrap().clone();
+        assert!(
+            state.paused,
+            "an explicit pause while loading must override the original autoplay request"
+        );
+        assert!(state.position < 0.05);
+    }
+}

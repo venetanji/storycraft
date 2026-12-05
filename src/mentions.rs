@@ -1,0 +1,1030 @@
+use super::*;
+use std::ops::Range;
+
+pub(super) fn handle(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    value.trim_matches('-').chars().take(32).collect()
+}
+
+pub(super) fn valid_handle(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    !value.is_empty()
+        && value.len() <= 32
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+pub(super) fn concept_handle(node: &Node) -> String {
+    if node.reference_name.trim().is_empty() {
+        handle(&node.title)
+    } else {
+        node.reference_name.clone()
+    }
+}
+
+// Cursor offsets are characters; replacement ranges must be UTF-8 byte offsets.
+pub(super) fn query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
+    let end = text
+        .char_indices()
+        .nth(cursor)
+        .map_or(text.len(), |(i, _)| i);
+    let before = &text[..end];
+    let start = before.rfind('@')?;
+    if start > 0
+        && before[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let value = &before[start + 1..];
+    if !value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let tail = text[end..]
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '-' && *c != '_')
+        .map_or(text.len(), |(i, _)| end + i);
+    Some((start..tail, value.to_ascii_lowercase()))
+}
+
+fn mention_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    text.char_indices().filter_map(move |(start, c)| {
+        if c != '@'
+            || (start > 0
+                && text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_'))
+        {
+            return None;
+        }
+        let end = text[start + 1..]
+            .char_indices()
+            .find(|(_, c)| !c.is_alphanumeric() && *c != '-' && *c != '_')
+            .map_or(text.len(), |(offset, _)| start + 1 + offset);
+        Some(start..end)
+    })
+}
+
+fn resolve_handle<'a>(project: &'a Project, word: &str) -> Result<&'a Node, String> {
+    if !valid_handle(word) {
+        return Err(format!("@{word} is not a valid concept handle. Choose a concept from autocomplete; handles use 1-32 lowercase letters, numbers, hyphens or underscores."));
+    }
+    let mut matching = project
+        .nodes
+        .iter()
+        .filter(|n| n.concept_kind.is_some() && concept_handle(n) == word);
+    let node=matching.next().ok_or_else(||format!("Unknown concept @{word}. Choose an existing concept from autocomplete or create it in Design canvas."))?;
+    if matching.next().is_some() {
+        return Err(format!(
+            "The handle @{word} is ambiguous. Give these concepts different reference handles."
+        ));
+    }
+    Ok(node)
+}
+
+pub(super) fn referenced<'a>(project: &'a Project, prompt: &str) -> Result<Vec<&'a Node>, String> {
+    let mut found = Vec::new();
+    for range in mention_ranges(prompt) {
+        let node = resolve_handle(project, &prompt[range.start + 1..range.end])?;
+        if !found.iter().any(|n: &&Node| n.id == node.id) {
+            found.push(node);
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn image_prompt(prompt: &str, names: &[&str]) -> String {
+    let mut rewritten = String::new();
+    let mut offset = 0;
+    for range in mention_ranges(prompt) {
+        rewritten.push_str(&prompt[offset..range.start]);
+        let alias = &prompt[range.start + 1..range.end];
+        if let Some(index) = names.iter().position(|name| *name == alias) {
+            let prefix = &prompt[..range.start];
+            let word = prefix
+                .split_whitespace()
+                .last()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let determiner = prefix.ends_with(char::is_whitespace)
+                && [
+                    "the", "a", "an", "this", "that", "these", "those", "my", "your", "its",
+                    "their",
+                ]
+                .contains(&word.as_str());
+            if !determiner {
+                rewritten.push_str("the ");
+            }
+            rewritten.push_str(&alias.replace(['-', '_'], " "));
+            rewritten.push_str(&format!(" from image {}", index + 1));
+        } else {
+            rewritten.push_str(&prompt[range.clone()]);
+        }
+        offset = range.end;
+    }
+    rewritten.push_str(&prompt[offset..]);
+    rewritten
+}
+
+fn insert_mention(text: &mut String, range: Range<usize>, name: &str) -> usize {
+    let suffix = &text[range.end..];
+    let replacement = if suffix.starts_with(char::is_whitespace) {
+        format!("@{name}")
+    } else {
+        format!("@{name} ")
+    };
+    let mut cursor = text[..range.start].chars().count() + replacement.chars().count();
+    if suffix.starts_with(char::is_whitespace) {
+        cursor += 1;
+    }
+    text.replace_range(range, &replacement);
+    cursor
+}
+
+fn prompt_layout(
+    project: &Project,
+    text: &str,
+    font_id: egui::FontId,
+    color: Color32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let normal = egui::text::TextFormat::simple(font_id, color);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    let mut offset = 0;
+    for range in mention_ranges(text) {
+        if offset < range.start {
+            job.append(&text[offset..range.start], 0., normal.clone());
+        }
+        let mut format = normal.clone();
+        if resolve_handle(project, &text[range.start + 1..range.end]).is_ok() {
+            format.color = Color32::from_rgb(111, 196, 255);
+            format.background = Color32::from_rgb(13, 47, 70);
+        } else {
+            format.color = Color32::from_rgb(231, 166, 155);
+            format.background = Color32::from_rgb(58, 29, 28);
+            format.underline = Stroke::new(1.0_f32, format.color);
+        }
+        job.append(&text[range.clone()], 0., format);
+        offset = range.end;
+    }
+    job.append(&text[offset..], 0., normal);
+    job
+}
+
+fn highlighted_prompt_editor(
+    ui: &mut egui::Ui,
+    project: &Project,
+    text: &mut String,
+    editor_id: egui::Id,
+) -> egui::text_edit::TextEditOutput {
+    let mut layouter = |ui: &egui::Ui, text: &str, wrap_width: f32| {
+        let font = egui::FontSelection::Default.resolve(ui.style());
+        let color = ui
+            .visuals()
+            .override_text_color
+            .unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+        let job = prompt_layout(project, text, font, color, wrap_width);
+        ui.fonts(|fonts| fonts.layout_job(job))
+    };
+    egui::TextEdit::multiline(text)
+        .id(editor_id)
+        .desired_width(f32::INFINITY)
+        .desired_rows(7)
+        .hint_text("Describe the shot. Type @ to attach a concept image...")
+        .layouter(&mut layouter)
+        .show(ui)
+}
+
+#[derive(Clone)]
+struct Suggestions {
+    rect: egui::Rect,
+    selected: usize,
+    search: String,
+}
+
+fn suggestion_cursor(output: &egui::text_edit::TextEditOutput) -> Option<usize> {
+    output
+        .cursor_range
+        .map(|range| range.primary.ccursor.index)
+        .or_else(|| {
+            output
+                .state
+                .cursor
+                .char_range()
+                .map(|range| range.primary.index)
+        })
+}
+
+impl App {
+    pub(super) fn concept_prompt_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &mut String,
+        shot: Option<&str>,
+        editor_id: egui::Id,
+    ) {
+        let popup_id = editor_id.with("concept_suggestions");
+        let previous = ui
+            .ctx()
+            .data_mut(|data| data.get_temp::<Suggestions>(popup_id));
+        let focused = ui.ctx().memory(|memory| memory.has_focus(editor_id));
+        let (accept, escape, move_down, move_up) = if previous.is_some() && focused {
+            ui.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        || input.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                )
+            })
+        } else {
+            (false, false, false, false)
+        };
+        let mut output = highlighted_prompt_editor(ui, self.p(), text, editor_id);
+        // Keep the choices alive between pointer press and release, when the editor loses focus.
+        let over_suggestions = previous.as_ref().is_some_and(|state| {
+            ui.ctx()
+                .pointer_hover_pos()
+                .is_some_and(|point| state.rect.contains(point))
+        });
+        if escape || !(output.response.has_focus() || over_suggestions) {
+            if escape {
+                output.response.surrender_focus();
+            }
+            ui.ctx()
+                .data_mut(|data| data.remove::<Suggestions>(popup_id));
+            return;
+        }
+        let cursor = suggestion_cursor(&output);
+        let Some((range, search)) = cursor.and_then(|cursor| query(text, cursor)) else {
+            ui.ctx()
+                .data_mut(|data| data.remove::<Suggestions>(popup_id));
+            return;
+        };
+        let mut concepts: Vec<_> = self
+            .p()
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.concept_kind.is_some()
+                    && (concept_handle(n).to_ascii_lowercase().contains(&search)
+                        || n.title.to_ascii_lowercase().contains(&search))
+            })
+            .cloned()
+            .collect();
+        concepts.sort_by_key(|node| {
+            !(concept_handle(node)
+                .to_ascii_lowercase()
+                .starts_with(&search)
+                || node.title.to_ascii_lowercase().starts_with(&search))
+        });
+        concepts.truncate(8);
+        let mut picked = None;
+        let mut row = 0usize;
+        let count = concepts
+            .iter()
+            .map(|n| {
+                self.p()
+                    .reference_assets_for_node(&n.id)
+                    .map_or(0, |images| images.len())
+            })
+            .sum::<usize>();
+        let mut selected = previous
+            .as_ref()
+            .filter(|state| state.search == search)
+            .map_or(0, |state| state.selected)
+            .min(count.saturating_sub(1));
+        if count > 0 && move_down {
+            selected = (selected + 1) % count;
+        }
+        if count > 0 && move_up {
+            selected = (selected + count - 1) % count;
+        }
+        // A foreground area escapes any ScrollArea clipping the prompt editor.
+        let ctx = ui.ctx().clone();
+        let screen = ctx.screen_rect().shrink(4.);
+        let mut anchor = output.response.rect;
+        if let Some(transform) = ctx.layer_transform_to_global(ui.layer_id()) {
+            anchor = transform * anchor;
+        }
+        let below = (screen.bottom() - anchor.bottom() - 4.).max(0.);
+        let above = (anchor.top() - screen.top() - 4.).max(0.);
+        let opens_below = below >= 190. || below >= above;
+        let (position, pivot, available_height) = if opens_below {
+            (
+                anchor.left_bottom() + Vec2::new(0., 4.),
+                egui::Align2::LEFT_TOP,
+                below,
+            )
+        } else {
+            (
+                anchor.left_top() - Vec2::new(0., 4.),
+                egui::Align2::LEFT_BOTTOM,
+                above,
+            )
+        };
+        let frame = egui::Frame::popup(ui.style());
+        let margins = frame.total_margin().sum();
+        let width = anchor.width().max(280.).min(screen.width());
+        let inner_width = (width - margins.x).max(0.);
+        let list_height = (available_height
+            - margins.y
+            - ui.text_style_height(&egui::TextStyle::Small)
+            - ui.spacing().item_spacing.y)
+            .clamp(0., 150.);
+        let panel = egui::Area::new(popup_id)
+            .kind(egui::UiKind::Popup)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .sense(egui::Sense::hover())
+            .fixed_pos(position)
+            .pivot(pivot)
+            .default_width(width)
+            .constrain_to(screen)
+            .show(&ctx, |ui| {
+                frame.show(ui, |ui| {
+                    ui.set_min_width(inner_width);
+                    ui.set_max_width(inner_width);
+                    if concepts.is_empty() {
+                        ui.label(
+                            RichText::new("No matching concepts. Create one in Design canvas.")
+                                .small(),
+                        );
+                        return;
+                    }
+                    ui.label(RichText::new("Attach concept image").small());
+                    egui::ScrollArea::vertical()
+                        .id_salt(editor_id.with("suggestions"))
+                        .min_scrolled_height(0.)
+                        .max_height(list_height)
+                        .show(ui, |ui| {
+                            for concept in concepts {
+                                let handle = concept_handle(&concept);
+                                let images: Vec<_> =
+                                    match self.p().reference_assets_for_node(&concept.id) {
+                                        Ok(images) => images.into_iter().cloned().collect(),
+                                        Err(error) => {
+                                            ui.colored_label(
+                                                Color32::from_rgb(231, 166, 155),
+                                                error,
+                                            );
+                                            vec![]
+                                        }
+                                    };
+                                if images.is_empty()
+                                    && ui
+                                        .button(format!("@{handle} / Create image in graph"))
+                                        .clicked()
+                                {
+                                    self.open_concept_graph(&concept.id);
+                                }
+                                for (i, image) in images.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        let available = valid_handle(&handle)
+                                            && std::path::Path::new(&image.path).is_file();
+                                        let thumbnail = ui.add_enabled(
+                                            available,
+                                            egui::Image::from_uri(format!("file://{}", image.path))
+                                                .fit_to_exact_size(Vec2::new(44., 32.))
+                                                .sense(egui::Sense::click()),
+                                        );
+                                        let response = ui.add_enabled(
+                                            available,
+                                            egui::Button::new(format!(
+                                                "@{handle} / {} / Variant {}",
+                                                concept.title,
+                                                i + 1
+                                            ))
+                                            .wrap()
+                                            .selected(row == selected),
+                                        );
+                                        if available
+                                            && (thumbnail.clicked()
+                                                || response.clicked()
+                                                || (accept && row == selected))
+                                        {
+                                            picked = Some((concept.clone(), image.id.clone()));
+                                        }
+                                        if row == selected && (move_down || move_up) {
+                                            response.scroll_to_me(Some(egui::Align::Center));
+                                        }
+                                        if !available {
+                                            response.on_hover_text("Choose a valid lowercase handle and import this image in the concept graph.");
+                                        }
+                                        row += 1;
+                                    });
+                                }
+                            }
+                        });
+                });
+            });
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                popup_id,
+                Suggestions {
+                    rect: panel.response.rect,
+                    selected,
+                    search,
+                },
+            )
+        });
+        if let Some((concept, image)) = picked {
+            if let Some(shot) = shot {
+                self.checkpoint();
+                if let Err(error) = self.pm().bind_concept_variant(&concept.id, shot, &image) {
+                    self.notice = error;
+                    return;
+                }
+            } else {
+                self.generation_variants.insert(concept.id.clone(), image);
+            }
+            let cursor = insert_mention(text, range, &concept_handle(&concept));
+            output
+                .state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(cursor),
+                )));
+            output.state.store(ui.ctx(), output.response.id);
+            output.response.request_focus();
+            ui.ctx()
+                .data_mut(|data| data.remove::<Suggestions>(popup_id));
+        }
+    }
+
+    pub(super) fn shot_concept_inputs(&mut self, ui: &mut egui::Ui, index: usize) {
+        let shot = self.p().shots[index].id.clone();
+        let concepts: Vec<_> = self
+            .p()
+            .concepts_for_shot(&shot)
+            .into_iter()
+            .cloned()
+            .collect();
+        ui.add_space(8.);
+        ui.label(RichText::new(format!("Concepts / {}", concepts.len())).strong());
+        for concept in concepts {
+            let resolved = self.p().selected_concept_variant(&concept.id, Some(&shot));
+            let error = resolved.as_ref().err().cloned();
+            let current = resolved.ok().flatten().cloned();
+            ui.horizontal(|ui| {
+                if let Some(image) = &current {
+                    ui.add(
+                        egui::Image::from_uri(format!("file://{}", image.path))
+                            .fit_to_exact_size(Vec2::new(44., 32.)),
+                    );
+                }
+                if ui
+                    .button(format!("@{}", concept_handle(&concept)))
+                    .on_hover_text("Open the graph that creates this concept")
+                    .clicked()
+                {
+                    self.open_concept_graph(&concept.id);
+                }
+                ui.menu_button("Variant", |ui| {
+                    let images: Vec<_> = self
+                        .p()
+                        .reference_assets_for_node(&concept.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    for (position, image) in images.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                current.as_ref().is_some_and(|a| a.id == image.id),
+                                format!("{} / {}", position + 1, image.name),
+                            )
+                            .clicked()
+                        {
+                            self.checkpoint();
+                            if let Err(error) =
+                                self.pm()
+                                    .bind_concept_variant(&concept.id, &shot, &image.id)
+                            {
+                                self.notice = error;
+                            }
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("Remove from shot").clicked() {
+                        self.checkpoint();
+                        if let Some(target) = self
+                            .p()
+                            .nodes
+                            .iter()
+                            .find(|n| n.shot_id.as_deref() == Some(&shot))
+                            .map(|n| n.id.clone())
+                        {
+                            self.pm().disconnect(&concept.id, &target);
+                        }
+                        if let Some(shot) = self.pm().shots.iter_mut().find(|s| s.id == shot) {
+                            shot.concept_variants.remove(&concept.id);
+                        }
+                        ui.close_menu();
+                    }
+                });
+            });
+            if current.is_none() {
+                ui.colored_label(
+                    Color32::from_rgb(231, 166, 155),
+                    "Generate or import a concept image before using it.",
+                );
+            }
+            if let Some(error) = error {
+                ui.colored_label(Color32::from_rgb(231, 166, 155), error);
+            }
+        }
+        ui.menu_button("Attach concept", |ui| {
+            for concept in self
+                .p()
+                .nodes
+                .iter()
+                .filter(|n| n.concept_kind.is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                if ui.button(&concept.title).clicked() {
+                    self.checkpoint();
+                    if let Err(error) = self.pm().bind_concept(&concept.id, &shot) {
+                        self.notice = error;
+                    }
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Type @ in the prompt to select a concept and image variant.").small(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct AutocompleteFixture {
+        _directory: tempfile::TempDir,
+        app: App,
+        ctx: egui::Context,
+        editor: egui::Id,
+        text: String,
+        shot: String,
+        concept: String,
+        images: Vec<String>,
+    }
+
+    impl AutocompleteFixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let ctx = egui::Context::default();
+            let (tx, rx) = ui_channel::channel(&ctx);
+            let mut w = Workspace::default();
+            let project = &mut w.projects[0];
+            let mut concept = String::new();
+            let mut images = vec![];
+            for (handle, title, variants) in [
+                ("erik-mecklenburg", "Erik Mecklenburg", 1),
+                ("klaus-age-14", "Klaus age 14", 2),
+            ] {
+                let id = project.add_concept(ConceptKind::Character);
+                let mut image_ids = vec![];
+                for index in 0..variants {
+                    let image = model::id();
+                    let path = directory.path().join(format!("{image}.png"));
+                    std::fs::write(&path, b"fixture").unwrap();
+                    project.assets.push(Asset {
+                        id: image.clone(),
+                        name: format!("{title} {index}"),
+                        path: path.to_string_lossy().into(),
+                        kind: Kind::Image,
+                        ..Default::default()
+                    });
+                    image_ids.push(image);
+                }
+                let node = project.nodes.iter_mut().find(|n| n.id == id).unwrap();
+                node.reference_name = handle.into();
+                node.title = title.into();
+                node.reference_assets = image_ids.clone();
+                if handle.starts_with("klaus") {
+                    concept = id;
+                    images = image_ids;
+                }
+            }
+            let shot = model::id();
+            project.shots.push(Shot {
+                id: shot.clone(),
+                ..Default::default()
+            });
+            let app = App {
+                store: store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+                w,
+                root: directory.path().into(),
+                page: Page::Storyboard,
+                ui: Default::default(),
+                design: Default::default(),
+                preview: Default::default(),
+                selected: None,
+                selected_shot: Some(shot.clone()),
+                selected_scene: None,
+                collection: String::new(),
+                prompt_category: String::new(),
+                generation_shot: None,
+                generation_node: None,
+                aspect_ratio: "16:9".into(),
+                resolution: "1MP".into(),
+                selected_edge: None,
+                show_inspector: None,
+                show_outline: None,
+                asset_filter: None,
+                pan: Vec2::ZERO,
+                zoom: 1.,
+                session: 0,
+                kind: Kind::Image,
+                prompt: String::new(),
+                lyrics: String::new(),
+                model: "flux-3-1-image".into(),
+                size: String::new(),
+                seconds: 5,
+                reference: None,
+                token: String::new(),
+                notice: String::new(),
+                models: vec![],
+                runtime: tokio::runtime::Runtime::new().unwrap(),
+                tx,
+                rx,
+                busy: HashSet::new(),
+                auto_downloads: HashSet::new(),
+                recovery_attempts: HashSet::new(),
+                anchor_asset_id: None,
+                last_poll: Instant::now(),
+                last_save: Instant::now(),
+                last_doc: String::new(),
+                undo: vec![],
+                redo: vec![],
+                confirm: false,
+                prepared: None,
+                preparing: None,
+                generation_variants: Default::default(),
+                link_from: None,
+                search: String::new(),
+                play: false,
+                playhead: 0.,
+                sequence_scope: String::new(),
+                sequence_seek: false,
+                last_frame: Instant::now(),
+                control_generations: Default::default(),
+                control_boundaries: Default::default(),
+                controller: None,
+            };
+            let editor = egui::Id::new("clipped-mention-editor");
+            let mut state = egui::text_edit::TextEditState::default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(3),
+                )));
+            state.store(&ctx, editor);
+            ctx.memory_mut(|memory| memory.request_focus(editor));
+            Self {
+                _directory: directory,
+                app,
+                ctx,
+                editor,
+                text: "@kl".into(),
+                shot,
+                concept,
+                images,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> (egui::FullOutput, egui::Rect) {
+            let mut clip = egui::Rect::NOTHING;
+            let output = self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(480., 360.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(300.);
+                        ui.add_space(30.);
+                        clip = egui::ScrollArea::vertical()
+                            .max_height(150.)
+                            .show(ui, |ui| {
+                                self.app.concept_prompt_editor(
+                                    ui,
+                                    &mut self.text,
+                                    Some(&self.shot),
+                                    self.editor,
+                                );
+                            })
+                            .inner_rect;
+                    });
+                },
+            );
+            (output, clip)
+        }
+
+        fn key(&mut self, key: egui::Key) {
+            self.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    }
+
+    #[test]
+    fn autocomplete_popup_escapes_the_prompt_scroll_clip() {
+        let mut fixture = AutocompleteFixture::new();
+        fixture.frame(vec![]);
+        let (output, parent_clip) = fixture.frame(vec![]);
+        let variant = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                    if text.galley.text().contains("@klaus-age-14")
+                        && text.galley.text().contains("Variant 1")
+                    {
+                        return Some((shape.clip_rect, text.visual_bounding_rect()));
+                    }
+                }
+                None
+            })
+            .expect("the first variant must be painted");
+        assert!(
+            variant.0.intersects(variant.1),
+            "variant must be visible, not just present in accessibility state"
+        );
+        assert!(
+            variant.0.bottom() > parent_clip.bottom(),
+            "popup must escape the outer prompt scroll clip"
+        );
+        let popup = fixture
+            .ctx
+            .data_mut(|data| {
+                data.get_temp::<Suggestions>(fixture.editor.with("concept_suggestions"))
+            })
+            .unwrap();
+        assert!(
+            popup.rect.contains_rect(variant.1.intersect(variant.0)),
+            "pointer handling must remember the full popup"
+        );
+        assert!(fixture.ctx.screen_rect().contains_rect(popup.rect));
+        assert!(
+            fixture.app.p().shots[0].concept_variants.is_empty(),
+            "opening suggestions must not choose a variant"
+        );
+    }
+
+    #[test]
+    fn autocomplete_keyboard_prefers_prefix_matches_and_binds_the_chosen_variant() {
+        let mut fixture = AutocompleteFixture::new();
+        fixture.frame(vec![]);
+        fixture.frame(vec![]);
+        fixture.key(egui::Key::ArrowDown);
+        fixture.key(egui::Key::Enter);
+        assert_eq!(fixture.text, "@klaus-age-14 ");
+        assert_eq!(
+            fixture.app.p().shots[0]
+                .concept_variants
+                .get(&fixture.concept),
+            Some(&fixture.images[1])
+        );
+        assert!(fixture
+            .ctx
+            .memory(|memory| memory.has_focus(fixture.editor)));
+    }
+
+    #[test]
+    fn autocomplete_popup_click_survives_focus_loss_and_binds_only_on_release() {
+        let mut fixture = AutocompleteFixture::new();
+        fixture.frame(vec![]);
+        let (output, _) = fixture.frame(vec![]);
+        let point = output
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::epaint::Shape::Text(text) = &shape.shape {
+                    if text.galley.text().contains("@klaus-age-14")
+                        && text.galley.text().contains("Variant 2")
+                    {
+                        return Some(text.visual_bounding_rect().center());
+                    }
+                }
+                None
+            })
+            .expect("the second variant must be visible and clickable");
+        fixture.frame(vec![egui::Event::PointerMoved(point)]);
+        fixture.frame(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(fixture.app.p().shots[0].concept_variants.is_empty());
+        assert_eq!(fixture.text, "@kl");
+        fixture
+            .ctx
+            .memory_mut(|memory| memory.surrender_focus(fixture.editor));
+        fixture.frame(vec![egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(fixture.text, "@klaus-age-14 ");
+        assert_eq!(
+            fixture.app.p().shots[0]
+                .concept_variants
+                .get(&fixture.concept),
+            Some(&fixture.images[1])
+        );
+        assert!(fixture
+            .ctx
+            .memory(|memory| memory.has_focus(fixture.editor)));
+        assert!(fixture
+            .ctx
+            .data_mut(
+                |data| data.get_temp::<Suggestions>(fixture.editor.with("concept_suggestions"))
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn image_mentions_expand_in_actual_attachment_order_and_keep_authored_input() {
+        let authored = "@young-klaus carries the @tray past @room. mail@room";
+        assert_eq!(image_prompt(authored,&["room","young-klaus","tray"]),"the young klaus from image 2 carries the tray from image 3 past the room from image 1. mail@room");
+        assert_eq!(
+            authored,
+            "@young-klaus carries the @tray past @room. mail@room"
+        );
+    }
+
+    #[test]
+    fn highlighting_preserves_unicode_and_wraps_without_tagging_email_or_valid_prefixes() {
+        let mut project = Project::new("highlighting");
+        let concept = project.add_concept(ConceptKind::Character);
+        project
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == concept)
+            .unwrap()
+            .reference_name = "klaus".into();
+        let text = "Caf\u{e9} \u{738b} @klaus,\nmail@klaus @missing @klaus\u{e9}";
+        let font = egui::FontId::proportional(14.);
+        let job = prompt_layout(&project, text, font.clone(), Color32::WHITE, 110.);
+        assert_eq!(job.text, text);
+        assert_eq!(job.wrap.max_width, 110.);
+        assert!(job.break_on_newline);
+        let tags: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background != Color32::TRANSPARENT)
+            .collect();
+        assert_eq!(
+            tags.iter()
+                .map(|s| &job.text[s.byte_range.clone()])
+                .collect::<Vec<_>>(),
+            vec!["@klaus", "@missing", "@klaus\u{e9}"]
+        );
+        assert_ne!(tags[0].format.color, Color32::WHITE);
+        assert_ne!(tags[0].format.color, tags[1].format.color);
+        assert_eq!(tags[1].format.color, tags[2].format.color);
+        assert!(tags[1].format.underline.width > 0.);
+        let mut offset = 0;
+        for section in &job.sections {
+            assert_eq!(section.byte_range.start, offset);
+            assert!(text.is_char_boundary(section.byte_range.start));
+            assert!(text.is_char_boundary(section.byte_range.end));
+            assert_eq!(section.format.font_id, font);
+            offset = section.byte_range.end;
+        }
+        assert_eq!(offset, text.len());
+    }
+
+    #[test]
+    fn ambiguous_invalid_and_unfinished_handles_use_unresolved_highlighting() {
+        let mut project = Project::new("ambiguous highlighting");
+        for kind in [ConceptKind::Character, ConceptKind::Prop] {
+            let concept = project.add_concept(kind);
+            project
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == concept)
+                .unwrap()
+                .reference_name = "klaus".into();
+        }
+        let job = prompt_layout(
+            &project,
+            "@klaus @missing @Klaus @",
+            egui::FontId::proportional(14.),
+            Color32::WHITE,
+            200.,
+        );
+        let tags: Vec<_> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.background != Color32::TRANSPARENT)
+            .collect();
+        assert_eq!(tags.len(), 4);
+        assert!(tags
+            .iter()
+            .all(|s| s.format.color == tags[0].format.color && s.format.underline.width > 0.));
+        assert!(referenced(&project, "@klaus").is_err());
+    }
+
+    #[test]
+    fn autocomplete_replaces_the_whole_handle_without_corrupting_unicode_or_email() {
+        let text = "Caf\u{e9} @kl-old walks";
+        let (range, value) = query(text, 8).unwrap();
+        assert_eq!(value, "kl");
+        let mut edited = text.to_owned();
+        let cursor = insert_mention(&mut edited, range, "klaus");
+        assert_eq!(edited, "Caf\u{e9} @klaus walks");
+        assert_eq!(cursor, 12);
+        assert!(query("mail@example", 12).is_none());
+        assert!(query("@klaus walks", 12).is_none());
+    }
+
+    #[test]
+    fn mentions_require_exact_valid_handles_without_matching_unicode_prefixes() {
+        let mut project = Project::new("mentions");
+        let concept = project.add_concept(ConceptKind::Character);
+        project
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == concept)
+            .unwrap()
+            .reference_name = "klaus".into();
+        assert!(referenced(&project, "mail@klaus").unwrap().is_empty());
+        assert_eq!(
+            referenced(&project, "@klaus, then @klaus.").unwrap().len(),
+            1
+        );
+        assert!(referenced(&project, "@klaus\u{e9}").is_err());
+        for invalid in ["", "_klaus", "-klaus", "Klaus", "klaus.name", "klaus name"] {
+            assert!(!valid_handle(invalid));
+        }
+        assert!(valid_handle(&"a".repeat(32)));
+        assert!(!valid_handle(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn autocomplete_keeps_the_cursor_after_clicking_out_of_the_editor() {
+        let ctx = egui::Context::default();
+        let project = Project::new("highlighted editor focus");
+        let editor = egui::Id::new("mention-focus");
+        let mut text = "@klaus".to_string();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut output = highlighted_prompt_editor(ui, &project, &mut text, editor);
+                output
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(6),
+                    )));
+                output.state.store(ctx, editor);
+                output.response.request_focus();
+            });
+        });
+        let mut cursor = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.memory_mut(|memory| memory.surrender_focus(editor));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = highlighted_prompt_editor(ui, &project, &mut text, editor);
+                assert!(output.cursor_range.is_none());
+                cursor = suggestion_cursor(&output);
+            });
+        });
+        assert_eq!(
+            cursor,
+            Some(6),
+            "a suggestion click must retain its original mention range"
+        );
+    }
+}

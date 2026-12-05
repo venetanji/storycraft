@@ -1,0 +1,1244 @@
+use crate::model::{Asset, ConceptKind, DesignRole, Kind, Node, Project};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ReferenceInput {
+    pub asset_id: String,
+    pub concept_id: Option<String>,
+    pub role: String,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_asset_id: Option<String>,
+    #[serde(default)]
+    pub ai_generated: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TimedKeyframe {
+    pub seconds: f64,
+    pub image: ReferenceInput,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ConceptSnapshot {
+    pub id: String,
+    pub title: String,
+    pub category: ConceptKind,
+    pub description: String,
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub reference_consent: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GraphInputSnapshot {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub references: Vec<String>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct CompiledInputs {
+    pub authored_prompt: String,
+    pub effective_prompt: String,
+    pub concepts: Vec<ConceptSnapshot>,
+    pub references: Vec<ReferenceInput>,
+    pub first_frame: Option<ReferenceInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timed_keyframes: Vec<TimedKeyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<crate::continuity::BoundaryReference>,
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graph_inputs: Vec<GraphInputSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library_bindings: Vec<crate::bfl::LibraryBinding>,
+}
+
+pub(crate) fn reference(
+    asset: &Asset,
+    node: Option<&Node>,
+    name: String,
+    role: &str,
+) -> Result<ReferenceInput, String> {
+    if asset.kind != Kind::Image || !Path::new(&asset.path).is_file() {
+        return Err(format!(
+            "{} needs a downloaded image. Generate or import the image before review.",
+            node.map_or(asset.name.as_str(), |n| n.title.as_str())
+        ));
+    }
+    Ok(ReferenceInput {
+        asset_id: asset.id.clone(),
+        concept_id: node
+            .filter(|n| n.concept_kind.is_some())
+            .map(|n| n.id.clone()),
+        role: role.into(),
+        name,
+        path: PathBuf::from(&asset.path),
+        sha256: asset.frame_provenance.as_ref().map(|p| p.sha256.clone()),
+        remote_asset_id: (asset.backend == crate::model::Backend::BflStudio
+            && asset.origin == crate::bfl::BASE)
+            .then(|| asset.remote_asset_id.clone())
+            .flatten(),
+        ai_generated: asset.backend == crate::model::Backend::BflStudio
+            && asset.origin == crate::bfl::BASE
+            && asset.remote_asset_id.is_some(),
+    })
+}
+
+pub fn compile(
+    project: &Project,
+    shot_id: Option<&str>,
+    node_id: Option<&str>,
+    kind: &Kind,
+    model: &str,
+    prompt: &str,
+) -> Result<CompiledInputs, String> {
+    compile_with_variants(
+        project,
+        shot_id,
+        node_id,
+        kind,
+        model,
+        prompt,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn compile_with_variants(
+    project: &Project,
+    shot_id: Option<&str>,
+    node_id: Option<&str>,
+    kind: &Kind,
+    model: &str,
+    prompt: &str,
+    variants: &BTreeMap<String, String>,
+) -> Result<CompiledInputs, String> {
+    let mut result = CompiledInputs {
+        authored_prompt: prompt.into(),
+        effective_prompt: prompt.into(),
+        ..Default::default()
+    };
+    let shot = shot_id
+        .map(|id| {
+            project
+                .shots
+                .iter()
+                .find(|s| s.id == id)
+                .ok_or("The target shot no longer exists. Prepare this request again.")
+        })
+        .transpose()?;
+    let mut concepts = shot.map_or_else(Vec::new, |s| project.concepts_for_shot(&s.id));
+    let upstream_node_id = node_id.or_else(|| {
+        shot.and_then(|shot| {
+            project
+                .nodes
+                .iter()
+                .find(|node| node.shot_id.as_deref() == Some(shot.id.as_str()))
+                .map(|node| node.id.as_str())
+        })
+    });
+    let upstream = if let Some(id) = upstream_node_id {
+        project.upstream_reference_nodes(id)?
+    } else {
+        vec![]
+    };
+    for node in &upstream {
+        if node.concept_kind.is_some() && !concepts.iter().any(|n| n.id == node.id) {
+            concepts.push(node);
+        }
+    }
+    for text in std::iter::once(prompt).chain(
+        upstream
+            .iter()
+            .filter(|n| n.concept_kind.is_none())
+            .map(|n| n.prompt.as_str()),
+    ) {
+        for node in crate::mentions::referenced(project, text)? {
+            if !concepts.iter().any(|n| n.id == node.id) {
+                concepts.push(node);
+            }
+        }
+    }
+    if *kind == Kind::Image && model == "flux-3-1-image" && concepts.len() > 8 {
+        return Err("FLUX 3.1 Image supports at most eight concepts per image. Remove a concept before generation.".into());
+    }
+    let mut names = HashSet::new();
+    let mut directions = Vec::new();
+    for node in concepts {
+        let category = node
+            .concept_kind
+            .ok_or("Reference node has no concept category")?;
+        let name = crate::mentions::concept_handle(node);
+        if !crate::mentions::valid_handle(&name) {
+            return Err(format!("{} needs a reference handle using 1-32 lowercase letters, numbers, hyphens or underscores, starting with a letter or number.",node.title));
+        }
+        if !names.insert(name.clone()) {
+            return Err(format!(
+                "The reference handle @{name} is ambiguous. Rename one concept's handle."
+            ));
+        }
+        let asset=if let Some(id)=variants.get(&node.id) {
+            if !node.reference_asset_ids().contains(&id.as_str()) {return Err(format!("The chosen image variant for {} was removed. Choose another variant.",node.title));}
+            project.assets.iter().find(|a|&a.id==id&&a.kind==Kind::Image)
+        }else{project.selected_concept_variant(&node.id,shot_id)?}.ok_or_else(||format!("{} needs a selected image variant. Generate or import an image in its design graph.",node.title))?;
+        result.concepts.push(ConceptSnapshot {
+            id: node.id.clone(),
+            title: node.title.clone(),
+            category,
+            description: node.prompt.clone(),
+            references: vec![asset.id.clone()],
+            handle: name.clone(),
+            reference_consent: node.reference_consent,
+        });
+        let number = result.references.len() + 1;
+        let target = if *kind == Kind::Image {
+            format!("image {number}")
+        } else {
+            format!("@{name}")
+        };
+        directions.push(match category {
+            ConceptKind::Character => format!(
+                "{} has the appearance and clothing of the person in {target}.",
+                node.title
+            ),
+            ConceptKind::Prop => format!(
+                "{} has the shape and materials shown in {target}.",
+                node.title
+            ),
+            ConceptKind::Location => {
+                format!("The setting matches the layout and architecture in {target}.")
+            }
+            ConceptKind::Style => {
+                format!("The lighting, color and image treatment follow {target}.")
+            }
+            ConceptKind::Moodboard => format!("The mood and visual atmosphere follow {target}."),
+        });
+        if !node.prompt.trim().is_empty() {
+            directions.push(format!("{}: {}", node.title, node.prompt));
+        }
+        result
+            .references
+            .push(reference(asset, Some(node), name, category.label())?);
+    }
+    for node in upstream.into_iter().filter(|n| n.concept_kind.is_none()) {
+        let assets = if node.design_role == Some(DesignRole::Generator)
+            || node.design_role == Some(DesignRole::Output)
+        {
+            let id = node.selected_image_id().ok_or_else(|| {
+                format!(
+                    "Generate {} before using its output as an input.",
+                    node.title
+                )
+            })?;
+            if !node.reference_asset_ids().contains(&id) {
+                return Err(format!(
+                    "The selected output for {} was removed. Select another generated image.",
+                    node.title
+                ));
+            }
+            vec![project
+                .assets
+                .iter()
+                .find(|a| a.id == id && a.kind == Kind::Image)
+                .ok_or_else(|| {
+                    format!(
+                        "{} has no valid generated image. Generate it again.",
+                        node.title
+                    )
+                })?]
+        } else {
+            project.reference_assets_for_node(&node.id)?
+        };
+        result.graph_inputs.push(GraphInputSnapshot {
+            id: node.id.clone(),
+            title: node.title.clone(),
+            description: node.prompt.clone(),
+            references: assets.iter().map(|a| a.id.clone()).collect(),
+        });
+        if !node.prompt.trim().is_empty() {
+            directions.push(format!("{}: {}", node.title, node.prompt));
+        }
+        for asset in assets {
+            let number = result.references.len() + 1;
+            let mut name = format!("graph-image-{number}");
+            while names.contains(&name) {
+                name.push('x');
+            }
+            names.insert(name.clone());
+            let target = if *kind == Kind::Image {
+                format!("image {number}")
+            } else {
+                format!("@{name}")
+            };
+            directions.push(format!(
+                "Use {target} as the visual input for {}.",
+                node.title
+            ));
+            result
+                .references
+                .push(reference(asset, Some(node), name, "Graph image input")?);
+        }
+    }
+    if *kind == Kind::Video {
+        if let Some(shot) = shot {
+            if let Some(boundary) = &shot.continuity {
+                result.boundary = Some(boundary.clone());
+                validate_boundary(project, shot_id, &result)?;
+                if !["flux-3-video", "flux-3-max"].contains(&model) {
+                    return Err("An explicit start frame requires FLUX 3 keyframe video. Select that model or clear the start frame.".into());
+                }
+                let previous = project
+                    .shots
+                    .iter()
+                    .find(|s| s.id == boundary.previous_shot_id)
+                    .ok_or("The previous shot is missing")?;
+                if previous.video_asset.as_deref() != Some(&boundary.source_asset_id)
+                    || crate::continuity::outgoing_frame(
+                        previous,
+                        &boundary.source_asset_id,
+                        &boundary.source_info,
+                    )
+                    .map_err(|e| e.to_string())?
+                        != boundary.source_frame
+                {
+                    return Err("The previous shot's take or cut changed. Capture its outgoing frame again.".into());
+                }
+                let asset = project
+                    .assets
+                    .iter()
+                    .find(|a| a.id == boundary.image_asset_id && a.kind == Kind::Image)
+                    .ok_or("The selected boundary frame is missing")?;
+                result.first_frame = Some(reference(
+                    asset,
+                    None,
+                    "start-frame".into(),
+                    "Exact first frame",
+                )?);
+            } else if shot.use_anchor && ["flux-3-video", "flux-3-max"].contains(&model) {
+                let asset = project
+                    .assets
+                    .iter()
+                    .find(|a| Some(&a.id) == shot.anchor_asset.as_ref() && a.kind == Kind::Image)
+                    .ok_or("Generate or select an anchor image first")?;
+                result.first_frame = Some(reference(
+                    asset,
+                    None,
+                    "start-frame".into(),
+                    "Exact first frame",
+                )?);
+            } else if shot.use_anchor && model == "flux-3-omni" {
+                let asset = project
+                    .assets
+                    .iter()
+                    .find(|a| Some(&a.id) == shot.anchor_asset.as_ref() && a.kind == Kind::Image)
+                    .ok_or("Generate or select an anchor image first")?;
+                let mut name = "shot-anchor".to_string();
+                while names.contains(&name) {
+                    name.push('x');
+                }
+                result
+                    .references
+                    .push(reference(asset, None, name.clone(), "Shot anchor")?);
+                directions.push(format!(
+                    "Use @{name} as the visual reference for this shot."
+                ));
+            }
+        }
+        if !result.references.is_empty() && model != "flux-3-omni" {
+            let required = result
+                .references
+                .iter()
+                .map(|reference| format!("@{}", reference.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("This video model cannot attach the required images directly ({required}). Choose FLUX 3.1 Omni video to retain the linked concept and graph images. A pinned start frame does not replace these references."));
+        }
+        if model == "flux-3-omni" && result.references.len() > 8 {
+            return Err(format!("FLUX 3.1 Omni video supports at most eight references, including graph images and the optional shot anchor. This request needs {}. Revise the reference plan while retaining all required concept images.",result.references.len()));
+        }
+        if model == "flux-3-omni"
+            && result
+                .references
+                .iter()
+                .any(|reference| reference.name.len() < 2)
+        {
+            return Err("Video reference aliases need 2-32 lowercase letters, digits, underscores or hyphens. Rename the concept handle before syncing its image.".into());
+        }
+    }
+    if result.references.is_empty()
+        && result.first_frame.is_none()
+        && project
+            .prompts
+            .iter()
+            .any(|source| source.needs_references && source.text.trim() == prompt.trim())
+    {
+        return Err("This saved prompt requires reference images. Add images to its References stage or attach a concept image before generation.".into());
+    }
+    if !directions.is_empty() {
+        result.effective_prompt.push_str("\n\n");
+        result.effective_prompt.push_str(&directions.join(" "));
+    }
+    if *kind == Kind::Image {
+        result.effective_prompt = crate::mentions::image_prompt(
+            &result.effective_prompt,
+            &result
+                .references
+                .iter()
+                .map(|reference| reference.name.as_str())
+                .collect::<Vec<_>>(),
+        );
+    }
+    Ok(result)
+}
+
+pub fn validate_boundary(
+    project: &Project,
+    shot_id: Option<&str>,
+    inputs: &CompiledInputs,
+) -> Result<(), String> {
+    let Some(boundary) = &inputs.boundary else {
+        return Ok(());
+    };
+    let index = project
+        .shots
+        .iter()
+        .position(|s| Some(s.id.as_str()) == shot_id)
+        .ok_or("The continuity target was removed. Prepare the shot again.")?;
+    let target = &project.shots[index];
+    let previous = project.shots[..index]
+        .iter()
+        .rev()
+        .find(|s| s.scene == target.scene)
+        .filter(|s| s.id == boundary.previous_shot_id)
+        .ok_or(
+            "The preceding shot changed after capture. Capture and prepare the current cut again.",
+        )?;
+    if target.continuity.as_ref() != Some(boundary)
+        || previous.video_asset.as_deref() != Some(boundary.source_asset_id.as_str())
+        || crate::continuity::outgoing_frame(
+            previous,
+            &boundary.source_asset_id,
+            &boundary.source_info,
+        )
+        .map_err(|e| e.to_string())?
+            != boundary.source_frame
+    {
+        return Err("The previous take, cut or pinned boundary changed after review. Capture and prepare it again.".into());
+    }
+    Ok(())
+}
+
+pub fn freeze_files(root: &Path, inputs: &mut CompiledInputs) -> Result<(), String> {
+    if inputs.references.is_empty()
+        && inputs.first_frame.is_none()
+        && inputs.timed_keyframes.is_empty()
+    {
+        return Ok(());
+    }
+    let assets = root
+        .join("assets")
+        .canonicalize()
+        .map_err(|e| format!("Could not open the workspace asset directory: {e}"))?;
+    let mut frozen = inputs.clone();
+    for reference in frozen
+        .references
+        .iter_mut()
+        .chain(frozen.first_frame.iter_mut())
+        .chain(
+            frozen
+                .timed_keyframes
+                .iter_mut()
+                .map(|frame| &mut frame.image),
+        )
+    {
+        let path = reference
+            .path
+            .canonicalize()
+            .map_err(|e| format!("{} is missing or unreadable: {e}", reference.name))?;
+        if !path.starts_with(&assets) || !path.is_file() {
+            return Err(format!("{} must be a local image inside this workspace's assets directory. Import it again.",reference.name));
+        }
+        let metadata = std::fs::metadata(&path)
+            .map_err(|e| format!("Could not inspect {}: {e}", reference.name))?;
+        if metadata.len() == 0 || metadata.len() > 32 * 1024 * 1024 {
+            return Err(format!(
+                "{} must be a nonempty image no larger than 32 MiB.",
+                reference.name
+            ));
+        }
+        if !matches!(
+            path.extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("png" | "jpg" | "jpeg" | "webp")
+        ) {
+            return Err(format!("{} must be PNG, JPEG or WebP.", reference.name));
+        }
+        let output = Command::new("sha256sum")
+            .arg("--")
+            .arg(&path)
+            .output()
+            .map_err(|e| format!("Could not fingerprint {}: {e}", reference.name))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let digest = text.split_whitespace().next().unwrap_or("");
+        if !output.status.success()
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!("Could not fingerprint {}.", reference.name));
+        }
+        if reference
+            .sha256
+            .as_ref()
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(digest))
+        {
+            return Err(format!("{} changed since it was selected. Capture or select the image again before review.",reference.name));
+        }
+        reference.path = path;
+        reference.sha256 = Some(digest.to_ascii_lowercase());
+    }
+    *inputs = frozen;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_source_that_requires_images_cannot_be_submitted_as_text_only() {
+        let (_dir, mut project, _person, _location) = fixture();
+        let prompt = "Image 1 is the identity reference for the same character.";
+        project.prompts.push(PromptRecord {
+            id: "dependent".into(),
+            title: "Reference casting".into(),
+            category: "Characters".into(),
+            kind: Kind::Image,
+            text: prompt.into(),
+            sources: vec![],
+            needs_references: true,
+            generation: Generation::default(),
+        });
+        assert!(
+            compile(&project, None, None, &Kind::Image, "flux-3-1-image", prompt)
+                .err()
+                .unwrap()
+                .contains("requires reference images")
+        );
+        assert!(compile(
+            &project,
+            Some("shot"),
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            prompt
+        )
+        .is_ok());
+    }
+    use crate::model::*;
+
+    #[test]
+    fn image_concept_limit_is_checked_before_uploading_or_reviewing_inputs() {
+        let (_dir, mut project, _, _) = fixture();
+        let mut prompt = String::new();
+        for index in 0..9 {
+            let id = project.add_concept(ConceptKind::Prop);
+            let node = project.nodes.iter_mut().find(|node| node.id == id).unwrap();
+            node.reference_name = format!("prop{index}");
+            node.asset = Some("face".into());
+            prompt.push_str(&format!("@prop{index} "));
+        }
+        assert!(compile(
+            &project,
+            None,
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            &prompt
+        )
+        .err()
+        .unwrap()
+        .contains("eight concepts"));
+    }
+
+    fn fixture() -> (tempfile::TempDir, Project, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        let mut p = Project::new("test");
+        p.scenes.push(Scene {
+            id: "scene".into(),
+            ..Default::default()
+        });
+        p.shots.push(Shot {
+            id: "shot".into(),
+            scene: "scene".into(),
+            ..Default::default()
+        });
+        for id in ["face", "costume", "room"] {
+            let path = dir.path().join("assets").join(format!("{id}.png"));
+            std::fs::write(&path, id.as_bytes()).unwrap();
+            p.assets.push(Asset {
+                id: id.into(),
+                path: path.to_string_lossy().into(),
+                kind: Kind::Image,
+                ..Default::default()
+            });
+        }
+        let person = p.add_concept(ConceptKind::Character);
+        let location = p.add_concept(ConceptKind::Location);
+        let n = p.nodes.iter_mut().find(|n| n.id == person).unwrap();
+        n.title = "Klaus".into();
+        n.reference_name = "young-klaus".into();
+        n.asset = Some("face".into());
+        n.reference_assets = vec!["costume".into()];
+        let n = p.nodes.iter_mut().find(|n| n.id == location).unwrap();
+        n.title = "Tavern".into();
+        n.reference_name = "tavern".into();
+        n.asset = Some("room".into());
+        p.bind_concept(&person, "shot").unwrap();
+        p.bind_concept(&location, "shot").unwrap();
+        (dir, p, person, location)
+    }
+
+    #[test]
+    fn shot_inputs_select_one_variant_per_concept_and_freeze_the_source() {
+        let (_dir, mut p, person, _) = fixture();
+        p.bind_concept_variant(&person, "shot", "costume").unwrap();
+        let authored = "Klaus carries plates through the tavern.";
+        let inputs = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            authored,
+        )
+        .unwrap();
+        assert_eq!(inputs.authored_prompt, authored);
+        assert_eq!(
+            inputs
+                .references
+                .iter()
+                .map(|r| r.asset_id.as_str())
+                .collect::<Vec<_>>(),
+            ["costume", "room"]
+        );
+        assert_eq!(
+            inputs
+                .references
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            ["young-klaus", "tavern"]
+        );
+        assert!(inputs.effective_prompt.contains("image 1"));
+        assert!(inputs.effective_prompt.contains("image 2"));
+        p.nodes.iter_mut().find(|n| n.id == person).unwrap().title = "Changed".into();
+        p.bind_concept_variant(&person, "shot", "face").unwrap();
+        assert_eq!(inputs.concepts[0].title, "Klaus");
+        assert_eq!(inputs.concepts[0].references, ["costume"]);
+    }
+
+    #[test]
+    fn explicit_mentions_resolve_real_images_and_request_choices_do_not_change_defaults() {
+        let (_dir, p, person, _) = fixture();
+        let variants = std::collections::BTreeMap::from([(person.clone(), "costume".into())]);
+        let input = compile_with_variants(
+            &p,
+            None,
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "@young-klaus walks.",
+            &variants,
+        )
+        .unwrap();
+        assert_eq!(input.references.len(), 1);
+        assert_eq!(input.references[0].asset_id, "costume");
+        assert_eq!(
+            input.references[0].concept_id.as_deref(),
+            Some(person.as_str())
+        );
+        assert_eq!(
+            p.selected_concept_variant(&person, None)
+                .unwrap()
+                .unwrap()
+                .id,
+            "face"
+        );
+        assert!(input.effective_prompt.contains("@young-klaus"));
+        assert!(compile(
+            &p,
+            None,
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "@unknown walks"
+        )
+        .err()
+        .unwrap()
+        .contains("unknown"));
+    }
+
+    #[test]
+    fn concept_handles_are_valid_unambiguous_and_always_require_images() {
+        let (_dir, mut p, person, location) = fixture();
+        p.nodes
+            .iter_mut()
+            .find(|n| n.id == location)
+            .unwrap()
+            .reference_name = "young-klaus".into();
+        assert!(compile(
+            &p,
+            None,
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "@young-klaus"
+        )
+        .err()
+        .unwrap()
+        .contains("ambiguous"));
+        p.nodes
+            .iter_mut()
+            .find(|n| n.id == location)
+            .unwrap()
+            .reference_name = "tavern".into();
+        p.nodes
+            .iter_mut()
+            .find(|n| n.id == person)
+            .unwrap()
+            .reference_name = "Bad Handle".into();
+        assert!(compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "Walking"
+        )
+        .is_err());
+        let n = p.nodes.iter_mut().find(|n| n.id == person).unwrap();
+        n.reference_name = "young-klaus".into();
+        n.asset = None;
+        n.reference_assets.clear();
+        n.prompt = "A specific face".into();
+        assert!(compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "Walking"
+        )
+        .err()
+        .unwrap()
+        .contains("image"));
+    }
+
+    #[test]
+    fn generator_compiles_immediate_inputs_and_excludes_its_previous_output() {
+        let (_dir, mut p, concept, _) = fixture();
+        p.ensure_concept_graph(&concept).unwrap();
+        let generator = p
+            .nodes
+            .iter()
+            .find(|n| {
+                n.graph_scope.as_deref() == Some(&concept)
+                    && n.design_role == Some(DesignRole::Generator)
+            })
+            .unwrap()
+            .id
+            .clone();
+        let refs = p
+            .nodes
+            .iter_mut()
+            .find(|n| {
+                n.graph_scope.as_deref() == Some(&concept)
+                    && n.design_role == Some(DesignRole::References)
+            })
+            .unwrap();
+        refs.asset = Some("room".into());
+        let note = p
+            .nodes
+            .iter_mut()
+            .find(|n| {
+                n.graph_scope.as_deref() == Some(&concept)
+                    && n.design_role == Some(DesignRole::Prompt)
+            })
+            .unwrap();
+        note.prompt = "A linen apron".into();
+        p.nodes
+            .iter_mut()
+            .find(|n| n.id == generator)
+            .unwrap()
+            .asset = Some("costume".into());
+        let input = compile(
+            &p,
+            None,
+            Some(&generator),
+            &Kind::Image,
+            "flux-3-1-image",
+            "Make a portrait",
+        )
+        .unwrap();
+        assert_eq!(
+            input
+                .references
+                .iter()
+                .map(|r| r.asset_id.as_str())
+                .collect::<Vec<_>>(),
+            ["room"]
+        );
+        assert!(input.effective_prompt.contains("A linen apron"));
+        assert!(!input.references.iter().any(|r| r.asset_id == "costume"));
+    }
+
+    #[test]
+    fn connected_prompt_mentions_attach_the_selected_concept_image() {
+        let (_dir, mut p, concept, _) = fixture();
+        p.ensure_concept_graph(&concept).unwrap();
+        let generator = p
+            .nodes
+            .iter()
+            .find(|n| {
+                n.graph_scope.as_deref() == Some(&concept)
+                    && n.design_role == Some(DesignRole::Generator)
+            })
+            .unwrap()
+            .id
+            .clone();
+        p.nodes
+            .iter_mut()
+            .find(|n| {
+                n.graph_scope.as_deref() == Some(&concept)
+                    && n.design_role == Some(DesignRole::Prompt)
+            })
+            .unwrap()
+            .prompt = "A portrait of @young-klaus".into();
+        let input = compile(
+            &p,
+            None,
+            Some(&generator),
+            &Kind::Image,
+            "flux-3-1-image",
+            "Make a portrait",
+        )
+        .unwrap();
+        assert_eq!(input.references.len(), 1);
+        assert_eq!(input.references[0].asset_id, "face");
+    }
+
+    #[test]
+    fn freeze_rejects_asset_symlink_escape_without_changing_the_snapshot() {
+        use std::os::unix::fs::symlink;
+        let (dir, p, _, _) = fixture();
+        let mut input = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "A walk",
+        )
+        .unwrap();
+        let external = dir.path().join("external.png");
+        std::fs::write(&external, b"external reference").unwrap();
+        let link = dir.path().join("assets").join("escape.png");
+        symlink(&external, &link).unwrap();
+        input.references[1].path = link;
+        assert!(freeze_files(dir.path(), &mut input).is_err());
+        assert!(input.references.iter().all(|r| r.sha256.is_none()));
+    }
+
+    #[test]
+    fn freeze_hashes_local_images_and_rejects_changed_or_external_files() {
+        let (dir, p, _, _) = fixture();
+        let mut input = compile(
+            &p,
+            None,
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "@young-klaus",
+        )
+        .unwrap();
+        freeze_files(dir.path(), &mut input).unwrap();
+        assert_eq!(input.references[0].sha256.as_ref().unwrap().len(), 64);
+        std::fs::write(&input.references[0].path, b"different image").unwrap();
+        assert!(freeze_files(dir.path(), &mut input)
+            .err()
+            .unwrap()
+            .contains("changed"));
+        input.references[0].path = dir.path().join("outside.png");
+        input.references[0].sha256 = None;
+        std::fs::write(&input.references[0].path, b"outside assets").unwrap();
+        assert!(freeze_files(dir.path(), &mut input).is_err());
+    }
+
+    #[test]
+    fn timed_frames_are_hashed_and_changed_bytes_fail_atomically() {
+        let (dir, p, _, _) = fixture();
+        let mut input = compile(
+            &p,
+            None,
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "@young-klaus",
+        )
+        .unwrap();
+        input.timed_keyframes.push(TimedKeyframe {
+            seconds: 1.5,
+            image: input.references[0].clone(),
+        });
+        freeze_files(dir.path(), &mut input).unwrap();
+        let frozen_hash = input.timed_keyframes[0].image.sha256.clone().unwrap();
+        assert_eq!(frozen_hash.len(), 64);
+        std::fs::write(
+            &input.timed_keyframes[0].image.path,
+            b"changed after review",
+        )
+        .unwrap();
+        assert!(freeze_files(dir.path(), &mut input)
+            .unwrap_err()
+            .contains("changed"));
+        assert_eq!(
+            input.timed_keyframes[0].image.sha256.as_ref().unwrap(),
+            &frozen_hash
+        );
+    }
+
+    #[test]
+    fn frozen_continuity_rejects_edits_after_preparation() {
+        let (_dir, mut p, _, _) = fixture();
+        let scene = p.shots[0].scene.clone();
+        let boundary = crate::continuity::BoundaryReference {
+            previous_shot_id: "previous".into(),
+            source_asset_id: "take".into(),
+            image_asset_id: "room".into(),
+            source_frame: 23,
+            source_info: crate::continuity::VideoInfo {
+                frames: 48,
+                fps_num: 24,
+                fps_den: 1,
+                width: 320,
+                height: 176,
+            },
+        };
+        p.shots.insert(
+            0,
+            crate::model::Shot {
+                id: "previous".into(),
+                scene: scene.clone(),
+                video_asset: Some("take".into()),
+                duration: 1.,
+                ..Default::default()
+            },
+        );
+        p.shots[1].continuity = Some(boundary.clone());
+        let inputs = CompiledInputs {
+            boundary: Some(boundary),
+            ..Default::default()
+        };
+        assert!(validate_boundary(&p, Some("shot"), &inputs).is_ok());
+        p.shots[0].duration = 1.5;
+        assert!(validate_boundary(&p, Some("shot"), &inputs).is_err());
+        p.shots[0].duration = 1.;
+        p.shots[0].video_asset = Some("another-take".into());
+        assert!(validate_boundary(&p, Some("shot"), &inputs).is_err());
+        p.shots[0].video_asset = Some("take".into());
+        p.shots[1].continuity = None;
+        assert!(validate_boundary(&p, Some("shot"), &inputs).is_err());
+        p.shots[1].continuity = inputs.boundary.clone();
+        p.shots.insert(
+            1,
+            crate::model::Shot {
+                id: "interposed".into(),
+                scene,
+                ..Default::default()
+            },
+        );
+        assert!(
+            validate_boundary(&p, Some("shot"), &inputs).is_err(),
+            "a new predecessor changes the actual cut even if the old source take is intact"
+        );
+    }
+
+    #[test]
+    fn omni_rejects_aliases_the_provider_would_drop_before_sync() {
+        let (_dir, mut p, person, _) = fixture();
+        p.nodes
+            .iter_mut()
+            .find(|n| n.id == person)
+            .unwrap()
+            .reference_name = "k".into();
+        let error = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .err()
+        .expect("The provider silently drops one-character aliases");
+        assert!(error.contains("alias"));
+        assert!(error.contains("2-32"));
+    }
+
+    #[test]
+    fn keyframe_video_rejects_required_concept_images_even_with_start_frame() {
+        let (_dir, mut p, _, _) = fixture();
+        p.shots[0].anchor_asset = Some("face".into());
+        p.shots[0].use_anchor = true;
+        let edges = p.edges.clone();
+        for model in ["flux-3-video", "flux-3-max"] {
+            let error = compile(&p, Some("shot"), None, &Kind::Video, model, "A walk")
+                .err()
+                .expect("A pinned frame must not silently replace required concept images");
+            assert!(error.contains("directly"));
+            assert!(error.contains("Omni"));
+            assert!(error.contains("young-klaus"));
+        }
+        assert_eq!(p.edges, edges);
+    }
+
+    #[test]
+    fn keyframe_only_video_without_required_references_keeps_its_start_frame() {
+        let (_dir, mut p, _, _) = fixture();
+        p.shots.push(Shot {
+            id: "unbound-shot".into(),
+            anchor_asset: Some("room".into()),
+            use_anchor: true,
+            ..Default::default()
+        });
+        for model in ["flux-3-video", "flux-3-max"] {
+            let input = compile(
+                &p,
+                Some("unbound-shot"),
+                None,
+                &Kind::Video,
+                model,
+                "The empty room.",
+            )
+            .unwrap();
+            assert!(input.references.is_empty());
+            assert!(input.concepts.is_empty());
+            assert_eq!(input.first_frame.unwrap().asset_id, "room");
+        }
+    }
+
+    #[test]
+    fn keyframe_video_rejects_graph_images_even_with_start_frame() {
+        let (_dir, mut p, _, _) = fixture();
+        p.shots.push(Shot {
+            id: "graph-shot".into(),
+            anchor_asset: Some("face".into()),
+            use_anchor: true,
+            ..Default::default()
+        });
+        let source = p.add_node(Kind::Image);
+        p.nodes.iter_mut().find(|n| n.id == source).unwrap().asset = Some("room".into());
+        let target = p.add_shot_node("graph-shot").unwrap();
+        p.connect(&source, &target);
+        let error = compile(
+            &p,
+            Some("graph-shot"),
+            None,
+            &Kind::Video,
+            "flux-3-max",
+            "The empty room.",
+        )
+        .err()
+        .expect("A graph image must not be dropped when a start frame is pinned");
+        assert!(error.contains("directly"));
+        assert!(error.contains("Omni"));
+    }
+
+    #[test]
+    fn omni_shot_preparation_keeps_images_linked_to_its_canvas_node() {
+        let (_dir, mut p, _, _) = fixture();
+        let source = p.add_node(Kind::Image);
+        p.nodes.iter_mut().find(|n| n.id == source).unwrap().asset = Some("costume".into());
+        let target = p.add_shot_node("shot").unwrap();
+        p.connect(&source, &target);
+        let input = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .unwrap();
+        assert_eq!(input.references.len(), 3);
+        assert_eq!(input.references[2].asset_id, "costume");
+        assert_eq!(input.references[2].name, "graph-image-3");
+        assert_eq!(input.graph_inputs[0].references, ["costume"]);
+        assert!(input
+            .effective_prompt
+            .contains("Use @graph-image-3 as the visual input"));
+    }
+
+    #[test]
+    fn omni_video_keeps_selected_character_image_and_optional_anchor_directly() {
+        let (_dir, mut p, person, _) = fixture();
+        p.bind_concept_variant(&person, "shot", "costume").unwrap();
+        p.shots[0].anchor_asset = Some("face".into());
+        p.shots[0].use_anchor = true;
+        let input = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .unwrap();
+        assert!(input.first_frame.is_none());
+        assert_eq!(
+            input
+                .references
+                .iter()
+                .map(|r| (r.asset_id.as_str(), r.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("costume", "young-klaus"),
+                ("room", "tavern"),
+                ("face", "shot-anchor")
+            ]
+        );
+        assert_eq!(
+            input.references[0].concept_id.as_deref(),
+            Some(person.as_str())
+        );
+        assert_eq!(input.concepts[0].references, ["costume"]);
+        assert!(input.effective_prompt.contains("person in @young-klaus"));
+        assert!(input.effective_prompt.contains("@shot-anchor"));
+
+        let overrides = BTreeMap::from([(person.clone(), "face".into())]);
+        let overridden = compile_with_variants(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(overridden.references[0].asset_id, "face");
+        assert_eq!(overridden.concepts[0].references, ["face"]);
+        assert_eq!(p.shots[0].concept_variants[&person], "costume");
+    }
+
+    #[test]
+    fn omni_video_missing_required_character_image_fails_despite_existing_anchor() {
+        let (_dir, mut p, _, _) = fixture();
+        p.shots[0].anchor_asset = Some("room".into());
+        p.shots[0].use_anchor = true;
+        std::fs::remove_file(&p.assets[0].path).unwrap();
+        let error = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .err()
+        .expect("Missing required character images must fail in the native compiler");
+        assert!(error.contains("Klaus"));
+        assert!(error.contains("downloaded image"));
+    }
+
+    #[test]
+    fn omni_video_reference_limit_counts_the_optional_anchor() {
+        let (_dir, mut p, _, _) = fixture();
+        for index in 0..6 {
+            let prop = p.add_concept(ConceptKind::Prop);
+            let node = p.nodes.iter_mut().find(|n| n.id == prop).unwrap();
+            node.reference_name = format!("prop-{index}");
+            node.asset = Some("costume".into());
+            p.bind_concept(&prop, "shot").unwrap();
+        }
+        p.shots[0].anchor_asset = Some("face".into());
+        p.shots[0].use_anchor = true;
+        let error = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .err()
+        .expect("Eight concepts plus an anchor exceed Omni's reference limit");
+        assert!(error.contains("eight"));
+        assert!(error.contains("anchor"));
+
+        p.shots[0].use_anchor = false;
+        let input = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .unwrap();
+        assert_eq!(input.references.len(), 8);
+    }
+
+    #[test]
+    fn missing_files_and_stale_boundary_cuts_fail_before_review() {
+        let (_dir, mut p, _, _) = fixture();
+        std::fs::remove_file(&p.assets[0].path).unwrap();
+        assert!(compile(
+            &p,
+            None,
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "@young-klaus"
+        )
+        .is_err());
+        std::fs::write(&p.assets[0].path, b"restored image").unwrap();
+        p.shots.insert(
+            0,
+            Shot {
+                id: "previous".into(),
+                video_asset: Some("new-take".into()),
+                duration: 2.,
+                ..Default::default()
+            },
+        );
+        p.shots[1].continuity = Some(crate::continuity::BoundaryReference {
+            previous_shot_id: "previous".into(),
+            source_asset_id: "old-take".into(),
+            image_asset_id: "room".into(),
+            source_frame: 23,
+            source_info: crate::continuity::VideoInfo {
+                frames: 48,
+                fps_num: 24,
+                fps_den: 1,
+                width: 320,
+                height: 176,
+            },
+        });
+        let error = compile(&p, Some("shot"), None, &Kind::Video, "flux-3-max", "A walk")
+            .err()
+            .unwrap();
+        assert!(error.contains("changed"));
+    }
+}

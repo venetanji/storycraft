@@ -1,0 +1,24 @@
+[package]
+name = "storycraft"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.31"
+egui_extras = { version = "0.31", features = ["all_loaders"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "process"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+rfd = "0.15"
+directories = "6"
+anyhow = "1"
+libmpv2 = "=7.0.1"
+libmpv2-sys = "=4.0.1"
+socket2 = "=0.6.5"
+
+[dev-dependencies]
+tempfile = "3"

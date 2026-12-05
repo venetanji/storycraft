@@ -1,0 +1,265 @@
+{
+  "baseline": "Unversioned completed Storycraft source, 5 December 2026",
+  "baseline_tree_sha256": "c3b37258a6eb90e28d89ba26a6f5195f6ced1699354c89eef99eca21731666bc",
+  "baseline_files": [
+    {
+      "path": "Cargo.toml",
+      "bytes": 764,
+      "sha256": "925bbb9f66b82a5de16f3c2005c081a9344a24cc106937e90e2a4361dc9fc397"
+    },
+    {
+      "path": "Cargo.lock",
+      "bytes": 131698,
+      "sha256": "61e59e1e87c6f79a4c2d9e3071433d9bd42a020a8a1973d0e168d7fbfd13793a"
+    },
+    {
+      "path": "README.md",
+      "bytes": 12783,
+      "sha256": "3fb2858fe2d565fb92083ef3a62d773925d55e506db0b90c83bf45cfbf6d0fb6"
+    },
+    {
+      "path": "src/api.rs",
+      "bytes": 15469,
+      "sha256": "3fd9376bcca01b02baa032dec4403ec1fcfb76b5e21f6734faec3bc3a35a5df9"
+    },
+    {
+      "path": "src/bfl.rs",
+      "bytes": 5551,
+      "sha256": "425ecfb92dd231c9f2bc6b919462ac0200f2306d4dd9081922de0d6fae9c91a6"
+    },
+    {
+      "path": "src/canvas.rs",
+      "bytes": 38655,
+      "sha256": "ebc8533415f08b24c894a01aa22043ec2ca120cfe8eb29ce63e59c1651ccb32c"
+    },
+    {
+      "path": "src/character_sheet.rs",
+      "bytes": 4556,
+      "sha256": "9441b1ba0798b5c9f67addbb63d42d77f9610a70edfb60381f4ceef742188139"
+    },
+    {
+      "path": "src/concept_import.rs",
+      "bytes": 25220,
+      "sha256": "f762bb6c3437b8351511250ad472a3b96ab22ac670d3463f908bf8964cea5a6c"
+    },
+    {
+      "path": "src/concepts.rs",
+      "bytes": 39082,
+      "sha256": "d20a9a121a0045bdfd16028f9115c93c2855cf9515e5a4fd5563e9b3b2c55efc"
+    },
+    {
+      "path": "src/continuity.rs",
+      "bytes": 16299,
+      "sha256": "3884a7476e19faca57f61c9745b14c955f6d6d7cb80759f8cc2ba49a10ad8cfd"
+    },
+    {
+      "path": "src/control.rs",
+      "bytes": 80440,
+      "sha256": "7864e52183b30c82294dbdd680dbec1a510a9996fa7070bde181c4e15e94e5a5"
+    },
+    {
+      "path": "src/control_boundary.rs",
+      "bytes": 32093,
+      "sha256": "ce9e5c5c1309d811bf00f4ae690df62933998cb4c883a23e4ed3c97c4e95f8f5"
+    },
+    {
+      "path": "src/control_generation.rs",
+      "bytes": 66176,
+      "sha256": "78efe0338cdd8fa582a7282c19aaa8ad30fdc763d523df7292c2131a052296cc"
+    },
+    {
+      "path": "src/data_dir.rs",
+      "bytes": 2162,
+      "sha256": "0445e7d12f213a85d201e53bc4b38c79c320c4dd2c8b33ee6092a822a6a3beb4"
+    },
+    {
+      "path": "src/design_library.rs",
+      "bytes": 18080,
+      "sha256": "19b279b968a42b8c785670848a0152c9fe831708f3bec1d766fb8522e6abb110"
+    },
+    {
+      "path": "src/generation_review.rs",
+      "bytes": 5566,
+      "sha256": "b24c3fa58144dd5b4ab1f162714b69bac60aefd4bd905ddc7a997dc2ff71f0ea"
+    },
+    {
+      "path": "src/inputs.rs",
+      "bytes": 43592,
+      "sha256": "49b97066362b27e85cf943802840b78b00e1d2a5e7659517bb8d7659b312ec92"
+    },
+    {
+      "path": "src/interface.rs",
+      "bytes": 89733,
+      "sha256": "f774ff4f02408afff82d09c5bcacd84dac422837deed63b22478fd86cdc30ce3"
+    },
+    {
+      "path": "src/library_sync.rs",
+      "bytes": 5614,
+      "sha256": "e5e20c61edd4647d80e5348ee55d0acb8ede50a1f8b8110abbe783ea3be8ab39"
+    },
+    {
+      "path": "src/main.rs",
+      "bytes": 75920,
+      "sha256": "85747934bdfff11b35a6efbe7e6403f05e1c1dcacb892bb7a5f8e93b651b8688"
+    },
+    {
+      "path": "src/mentions.rs",
+      "bytes": 39994,
+      "sha256": "5c34a1c2dcbdc643e0ae3b0a802591284461665caf4b283b1bac7725b0e4a6f3"
+    },
+    {
+      "path": "src/model.rs",
+      "bytes": 65210,
+      "sha256": "5f712094df75d973c87a96cfacbe57e2f29a78c1d71a038ad8235dd1b972b9a1"
+    },
+    {
+      "path": "src/output.rs",
+      "bytes": 11726,
+      "sha256": "e14c6587dc616d2f45807fe1a99e9c5aaf4d168523c08c9a843c909172da4ad3"
+    },
+    {
+      "path": "src/preview.rs",
+      "bytes": 35901,
+      "sha256": "3d10e0fa6ac73ee0d733541bbbb1322d97ad34699b6558108dc51c5dd1c0d9ae"
+    },
+    {
+      "path": "src/project_io.rs",
+      "bytes": 2945,
+      "sha256": "7e1880eebffa734ea38632698fcfa4270106e39698e3411d7246e18bead81d3f"
+    },
+    {
+      "path": "src/sequence.rs",
+      "bytes": 8142,
+      "sha256": "7d5c3e09c20a3ac4413c590cc6c479b01fe2ab3224dcf3d9f0b8f7d3e848c566"
+    },
+    {
+      "path": "src/store.rs",
+      "bytes": 1515,
+      "sha256": "4de0c707bf67011ed6d3ae77c5f016f8346f22f6977f5df3e5f92bce5e6fb2a0"
+    },
+    {
+      "path": "src/ui_channel.rs",
+      "bytes": 1631,
+      "sha256": "eb3ff4bc474c6b58d18ff205279b4ec67d081ade6e6938074308e306834ec337"
+    },
+    {
+      "path": "scripts/bfl-auth.mjs",
+      "bytes": 9118,
+      "sha256": "0c08b3b733482c1173cd9415dd0b375ccf9eb7b3a9cbd9ad96fa965ab01ae6e9"
+    },
+    {
+      "path": "scripts/bfl-auth.test.mjs",
+      "bytes": 10954,
+      "sha256": "d23e1b9a07e9916260df82be3486c4f26c5755288cfc026c5d831300b01f1d80"
+    },
+    {
+      "path": "scripts/bfl-library.mjs",
+      "bytes": 29271,
+      "sha256": "609b89a6262dba5c50ac71f2743a64ec061924bed099b11fd1f93b47084911d9"
+    },
+    {
+      "path": "scripts/bfl-library.test.mjs",
+      "bytes": 32378,
+      "sha256": "6840a97ac45f61eaf195af6ac4b2c08fc7674bfebd0c82b16f783b2af186a0bd"
+    },
+    {
+      "path": "scripts/bfl-studio.mjs",
+      "bytes": 10424,
+      "sha256": "9ffb608bea97adffb924e23e2655bcf6bf2e9ab384d0fa6a66bea68a5f471582"
+    },
+    {
+      "path": "scripts/character-sheet-contract.mjs",
+      "bytes": 5872,
+      "sha256": "fb521cc240bfe6d1e4e749ab537ccd1247fecde051ddeb801147f2242d5eb571"
+    },
+    {
+      "path": "scripts/character-sheet-contract.test.mjs",
+      "bytes": 13206,
+      "sha256": "a5247b75ca03d760caba02b429efd6e875d77d341df5575295a9e4acbef35581"
+    },
+    {
+      "path": "scripts/character-sheet-lifecycle.test.mjs",
+      "bytes": 5234,
+      "sha256": "520d56cd2ecd8098488ee4798633eb401dc0b2ffbfeb7be922d704ae0a673c7a"
+    },
+    {
+      "path": "scripts/media-inputs.mjs",
+      "bytes": 4299,
+      "sha256": "9db693da27d13cea24fbb1fe2bb7335633c79f0de6e81fce5d5678fba9966b9f"
+    },
+    {
+      "path": "scripts/media-inputs.test.mjs",
+      "bytes": 6373,
+      "sha256": "b1ad99dbcd3bfb9818a957aea1e97a5ffad1c5ae47e7e5ee1ecdeb0924e2c82c"
+    },
+    {
+      "path": "scripts/storycraft-agent-service.mjs",
+      "bytes": 5001,
+      "sha256": "f6e6aa6ea4f7e7957f16f5b3f0cd4172ac8b70ceab3f864dee6162205b987547"
+    },
+    {
+      "path": "scripts/storycraft-mcp.mjs",
+      "bytes": 17083,
+      "sha256": "d83929fbc06c79f886bdfc590b3cb15008daabf7a3b127f272ad54a67faf918b"
+    },
+    {
+      "path": "scripts/storycraft-mcp.test.mjs",
+      "bytes": 4619,
+      "sha256": "46a780b4bb831a9b6988f6bd5f16a2e0246a891bbec1fe729c7d463e57736668"
+    },
+    {
+      "path": "scripts/studio-contract.mjs",
+      "bytes": 18456,
+      "sha256": "accfa52299ef839792d9ad94e9d4e7c8ffa9444a08c7b270851f52a7af9fc1b8"
+    },
+    {
+      "path": "scripts/studio-contract.test.mjs",
+      "bytes": 21428,
+      "sha256": "bc975986125cc137c9bd33c3617d8ff1bb019b57f51ffe5728c0856ddae8e94b"
+    },
+    {
+      "path": "scripts/storycraft-export.py",
+      "bytes": 4104,
+      "sha256": "a20cbb9b510d3f340ea662071a7078262ed45820d9ef36612970e4a392e972e6"
+    },
+    {
+      "path": "docs/FUNCTIONALITY.md",
+      "bytes": 13288,
+      "sha256": "8fecd352c2b972d23bced4373b21f8dbc5c891fa6c15226f4aaa0894fbd7e11c"
+    },
+    {
+      "path": "docs/THIRD_PARTY_NOTICES.md",
+      "bytes": 868,
+      "sha256": "3f900bff5897bc64b1f5acc52b2d757a10061cc6bfaca83b0bb70debb998a428"
+    },
+    {
+      "path": "licenses/LGPL-2.1-libmpv-rs.txt",
+      "bytes": 25885,
+      "sha256": "dcf7820ce143583db730de5354a36ade5e076ac9eeb8eadf4d028cba9e425a24"
+    },
+    {
+      "path": "scripts/launch-storycraft",
+      "bytes": 1445,
+      "sha256": "3c2615a3751dcb610f5a595e41f9f26953b3c5f777ea574640162d6798fb0a7b"
+    }
+  ],
+  "portability_modified_files": [
+    "README.md",
+    "src/control.rs",
+    "src/control_generation.rs",
+    "scripts/bfl-auth.test.mjs",
+    "scripts/bfl-studio.mjs",
+    "scripts/media-inputs.test.mjs",
+    "scripts/storycraft-agent-service.mjs",
+    "scripts/storycraft-mcp.mjs",
+    "scripts/studio-contract.test.mjs",
+    "docs/FUNCTIONALITY.md",
+    "docs/THIRD_PARTY_NOTICES.md",
+    "scripts/launch-storycraft"
+  ],
+  "retained_api_anything": "0.6.1",
+  "retained_mcp_sdk": "1.32.2",
+  "retained_creative_skills": "df60d48892dff22e98efb8ab6d757cb5c1515d57",
+  "observed_creative_skills_head": "df60d48892dff22e98efb8ab6d757cb5c1515d57",
+  "live_source_modified": false
+}
