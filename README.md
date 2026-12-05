@@ -66,6 +66,10 @@ and local cookie/session import against this contract; a different existing prof
 needs an explicit scoped adaptation on Thor's branch, rather than silently changing
 or recreating the browser. Browser import alone must not be treated as admitted access:
 verify Studio's account identity, role/mode and model configuration after login.
+The installable [dedicated login bootstrap](docs/STUDIO-BOOTSTRAP.md) reuses that
+record and requires encrypted API Anything storage. It checks the dedicated
+browser's process, profile and loopback socket ownership before reading Studio
+auth cookies; it does not require connecting everyday Chrome.
 
 After that local authentication qualification, `cargo run --locked -- --check-bfl`
 performs read-only model discovery. It may refresh the existing authenticated session;
