@@ -1,4 +1,5 @@
 mod api;
+mod app_runtime;
 mod bfl;
 mod canvas;
 mod character_sheet;
@@ -10,6 +11,8 @@ mod control_boundary;
 mod control_generation;
 mod data_dir;
 mod design_library;
+mod file_tasks;
+mod file_ui;
 mod generation_review;
 mod inputs;
 mod interface;
@@ -60,6 +63,7 @@ enum Event {
     ControlExported(String, Result<serde_json::Value, String>),
     ControlBoundary(String, Result<continuity::BoundaryResult, String>),
     LibrarySynced(String, String, Result<Vec<bfl::LibraryBinding>, String>),
+    FileFinished(String, Result<Option<file_tasks::Output>, String>),
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PreparedGeneration {
@@ -106,7 +110,7 @@ struct App {
     token: String,
     notice: String,
     models: Vec<String>,
-    runtime: tokio::runtime::Runtime,
+    runtime: app_runtime::BackgroundRuntime,
     tx: ui_channel::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     busy: HashSet<String>,
@@ -132,6 +136,7 @@ struct App {
     control_generations: control_generation::GenerationState,
     control_boundaries: control_boundary::BoundaryState,
     controller: Option<control::Controller>,
+    file_task: Option<file_ui::Pending>,
 }
 impl App {
     fn new(
@@ -194,7 +199,7 @@ impl App {
             token: std::env::var("EASEL_API_KEY").unwrap_or_default(),
             notice: "Local workspace ready. No generation runs without confirmation.".into(),
             models: vec![],
-            runtime: tokio::runtime::Runtime::new().unwrap(),
+            runtime: app_runtime::BackgroundRuntime::new().unwrap(),
             tx,
             rx,
             busy: HashSet::new(),
@@ -220,6 +225,7 @@ impl App {
             control_generations,
             control_boundaries,
             controller: None,
+            file_task: None,
         };
         match control::Controller::start(&app.root, app.tx.clone()) {
             Ok(controller) => app.controller = Some(controller),
@@ -373,36 +379,24 @@ impl App {
         self.review_generation();
     }
     fn import_project(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Storycraft project", &["json"])
-            .pick_file()
-        {
-            let result = (|| -> anyhow::Result<()> {
-                let project = project_io::decode(&std::fs::read_to_string(path)?)?;
-                project_io::import(&mut self.w, project)?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => {
-                    self.reset_selection();
-                    self.notice = "Imported project JSON".into();
-                    self.save();
-                }
-                Err(e) => self.notice = e.to_string(),
-            }
-        }
+        let active = self.p().id.clone();
+        self.begin_file_task(
+            "Import project",
+            file_ui::Target::Project { active },
+            file_tasks::Request::ImportProject,
+        );
     }
     fn export_project(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name("project.storycraft.json")
-            .save_file()
-        {
-            self.notice = match project_io::encode(self.p())
-                .and_then(|text| Ok(std::fs::write(path, text)?))
-            {
-                Ok(()) => "Exported project JSON".into(),
-                Err(e) => e.to_string(),
-            };
+        match project_io::encode(self.p()) {
+            Ok(contents) => self.begin_file_task(
+                "Export project",
+                file_ui::Target::Export,
+                file_tasks::Request::Export {
+                    filename: "project.storycraft.json".into(),
+                    contents,
+                },
+            ),
+            Err(error) => self.notice = format!("Cannot export project: {error}"),
         }
     }
     fn reset_selection(&mut self) {
@@ -466,36 +460,22 @@ impl App {
         self.save();
     }
     fn import_script(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Text script", &["txt"])
-            .pick_file()
-        {
-            match std::fs::read_to_string(path) {
-                Ok(text) => {
-                    let before = self.p().shots.len();
-                    let scene = self.ensure_scene();
-                    for paragraph in text.split("\n\n").filter(|s| !s.trim().is_empty()) {
-                        let shot = Shot {
-                            id: id(),
-                            scene: scene.clone(),
-                            title: format!("Shot {:02}", self.p().shots.len() + 1),
-                            description: paragraph.trim().into(),
-                            duration: 4.,
-                            asset: None,
-                            ..Default::default()
-                        };
-                        self.selected_shot = Some(shot.id.clone());
-                        self.pm().shots.push(shot);
-                    }
-                    self.notice = format!(
-                        "Imported {} shots from script paragraphs",
-                        self.p().shots.len() - before
-                    );
-                    self.save();
-                }
-                Err(e) => self.notice = e.to_string(),
-            }
-        }
+        let scene = self.selected_scene.clone().or_else(|| {
+            self.p()
+                .scenes
+                .iter()
+                .find(|s| self.collection.is_empty() || s.collection == self.collection)
+                .map(|s| s.id.clone())
+        });
+        self.begin_file_task(
+            "Import script",
+            file_ui::Target::Script {
+                project: self.p().id.clone(),
+                scene,
+                collection: self.collection.clone(),
+            },
+            file_tasks::Request::ImportScript,
+        );
     }
     fn checkpoint(&mut self) {
         self.undo.push(self.p().clone());
@@ -533,48 +513,23 @@ impl App {
             .map(bfl::Client::Easel)
     }
     fn import(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Media",
-                &[
-                    "png", "jpg", "jpeg", "webp", "mp4", "mov", "wav", "mp3", "flac",
-                ],
-            )
-            .pick_file()
-        {
-            let ext = path
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let kind = match ext.as_str() {
-                "mp4" | "mov" => Kind::Video,
-                "wav" | "mp3" | "flac" => Kind::Audio,
-                _ => Kind::Image,
-            };
-            let key = id();
-            let target = self.root.join("assets").join(format!("{key}.{ext}"));
-            match std::fs::copy(&path, &target) {
-                Ok(_) => {
-                    let session =
-                        self.p().sessions[self.session.min(self.p().sessions.len() - 1)].clone();
-                    self.pm().assets.push(Asset {
-                        id: key,
-                        name: path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into(),
-                        path: target.to_string_lossy().into(),
-                        kind,
-                        session,
-                        ..Default::default()
-                    });
-                    self.save();
-                }
-                Err(e) => self.notice = e.to_string(),
-            }
-        }
+        let session = self
+            .p()
+            .sessions
+            .get(self.session)
+            .or_else(|| self.p().sessions.first())
+            .cloned()
+            .unwrap_or_else(|| "Imported media".into());
+        self.begin_file_task(
+            "Import media",
+            file_ui::Target::Media {
+                project: self.p().id.clone(),
+            },
+            file_tasks::Request::ImportMedia {
+                root: self.root.clone(),
+                session,
+            },
+        );
     }
     fn review_generation(&mut self) {
         if self.generation_node.as_ref().is_some_and(|id| {
@@ -892,6 +847,7 @@ impl App {
     fn events(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
+                Event::FileFinished(token, result) => self.finish_file_task(&token, result),
                 Event::LibrarySynced(project, concept, result) => {
                     self.busy.remove(&format!("library:{project}:{concept}"));
                     match result {
@@ -1610,18 +1566,7 @@ impl App {
                 });
             });
         if ui.button("Export edit decision list (JSON)...").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name("storyboard.json")
-                .save_file()
-            {
-                self.notice = match std::fs::write(
-                    path,
-                    serde_json::to_string_pretty(&self.visible_shots()).unwrap(),
-                ) {
-                    Ok(()) => "Exported shot order, timing and asset IDs".into(),
-                    Err(e) => e.to_string(),
-                };
-            }
+            self.export_edit_list();
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {

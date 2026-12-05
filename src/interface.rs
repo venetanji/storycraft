@@ -417,7 +417,16 @@ impl App {
                                 self.show_outline = Some(!outline);
                             }
                         }
-                        if ui.button("Import media").clicked() {
+                        if ui
+                            .add_enabled(
+                                self.file_task.is_none(),
+                                egui::Button::new("Import media"),
+                            )
+                            .on_disabled_hover_text(
+                                "Finish the current file action before starting another.",
+                            )
+                            .clicked()
+                        {
                             self.import();
                         }
                         if width >= 1180. {
@@ -438,11 +447,15 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("STORYCRAFT").size(12.).strong());
                     ui.separator();
+                    if self.file_task.is_some() {
+                        ui.add(egui::Spinner::new().size(12.));
+                    }
                     ui.add_sized(
                         [(ui.available_width() - 135.).max(0.), 18.],
                         egui::Label::new(RichText::new(&self.notice).size(12.).color(MUTED))
                             .truncate(),
-                    );
+                    )
+                    .on_hover_text(&self.notice);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -722,12 +735,7 @@ impl App {
                 )
                 .clicked()
             {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                {
-                    self.reference = Some(path);
-                }
+                self.pick_reference();
             }
             if self.reference.is_some() && ui.small_button("Remove reference").clicked() {
                 self.reference = None;
@@ -1670,18 +1678,7 @@ impl App {
                                                     self.open_output(&asset.path);
                                                 }
                                                 if ui.button("Export original").clicked() {
-                                                    if let Some(path) = rfd::FileDialog::new()
-                                                        .set_file_name(&asset.name)
-                                                        .save_file()
-                                                    {
-                                                        self.notice = match std::fs::copy(
-                                                            &asset.path,
-                                                            path,
-                                                        ) {
-                                                            Ok(_) => "Original exported".into(),
-                                                            Err(e) => e.to_string(),
-                                                        };
-                                                    }
+                                                    self.export_original(asset);
                                                 }
                                             },
                                         );

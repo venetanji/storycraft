@@ -669,7 +669,7 @@ mod tests {
                 token: String::new(),
                 notice: String::new(),
                 models: vec![],
-                runtime: tokio::runtime::Runtime::new().unwrap(),
+                runtime: app_runtime::BackgroundRuntime::new().unwrap(),
                 tx,
                 rx,
                 busy: HashSet::new(),
@@ -695,6 +695,7 @@ mod tests {
                 control_generations: Default::default(),
                 control_boundaries: Default::default(),
                 controller: None,
+                file_task: None,
             };
             let editor = egui::Id::new("clipped-mention-editor");
             let mut state = egui::text_edit::TextEditState::default();

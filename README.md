@@ -97,6 +97,15 @@ the current shot in place. Ctrl+I toggles the inspector. Long generation validat
 messages open under **Review required inputs**, keeping Generate visible on short
 screens. Image and Video tabs retain their separate prompts.
 
+Native file pickers and import/export I/O run in background tasks, so the workspace
+and MCP owner keep responding while a picker is open. Media and script imports retain
+their original project, scene and session even if you navigate elsewhere. Exports use
+the snapshot captured when you start the action. Cancel leaves the document unchanged;
+the status bar reports completion or failure and prevents overlapping file actions.
+Project JSON imports accept up to 16 MiB; script imports accept up to 4 MiB and 1,000
+paragraphs per action. Media imports retain full video files without the MCP control
+API's separate 32 MiB limit.
+
 ## MCP and automation
 
 The app owns `$STORYCRAFT_DATA_DIR/storycraft.sock`. The MCP adapter uses the same
