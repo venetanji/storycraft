@@ -5,6 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "preview_controls.rs"]
+mod controls;
+
 #[derive(Clone)]
 pub struct Frame {
     pub size: [usize; 2],
@@ -43,6 +46,47 @@ pub struct PlaybackControl<'a> {
     pub playing: bool,
     pub seek: bool,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Transport {
+    pub position: f64,
+    pub duration: f64,
+    pub playing: bool,
+}
+impl Transport {
+    fn sanitized(self) -> Self {
+        let duration = if self.duration.is_finite() {
+            self.duration.max(0.)
+        } else {
+            0.
+        };
+        Self {
+            position: if self.position.is_finite() {
+                self.position.clamp(0., duration)
+            } else {
+                0.
+            },
+            duration,
+            playing: self.playing,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Actions {
+    pub seek: Option<f64>,
+    pub playing: Option<bool>,
+}
+impl Actions {
+    fn toggle(&mut self, transport: Transport) {
+        if !transport.playing && transport.position >= transport.duration {
+            self.seek = Some(0.);
+        }
+        self.playing = Some(!transport.playing);
+    }
+}
+pub struct ControlledPreview {
+    pub snapshot: Snapshot,
+    pub actions: Actions,
+}
 pub struct VideoPreview {
     worker: Option<Worker>,
     source: Option<PathBuf>,
@@ -54,6 +98,7 @@ pub struct VideoPreview {
     snapshot: Snapshot,
     last_shown: Instant,
     hidden_paused: bool,
+    overlay: controls::Overlay,
 }
 impl Default for VideoPreview {
     fn default() -> Self {
@@ -68,6 +113,7 @@ impl Default for VideoPreview {
             snapshot: Snapshot::default(),
             last_shown: Instant::now(),
             hidden_paused: false,
+            overlay: controls::Overlay::default(),
         }
     }
 }
@@ -80,8 +126,9 @@ impl VideoPreview {
         .then_some(self.snapshot.position)
     }
     pub fn show(&mut self, ui: &mut egui::Ui, path: &str, max_size: Vec2) {
-        self.show_inner(ui, path, max_size, None);
+        self.show_inner(ui, path, max_size, None, None);
     }
+    #[allow(dead_code)] // Retained for callers that provide source transport directly.
     pub fn show_controlled(
         &mut self,
         ui: &mut egui::Ui,
@@ -89,7 +136,38 @@ impl VideoPreview {
         max_size: Vec2,
         control: PlaybackControl<'_>,
     ) -> Snapshot {
-        self.show_inner(ui, path, max_size, Some(control))
+        self.show_inner(ui, path, max_size, Some(control), None)
+            .snapshot
+    }
+    pub fn show_timeline(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &str,
+        max_size: Vec2,
+        control: PlaybackControl<'_>,
+        transport: Transport,
+    ) -> ControlledPreview {
+        self.show_inner(ui, path, max_size, Some(control), Some(transport))
+    }
+    pub fn show_transport_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        transport: Transport,
+    ) -> Actions {
+        let result = self.overlay.show(
+            ui,
+            rect,
+            transport,
+            controls::Status {
+                loading: false,
+                error: None,
+                muted: self.snapshot.muted,
+                audio_available: self.worker.is_some(),
+            },
+        );
+        self.apply_mute(result.muted);
+        result.actions
     }
     pub fn pause(&mut self) {
         if let Some(worker) = &self.worker {
@@ -102,7 +180,8 @@ impl VideoPreview {
         path: &str,
         max_size: Vec2,
         control: Option<PlaybackControl<'_>>,
-    ) -> Snapshot {
+        transport: Option<Transport>,
+    ) -> ControlledPreview {
         self.last_shown = Instant::now();
         self.hidden_paused = false;
         let path = PathBuf::from(path);
@@ -119,6 +198,7 @@ impl VideoPreview {
             self.pending_seek = None;
             self.sequence = 0;
             self.texture = None;
+            self.overlay.reset();
             self.snapshot = Snapshot {
                 token: self.token,
                 paused: true,
@@ -182,106 +262,75 @@ impl VideoPreview {
             max_size.x.min(ui.available_width()).max(1.),
             max_size.y.max(1.),
         );
-        if let Some(texture) = &self.texture {
+        let rect = if let Some(texture) = &self.texture {
             let size = texture.size_vec2();
             let scale = (bounds.x / size.x).min(bounds.y / size.y);
-            let response = ui.add(
+            ui.add(
                 egui::Image::new(texture)
                     .fit_to_exact_size(size * scale)
-                    .sense(if control.is_none() {
-                        egui::Sense::click()
-                    } else {
-                        egui::Sense::hover()
-                    }),
-            );
-            if control.is_none() && response.clicked() {
-                let _ = worker.tx.send(Command::Pause(!self.snapshot.paused));
-            }
+                    .sense(egui::Sense::hover()),
+            )
+            .rect
         } else {
             let size = Vec2::new(bounds.x, bounds.y.min(bounds.x * 9. / 16.));
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             ui.painter().rect_filled(rect, 6., Color32::BLACK);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                if self.snapshot.error.is_some() {
-                    "Preview unavailable"
-                } else {
-                    "Loading preview..."
-                },
-                egui::FontId::proportional(14.),
-                Color32::LIGHT_GRAY,
-            );
-        }
-        if let Some(error) = &self.snapshot.error {
-            ui.add(egui::Label::new(error).wrap());
-        }
-        ui.horizontal_wrapped(|ui| {
-            if control.is_none()
-                && ui
-                    .add_enabled(
-                        !self.snapshot.loading && self.snapshot.error.is_none(),
-                        egui::Button::new(if self.snapshot.paused || self.snapshot.eof {
-                            "Play"
-                        } else {
-                            "Pause"
-                        }),
-                    )
-                    .clicked()
-            {
-                if self.snapshot.eof {
-                    let _ = worker.tx.send(Command::Seek(0.));
-                }
-                let _ = worker.tx.send(Command::Pause(if self.snapshot.eof {
-                    false
-                } else {
-                    !self.snapshot.paused
-                }));
-            }
-            if control.is_none()
-                && ui
-                    .add_enabled(
-                        !self.snapshot.loading && self.snapshot.error.is_none(),
-                        egui::Button::new("Rewind"),
-                    )
-                    .clicked()
-            {
-                let _ = worker.tx.send(Command::Seek(0.));
-            }
-            ui.label(format!(
-                "{} / {}",
-                clock(self.snapshot.position),
-                clock(self.snapshot.duration)
-            ));
-            let mut muted = self.snapshot.muted;
-            if ui.checkbox(&mut muted, "Mute").changed() {
-                let _ = worker.tx.send(Command::Mute(muted));
-            }
-        });
-        let mut position = self.snapshot.position;
-        if control.is_none()
-            && ui
-                .add_enabled(
-                    !self.snapshot.loading
-                        && self.snapshot.error.is_none()
-                        && self.snapshot.duration > 0.,
-                    egui::Slider::new(&mut position, 0.0..=self.snapshot.duration.max(0.01))
-                        .show_value(false)
-                        .text("Seek"),
-                )
-                .changed()
-        {
-            let _ = worker.tx.send(Command::Seek(position));
-        }
+            rect
+        };
+        let result = self.overlay.show(
+            ui,
+            rect,
+            transport.unwrap_or(Transport {
+                position: self.snapshot.position,
+                duration: self.snapshot.duration,
+                playing: !self.snapshot.paused && !self.snapshot.eof,
+            }),
+            controls::Status {
+                loading: self.snapshot.loading,
+                error: self.snapshot.error.as_deref(),
+                muted: self.snapshot.muted,
+                audio_available: true,
+            },
+        );
+        self.apply_mute(result.muted);
+        let actions = self.route_actions(result.actions, transport.is_some());
         if !self.snapshot.paused || self.snapshot.loading || self.snapshot.seeking {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
-        if self.snapshot.error.is_some() && ui.button("Retry preview").clicked() {
+        if result.retry {
             self.worker = None;
             self.source = None;
             ui.ctx().request_repaint();
         }
-        self.snapshot.clone()
+        ControlledPreview {
+            snapshot: self.snapshot.clone(),
+            actions,
+        }
+    }
+    fn apply_mute(&mut self, muted: Option<bool>) {
+        if let (Some(muted), Some(worker)) = (muted, &self.worker) {
+            let _ = worker.tx.send(Command::Mute(muted));
+            self.snapshot.muted = muted;
+        }
+    }
+    fn route_actions(&mut self, mut actions: Actions, timeline: bool) -> Actions {
+        if timeline {
+            return actions;
+        }
+        // EOF can precede duration when the final decoded timestamp is shorter.
+        if actions.playing == Some(true) && self.snapshot.eof && actions.seek.is_none() {
+            actions.seek = Some(0.);
+        }
+        if let Some(worker) = &self.worker {
+            if let Some(position) = actions.seek {
+                let _ = worker.tx.send(Command::Seek(position));
+                self.snapshot.seeking = true;
+            }
+            if let Some(playing) = actions.playing {
+                let _ = worker.tx.send(Command::Pause(!playing));
+            }
+        }
+        Actions::default()
     }
     pub fn finish_frame(&mut self) {
         if !self.hidden_paused && self.last_shown.elapsed() > Duration::from_millis(250) {
@@ -700,6 +749,206 @@ impl Drop for SoftwareRenderer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ready_preview() -> (VideoPreview, mpsc::Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        let snapshot = Snapshot {
+            token: 1,
+            frame: Some(Frame {
+                size: [320, 180],
+                pixels: vec![100; 320 * 180 * 4].into(),
+                sequence: 1,
+            }),
+            position: 4.,
+            duration: 12.,
+            paused: true,
+            ..Default::default()
+        };
+        (
+            VideoPreview {
+                worker: Some(Worker {
+                    tx,
+                    shared: Arc::new(Mutex::new(snapshot.clone())),
+                }),
+                source: Some(PathBuf::from("fixture.mp4")),
+                token: 1,
+                snapshot,
+                ..Default::default()
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn transport_consumes_only_the_displayed_image_height() {
+        for size in [Vec2::new(640., 360.), Vec2::new(320., 180.)] {
+            let (mut preview, _commands) = ready_preview();
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let before = ui.next_widget_position().y;
+                    preview.show(ui, "fixture.mp4", size);
+                    let consumed = ui.next_widget_position().y - before;
+                    assert!(
+                        consumed <= size.y + ui.spacing().item_spacing.y + 0.1,
+                        "transport must stay inside the image: {consumed} > {}",
+                        size.y
+                    );
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn standalone_replay_rewinds_when_eof_precedes_duration() {
+        let (mut preview, commands) = ready_preview();
+        preview.snapshot.position = 11.25;
+        preview.snapshot.eof = true;
+        preview.route_actions(
+            Actions {
+                playing: Some(true),
+                seek: None,
+            },
+            false,
+        );
+        assert!(matches!(commands.try_recv().unwrap(), Command::Seek(0.)));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::Pause(false)
+        ));
+    }
+
+    #[test]
+    fn timeline_actions_return_to_the_host_without_seeking_the_source_decoder() {
+        let (mut preview, commands) = ready_preview();
+        let actions = Actions {
+            seek: Some(120.),
+            playing: Some(true),
+        };
+        assert_eq!(preview.route_actions(actions, true), actions);
+        assert!(
+            commands.try_recv().is_err(),
+            "whole-cut seconds must never reach the source decoder"
+        );
+        assert_eq!(
+            preview.route_actions(
+                Actions {
+                    seek: Some(8.),
+                    playing: Some(true)
+                },
+                false
+            ),
+            Actions::default()
+        );
+        assert!(matches!(commands.try_recv().unwrap(), Command::Seek(position) if position == 8.));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            Command::Pause(false)
+        ));
+    }
+
+    #[test]
+    fn timeline_and_standalone_seek_clicks_reach_the_correct_clock() {
+        for timeline in [true, false] {
+            let (mut preview, commands) = ready_preview();
+            if timeline {
+                preview.segment = Some("scene".into());
+            }
+            let ctx = egui::Context::default();
+            let mut frame = |events| {
+                let mut actions = Actions::default();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(800., 600.),
+                        )),
+                        events,
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if timeline {
+                                actions = preview
+                                    .show_timeline(
+                                        ui,
+                                        "fixture.mp4",
+                                        Vec2::new(320., 180.),
+                                        PlaybackControl {
+                                            segment: "scene",
+                                            position: 4.,
+                                            playing: false,
+                                            seek: false,
+                                        },
+                                        Transport {
+                                            position: 4.,
+                                            duration: 180.,
+                                            playing: false,
+                                        },
+                                    )
+                                    .actions;
+                            } else {
+                                preview.show(ui, "fixture.mp4", Vec2::new(320., 180.));
+                            }
+                        });
+                    },
+                );
+                actions
+            };
+            frame(vec![]);
+            let pos = egui::Pos2::new(248., 140.);
+            let actions = frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            if timeline {
+                assert!(actions
+                    .seek
+                    .is_some_and(|position| position > 120. && position < 150.));
+                assert!(
+                    commands.try_recv().is_err(),
+                    "whole-cut UI seeks must return to the host without a decoder command"
+                );
+            } else {
+                assert_eq!(actions, Actions::default());
+                assert!(
+                    matches!(commands.try_recv().unwrap(), Command::Seek(position) if position > 8. && position < 10.)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_transport_does_not_start_a_decoder() {
+        let mut preview = VideoPreview::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(320., 180.), egui::Sense::hover());
+                assert_eq!(
+                    preview.show_transport_overlay(
+                        ui,
+                        rect,
+                        Transport {
+                            position: 4.,
+                            duration: 180.,
+                            playing: false
+                        }
+                    ),
+                    Actions::default()
+                );
+            });
+        });
+        assert!(preview.worker.is_none());
+        assert!(preview.source.is_none());
+    }
+
     fn wait(worker: &Worker, predicate: impl Fn(&Snapshot) -> bool) -> Snapshot {
         let start = Instant::now();
         loop {

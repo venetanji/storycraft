@@ -1266,11 +1266,12 @@ impl App {
     fn video_preview(&mut self, ui: &mut egui::Ui, asset: &Asset, max_size: Vec2) {
         self.preview.show(ui, &asset.path, max_size);
     }
-    fn preview(ui: &mut egui::Ui, a: &Asset, size: Vec2) {
+    fn preview_rect(ui: &mut egui::Ui, a: &Asset, size: Vec2) -> Rect {
         if let Some(path) = a.preview_path() {
             ui.add(
                 egui::Image::from_uri(format!("file://{}", path.display())).fit_to_exact_size(size),
-            );
+            )
+            .rect
         } else {
             let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             ui.painter()
@@ -1282,6 +1283,7 @@ impl App {
                 egui::FontId::proportional(18.),
                 Color32::LIGHT_GRAY,
             );
+            r
         }
     }
     fn jobs(&mut self, ui: &mut egui::Ui) {
@@ -1424,40 +1426,8 @@ impl App {
             return;
         }
         self.playhead = self.playhead.clamp(0., cut.duration);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if self.play { "Pause" } else { "Play scene" })
-                .clicked()
-            {
-                if self.playhead >= cut.duration {
-                    self.playhead = 0.;
-                    self.sequence_seek = true;
-                }
-                self.play = !self.play;
-            }
-            if ui.button("Rewind").clicked() {
-                self.playhead = 0.;
-                self.sequence_seek = true;
-            }
-            ui.label(format!("{:.1} / {:.1}s", self.playhead, cut.duration));
-            let videos = cut.clips.iter().filter(|clip| clip.video.is_some()).count();
-            ui.weak(format!("{} shots / {} with video", cut.clips.len(), videos));
-        });
-        if ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 125.).max(100.);
-                ui.add(
-                    egui::Slider::new(&mut self.playhead, 0.0..=cut.duration)
-                        .show_value(false)
-                        .text("Scene position"),
-                )
-            })
-            .inner
-            .changed()
-        {
-            self.sequence_seek = true;
-        }
         ui.separator();
+        let mut actions = preview::Actions::default();
         if let Some((clip, offset)) = cut.at(self.playhead) {
             let index = cut
                 .clips
@@ -1478,7 +1448,7 @@ impl App {
                 let seek = std::mem::take(&mut self.sequence_seek);
                 let state = ui
                     .vertical_centered(|ui| {
-                        self.preview.show_controlled(
+                        self.preview.show_timeline(
                             ui,
                             &asset.path,
                             max_size,
@@ -1488,9 +1458,16 @@ impl App {
                                 playing: self.play,
                                 seek,
                             },
+                            preview::Transport {
+                                position: self.playhead,
+                                duration: cut.duration,
+                                playing: self.play,
+                            },
                         )
                     })
                     .inner;
+                actions = state.actions;
+                let state = state.snapshot;
                 if state.error.is_some() {
                     self.play = false;
                 } else if !state.loading && !state.seeking && !seek {
@@ -1503,24 +1480,36 @@ impl App {
             } else {
                 self.preview.pause();
                 let width = max_size.x.min(max_size.y * 16. / 9.);
-                ui.vertical_centered(|ui| {
-                    if let Some(asset) = &clip.anchor {
-                        Self::preview(ui, asset, Vec2::new(width, width * 9. / 16.));
-                    } else {
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(width, width * 9. / 16.),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(rect, 6., Color32::BLACK);
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "No video or anchor generated",
-                            egui::FontId::proportional(14.),
-                            Color32::LIGHT_GRAY,
-                        );
-                    }
-                });
+                actions = ui
+                    .vertical_centered(|ui| {
+                        let rect = if let Some(asset) = &clip.anchor {
+                            Self::preview_rect(ui, asset, Vec2::new(width, width * 9. / 16.))
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(width, width * 9. / 16.),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 6., Color32::BLACK);
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "No video or anchor generated",
+                                egui::FontId::proportional(14.),
+                                Color32::LIGHT_GRAY,
+                            );
+                            rect
+                        };
+                        self.preview.show_transport_overlay(
+                            ui,
+                            rect,
+                            preview::Transport {
+                                position: self.playhead,
+                                duration: cut.duration,
+                                playing: self.play,
+                            },
+                        )
+                    })
+                    .inner;
                 ui.weak(if clip.anchor.is_some(){"Video not generated. Showing the anchor for the planned shot duration."}else{"This shot stays in the scene at its planned duration. Generate a video in the shot inspector."});
                 if self.play {
                     self.playhead = (self.playhead + dt.min(0.25)).min(clip.start + clip.duration);
@@ -1529,6 +1518,20 @@ impl App {
                     self.play = false;
                 }
             }
+        }
+        if let Some(position) = actions.seek {
+            self.playhead = position.clamp(0., cut.duration);
+            self.sequence_seek = true;
+        }
+        if let Some(playing) = actions.playing {
+            if playing && self.playhead >= cut.duration {
+                self.playhead = 0.;
+                self.sequence_seek = true;
+            }
+            self.play = playing;
+        }
+        if actions.seek.is_some() || actions.playing.is_some() {
+            ui.ctx().request_repaint();
         }
         ui.add_space(6.);
         egui::ScrollArea::horizontal()
