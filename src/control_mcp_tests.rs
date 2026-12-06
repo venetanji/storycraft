@@ -337,34 +337,38 @@ fn native_owner_attaches_concept_anchor_and_omni_video_and_replays_after_restart
     );
     app.events();
     assert_eq!(serde_json::to_value(&app.w).unwrap(), before_replay);
+    let before_conflicting_preparation = serde_json::to_value(&app.w).unwrap();
+    assert!(app
+        .control_generation(
+            "generation.prepare",
+            json!({"operation_id":id(),"project_id":project_id,"shot_id":shot_id,"kind":"Video","model":"flux-3-omni","resolution":"hd"}),
+        )
+        .is_err());
+    assert_eq!(
+        serde_json::to_value(&app.w).unwrap(),
+        before_conflicting_preparation
+    );
     app.control_command(
         "shots.update",
-        json!({"operation_id":id(),"project_id":project_id,"shot_id":shot_id,"asset_id":anchor_asset,"anchor_asset_id":anchor_asset}),
+        json!({"operation_id":id(),"project_id":project_id,"shot_id":shot_id,"asset_id":anchor_asset,"anchor_asset_id":anchor_asset,"use_anchor":false}),
     )
     .unwrap();
+    assert!(!app.w.projects[0].shots[0].use_anchor);
 
     let video_prepared = prepare(&mut app, json!({"shot_id":shot_id,"kind":"Video"}));
     let video_token = video_prepared.request.submission_id.clone();
     assert_eq!(video_prepared.request.media_refs.len(), 1);
     assert_eq!(video_prepared.request.media_refs[0].asset_id, concept_asset);
-    let start = video_prepared.request.first_frame.as_ref().unwrap();
-    assert_eq!(start.asset_id, anchor_asset);
-    assert_eq!(start.sha256.as_deref(), anchor_import["sha256"].as_str());
+    assert!(video_prepared.request.first_frame.is_none());
     let video_bind = bind_params(
         &project_id,
         &video_token,
-        json!([
-            {"asset_id":concept_asset,"sha256":fingerprint(&concept_source),"remote_asset_id":concept_remote},
-            {"asset_id":anchor_asset,"sha256":fingerprint(&anchor_source),"remote_asset_id":anchor_remote}
-        ]),
+        json!([{"asset_id":concept_asset,"sha256":fingerprint(&concept_source),"remote_asset_id":concept_remote}]),
     );
     let video_call = app.control_mcp("generation.mcp_bind", video_bind).unwrap();
     assert_eq!(video_call["call"]["operationId"], video_token);
     assert_eq!(video_call["call"]["model"], "flux-3-omni");
-    assert_eq!(
-        video_call["call"]["input"]["start_frame"],
-        format!("asset:{anchor_remote}")
-    );
+    assert!(video_call["call"]["input"].get("start_frame").is_none());
     assert_eq!(
         video_call["call"]["input"]["references"],
         json!([{"type":"image","source":format!("asset:{concept_remote}"),"name":"captain"}])
@@ -761,15 +765,38 @@ fn serial_scene_render_waits_for_each_import_and_replays_completed_batch_after_r
         &mut app,
         &import_params(&project, &anchor_token, &anchor_remote, &anchor_source),
     );
+    let before_conflicting_preparation = serde_json::to_value(&app.w).unwrap();
+    app.control_tick();
+    let blocked = app
+        .control_generation("scene.status", json!({"render_id":render}))
+        .unwrap();
+    assert_eq!(blocked["status"], "blocked");
+    assert!(!blocked["error"].as_str().unwrap().is_empty());
+    assert_eq!(
+        serde_json::to_value(&app.w).unwrap(),
+        before_conflicting_preparation
+    );
+    assert_eq!(app.w.projects[0].jobs.len(), 2);
+    assert!(app.w.projects[0].shots[0].use_anchor);
+    app.control_command(
+        "shots.update",
+        json!({"operation_id":id(),"project_id":project,"shot_id":shot,"use_anchor":false}),
+    )
+    .unwrap();
+    let resumed = app
+        .control_generation("scene.resume", json!({"render_id":render,"confirm":true}))
+        .unwrap();
+    assert_eq!(resumed["render_id"], render);
+    assert_eq!(resumed["status"], "running");
     let video_job = await_scene_job(&mut app, &render, 3);
     assert_eq!(video_job.kind, Kind::Video);
     let request = &video_job.mcp.as_ref().unwrap().request;
     assert_eq!(request.media_refs.len(), 1);
     assert_eq!(request.media_refs[0].asset_id, cast_asset);
-    assert_eq!(request.first_frame.as_ref().unwrap().asset_id, anchor_asset);
+    assert!(request.first_frame.is_none());
     assert_eq!(
-        request.first_frame.as_ref().unwrap().sha256.as_deref(),
-        Some(fingerprint(&anchor_source).as_str())
+        app.w.projects[0].shots[0].anchor_asset.as_deref(),
+        Some(anchor_asset.as_str())
     );
     let video_token = video_job.submission_id;
     let video_call = app
@@ -778,10 +805,7 @@ fn serial_scene_render_waits_for_each_import_and_replays_completed_batch_after_r
             bind_params(
                 &project,
                 &video_token,
-                json!([
-                    {"asset_id":cast_asset,"sha256":fingerprint(&cast_source),"remote_asset_id":cast_remote},
-                    {"asset_id":anchor_asset,"sha256":fingerprint(&anchor_source),"remote_asset_id":anchor_remote}
-                ]),
+                json!([{"asset_id":cast_asset,"sha256":fingerprint(&cast_source),"remote_asset_id":cast_remote}]),
             ),
         )
         .unwrap();
@@ -790,10 +814,7 @@ fn serial_scene_render_waits_for_each_import_and_replays_completed_batch_after_r
         video_call["call"]["input"]["references"],
         json!([{"type":"image","source":format!("asset:{cast_remote}"),"name":"captain"}])
     );
-    assert_eq!(
-        video_call["call"]["input"]["start_frame"],
-        format!("asset:{anchor_remote}")
-    );
+    assert!(video_call["call"]["input"].get("start_frame").is_none());
     let video_remote = id();
     complete(&mut app, &project, &video_token, &video_remote);
     app.control_tick();
@@ -848,4 +869,106 @@ fn serial_scene_render_waits_for_each_import_and_replays_completed_batch_after_r
         finished
     );
     assert!(app.busy.is_empty());
+}
+
+#[test]
+fn saved_combined_omni_request_cannot_bind_or_lose_either_frozen_input() {
+    let (directory, mut app, project, shot) = owner();
+    let cast_source = directory.path().join("assets/saved-cast.png");
+    let anchor_source = directory.path().join("assets/saved-anchor.png");
+    image(&cast_source, 20);
+    image(&anchor_source, 100);
+    let cast = Asset {
+        id: id(),
+        path: cast_source.to_string_lossy().into(),
+        kind: Kind::Image,
+        ..Default::default()
+    };
+    let anchor = Asset {
+        id: id(),
+        path: anchor_source.to_string_lossy().into(),
+        kind: Kind::Image,
+        ..Default::default()
+    };
+    let prompt = app.w.projects[0].shots[0].description.clone();
+    let mut inputs = crate::inputs::CompiledInputs {
+        authored_prompt: prompt.clone(),
+        effective_prompt: prompt.clone(),
+        references: vec![
+            crate::inputs::reference(&cast, None, "captain".into(), "Character").unwrap(),
+        ],
+        first_frame: Some(
+            crate::inputs::reference(&anchor, None, "start-frame".into(), "Exact first frame")
+                .unwrap(),
+        ),
+        ..Default::default()
+    };
+    crate::inputs::freeze_files(directory.path(), &mut inputs).unwrap();
+    let token = id();
+    let request = api::Request {
+        kind: Kind::Video,
+        model: "flux-3-omni".into(),
+        prompt: prompt.clone(),
+        submission_id: token.clone(),
+        seconds: 5,
+        aspect_ratio: "16:9".into(),
+        resolution: "hd".into(),
+        media_refs: inputs.references.clone(),
+        first_frame: inputs.first_frame.clone(),
+        ..Default::default()
+    };
+    app.w.projects[0].shots[0].anchor_asset = Some(anchor.id.clone());
+    app.w.projects[0].shots[0].asset = Some(anchor.id.clone());
+    app.w.projects[0].shots[0].use_anchor = true;
+    app.w.projects[0].assets = vec![cast.clone(), anchor.clone()];
+    // A request saved before the live provider restriction must still fail admission at bind.
+    app.w.projects[0].jobs.push(Job {
+        id: token.clone(),
+        submission_id: token.clone(),
+        kind: Kind::Video,
+        status: "awaiting_agent".into(),
+        backend: Backend::BflStudio,
+        base: crate::bfl::BASE.into(),
+        model: "flux-3-omni".into(),
+        shot: Some(shot),
+        prompt,
+        input_snapshot: Some(inputs),
+        mcp: Some(Box::new(McpJob {
+            request,
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    assert!(app.save());
+    app = restart(app, directory.path());
+    let before = serde_json::to_value(&app.w).unwrap();
+    let bindings = bind_params(
+        &project,
+        &token,
+        json!([
+            {"asset_id":cast.id,"sha256":fingerprint(&cast_source),"remote_asset_id":id()},
+            {"asset_id":anchor.id,"sha256":fingerprint(&anchor_source),"remote_asset_id":id()}
+        ]),
+    );
+    for _ in 0..2 {
+        let error = app
+            .control_mcp("generation.mcp_bind", bindings.clone())
+            .unwrap_err();
+        assert_eq!(error, studio_mcp::OMNI_START_FRAME_CONFLICT);
+        assert_eq!(serde_json::to_value(&app.w).unwrap(), before);
+        assert_eq!(
+            serde_json::to_value(app.store.load().unwrap()).unwrap(),
+            before
+        );
+    }
+    app = restart(app, directory.path());
+    assert_eq!(serde_json::to_value(&app.w).unwrap(), before);
+    let saved = app.w.projects[0].jobs[0].mcp.as_ref().unwrap();
+    assert!(saved.call.is_none());
+    assert!(saved.bindings.is_empty());
+    assert_eq!(saved.request.media_refs[0].asset_id, cast.id);
+    assert_eq!(
+        saved.request.first_frame.as_ref().unwrap().asset_id,
+        anchor.id
+    );
 }

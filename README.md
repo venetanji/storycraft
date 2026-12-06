@@ -68,8 +68,10 @@ settings are retained; its separate provider contract is not the Studio MCP rout
 
 Read the frozen request before authorizing paid work. A textual @handle is not an
 attached image. FLUX 3.1 Image uses explicit Library `images` (provider maximum ten).
-FLUX 3.1 Video (`flux-3-omni`) uses named references and can use a separate
-`start_frame`; Storycraft conservatively caps their combined media count at eight.
+FLUX 3.1 Video (`flux-3-omni`) uses up to eight named references or a separate
+`start_frame`. Current Studio runtime evidence rejects combining them, so
+Storycraft blocks that input plan without dropping required images. Turn off the
+shot anchor and clear any pinned boundary for direct concept references.
 Appearance references do not pin the first frame. Omni has no advertised end-frame
 field. Full/Max keyframe requests retain guards against silently dropping required
 concept/graph references. Character Sheet graphs/options remain editable, but the

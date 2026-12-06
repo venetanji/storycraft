@@ -52,8 +52,9 @@ control_generation/main/model files or live workspaces.
 
 - Studio endpoint is https://bfl-studio.preview.bfl.ai/mcp.
 - Advanced image model flux-3-1-image uses images:[asset:<uuid>] (max10).
-- Advanced video model flux-3-omni uses named references (max8), with optional
-  separate start_frame. Conservatively cap all attached media at eight.
+- Advanced video model flux-3-omni uses named references (max8) or a separate
+  start_frame. Current Thor live samples reject combining them despite the
+  permissive schema; fail closed at preparation/bind without dropping inputs.
 - Keyframe-only FLUX 3/Max models retain existing omission guards.
 - Do not represent Character Sheet's unadvertised tool as an available MCP
   operation. Preserve graph/options and report unsupported capability clearly.

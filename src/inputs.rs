@@ -369,6 +369,9 @@ pub fn compile_with_variants(
         {
             return Err(format!("FLUX 3.1 Omni video supports at most eight references, including graph images and the optional shot anchor/start frame. This request needs {}. Revise the reference plan while retaining all required concept images.",result.references.len()+usize::from(result.first_frame.is_some())));
         }
+        if model == "flux-3-omni" && result.first_frame.is_some() && !result.references.is_empty() {
+            return Err(crate::studio_mcp::OMNI_START_FRAME_CONFLICT.into());
+        }
         if model == "flux-3-omni"
             && result.references.iter().any(|reference| {
                 reference.name.is_empty()
@@ -1021,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn keyframe_only_video_without_required_references_keeps_its_start_frame() {
+    fn video_without_required_references_keeps_its_start_frame() {
         let (_dir, mut p, _, _) = fixture();
         p.shots.push(Shot {
             id: "unbound-shot".into(),
@@ -1029,7 +1032,7 @@ mod tests {
             use_anchor: true,
             ..Default::default()
         });
-        for model in ["flux-3-video", "flux-3-max"] {
+        for model in ["flux-3-omni", "flux-3-video", "flux-3-max"] {
             let input = compile(
                 &p,
                 Some("unbound-shot"),
@@ -1098,11 +1101,11 @@ mod tests {
     }
 
     #[test]
-    fn omni_video_keeps_selected_character_image_and_optional_anchor_directly() {
+    fn omni_reference_mode_keeps_selected_character_and_location_images_directly() {
         let (_dir, mut p, person, _) = fixture();
         p.bind_concept_variant(&person, "shot", "costume").unwrap();
         p.shots[0].anchor_asset = Some("face".into());
-        p.shots[0].use_anchor = true;
+        p.shots[0].use_anchor = false;
         let input = compile(
             &p,
             Some("shot"),
@@ -1112,7 +1115,7 @@ mod tests {
             "A walk",
         )
         .unwrap();
-        assert_eq!(input.first_frame.as_ref().unwrap().asset_id, "face");
+        assert!(input.first_frame.is_none());
         assert_eq!(
             input
                 .references
@@ -1166,10 +1169,30 @@ mod tests {
     }
 
     #[test]
-    fn omni_mcp_anchor_pins_frame_zero_and_keeps_direct_cast_and_location_images() {
+    fn omni_mcp_reports_incompatible_start_frame_before_any_input_is_discarded() {
         let (_dir, mut project, _, _) = fixture();
         project.shots[0].anchor_asset = Some("face".into());
         project.shots[0].use_anchor = true;
+        let original = serde_json::to_value(&project).unwrap();
+        let error = compile(
+            &project,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .err()
+        .expect("Studio currently rejects a start frame combined with named references");
+        assert!(error.contains("start frame"), "{error}");
+        assert_eq!(serde_json::to_value(&project).unwrap(), original);
+    }
+
+    #[test]
+    fn omni_reference_mode_can_be_chosen_without_removing_concept_bindings() {
+        let (_dir, mut project, _, _) = fixture();
+        project.shots[0].anchor_asset = Some("face".into());
+        project.shots[0].use_anchor = false;
         let input = compile(
             &project,
             Some("shot"),
@@ -1179,7 +1202,7 @@ mod tests {
             "A walk",
         )
         .unwrap();
-        assert_eq!(input.first_frame.as_ref().unwrap().asset_id, "face");
+        assert!(input.first_frame.is_none());
         assert_eq!(input.references.len(), 2);
         assert!(input.references.iter().all(|r| r.name != "shot-anchor"));
         assert!(input.references.iter().any(|r| r.name == "young-klaus"));

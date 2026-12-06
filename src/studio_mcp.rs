@@ -8,6 +8,8 @@ use std::{
 use crate::{api::Request, inputs::ReferenceInput, model::Kind};
 
 pub const ENDPOINT: &str = "https://bfl-studio.preview.bfl.ai/mcp";
+// Live Studio rejects this pairing despite the catalogue's permissive schema.
+pub const OMNI_START_FRAME_CONFLICT: &str = "Studio currently cannot combine an Omni start frame with named references. Turn off 'Use this shot's anchor' and clear any pinned boundary to keep direct concept references. First-frame-only generation requires a shot without required direct references.";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MediaBinding {
@@ -233,6 +235,9 @@ pub fn build_request(request: &Request, bindings: &[MediaBinding]) -> Result<Val
         }
     }
     let sources = bound_sources(request, bindings)?;
+    if omni && request.first_frame.is_some() && !request.media_refs.is_empty() {
+        return Err(OMNI_START_FRAME_CONFLICT.into());
+    }
     let source = |reference: &ReferenceInput| {
         sources
             .get(reference.asset_id.as_str())
@@ -489,25 +494,40 @@ mod tests {
     }
 
     #[test]
-    fn omni_keeps_named_references_and_separate_exact_start_frame() {
+    fn omni_rejects_combined_start_frame_and_required_references_without_dropping_inputs() {
+        let mut request = request("flux-3-omni");
+        request.media_refs.push(reference("person", "person"));
+        request.first_frame = Some(reference("frame", "start-frame"));
+        let original = serde_json::to_value(&request).unwrap();
+        assert_error(
+            &request,
+            &[binding("person", REMOTE), binding("frame", OTHER_REMOTE)],
+            "start frame",
+        );
+        assert_eq!(serde_json::to_value(&request).unwrap(), original);
+        request.media_refs.clear();
+        let call = build_request(&request, &[binding("frame", OTHER_REMOTE)]).unwrap();
+        assert_eq!(
+            call["input"]["start_frame"],
+            format!("asset:{OTHER_REMOTE}")
+        );
+        assert!(call["input"].get("references").is_none());
+    }
+
+    #[test]
+    fn omni_keeps_named_references_with_the_exact_selected_variant() {
         let mut request = request("flux-3-omni");
         request.prompt = "@young-klaus turns toward the lamp.\n".into();
         request.media_refs.push(reference("person", "young-klaus"));
-        request.first_frame = Some(reference("frame", "start-frame"));
         request.resolution = "qhd".into();
-        let result = build_request(
-            &request,
-            &[binding("person", REMOTE), binding("frame", OTHER_REMOTE)],
-        )
-        .unwrap();
+        let result = build_request(&request, &[binding("person", REMOTE)]).unwrap();
         assert_eq!(
             result["input"],
             json!({
                 "prompt":"@young-klaus turns toward the lamp.\n", "duration":5,
                 "aspect_ratio":"16:9", "resolution":"qhd", "generation_mode":"fast",
                 "prompt_upsampling":"argon",
-                "references":[{"type":"image","source":"asset:30a1d001-b3b2-4c2e-9b90-27142e0b734c","name":"young-klaus"}],
-                "start_frame":"asset:5b598d7c-bbb9-4daa-8643-4cf559b0ac46"
+                "references":[{"type":"image","source":"asset:30a1d001-b3b2-4c2e-9b90-27142e0b734c","name":"young-klaus"}]
             })
         );
     }

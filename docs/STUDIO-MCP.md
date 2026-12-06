@@ -24,15 +24,28 @@ retain the last tested implementation when provider behavior changes.
 | Model | Reviewed reference semantics |
 | --- | --- |
 | `flux-3-1-image` | Image inputs use `images: ["asset:<uuid>"]`, maximum ten. Every selected local reference needs an explicit verified Library mapping. |
-| `flux-3-omni` | Video inputs use `references: [{"type":"image","source":"asset:<uuid>","name":"reference_name"}]`, maximum eight. The provider also advertises video/audio reference kinds. Storycraft currently binds its frozen image inputs and conservatively counts a separate `start_frame` within eight total attached media. |
+| `flux-3-omni` | Video inputs use `references: [{"type":"image","source":"asset:<uuid>","name":"reference_name"}]`, maximum eight, or a separate `start_frame`. Current runtime evidence rejects their combination. The provider also advertises video/audio reference kinds; Storycraft currently binds frozen image inputs. |
 | `flux-3-video`, `flux-3-max` | Keyframe video uses the model's advertised `mode`/`keyframes` contract, including timed tuples where supported. It cannot silently omit required concept/graph appearance references. |
 
-Omni's `start_frame: "asset:<uuid>"` is separate from `references` and can coexist
-with them. Named appearance references do not guarantee a first frame. The
+Omni's `start_frame: "asset:<uuid>"` is separate from `references`. Fresh schema
+readback advertises both fields, but Thor's independently authorized live sample
+run reported that Studio rejects combining them. Storycraft conservatively
+blocks that combination during preparation and binding, retaining all required
+inputs instead of silently dropping one. Named appearance references do not
+guarantee a first frame. The
 observed Omni schema has no `end_frame`; an intended end pose in prose does not
 create an exact end-frame constraint. Preserve the authored graph and surface an
 unsupported request rather than silently dropping a required input. Local graph
 validation can impose a smaller bound than the provider maximum.
+
+For direct concept references, turn off **Use this shot's anchor** and clear any
+pinned boundary before preparation; concept bindings and the saved anchor stay
+intact. First-frame-only generation requires a shot without required direct
+concept/graph references. Existing concept-conditioned anchors retain their
+generation provenance, but their input images are not direct video references.
+A serial batch that creates anchors can therefore block at the video task;
+choose the valid input plan explicitly and resume the batch. This migration does
+not invent an automatic replacement for incompatible conditioning requirements.
 
 The observed Studio tools include `generate`, `create_upload`, `complete_upload`,
 `search_library`, `get_asset`, `recover_generation` and `get_generation`.
@@ -142,7 +155,7 @@ import then stays in the library without changing the selected take.
 
 ## Reuse And Migration Limits
 
-This migration reuses RC1 `be4cbb6`, `src/inputs.rs` freezing/graph compilation,
+This migration reuses post-RC1 `be4cbb6`, `src/inputs.rs` freezing/graph compilation,
 the native generation/scene journal, mutation replay and output attachment. The
 old Node transport could not be adapted directly: it sent cookie-authenticated
 HTTP through API Anything, whereas Studio MCP authentication and provider tools

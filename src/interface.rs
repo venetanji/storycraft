@@ -1524,7 +1524,8 @@ impl App {
             if self.p().shots[index].use_anchor && usable_anchor {
                 ui.label(
                     RichText::new(
-                        if ["flux-3-video", "flux-3-max"].contains(&shot.generation.model.as_str())
+                        if ["flux-3-omni", "flux-3-video", "flux-3-max"]
+                            .contains(&shot.generation.model.as_str())
                         {
                             "Pins this image as the exact first frame."
                         } else {
@@ -1540,6 +1541,9 @@ impl App {
                         .size(12.)
                         .color(MUTED),
                 );
+            }
+            if self.w.backend == Backend::BflStudio && shot.generation.model == "flux-3-omni" {
+                ui.label(RichText::new("Studio accepts a start frame or named concept references. Turn off the anchor to use direct concepts; conflicting inputs are blocked before generation.").size(12.).color(MUTED));
             }
             self.continuity_controls(ui, index);
             field_label(ui, "Video prompt");
