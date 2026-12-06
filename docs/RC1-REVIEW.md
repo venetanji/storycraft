@@ -1,6 +1,6 @@
 # Storycraft 0.0.1-rc1 review
 
-Use the `0.0.1-rc1` tag in both private repositories: `venetanji/storycraft`
+This historical checklist applies to the `0.0.1-rc1` tag in both repositories: `venetanji/storycraft`
 and `venetanji/klaus-storycraft`. This release combines the Production workspace,
 timeline sequencer, persistent Studio authentication recovery and in-frame video
 controls. The Klaus repository adds the production handoff, optional faster-cut

@@ -10,7 +10,7 @@ selected takes. No OAuth token or browser session is shared between them.
 A connected agent must actively process it. The local MCP SDK and persistent
 Storycraft relay do not install an unattended Studio worker or establish an
 automatic provider connection. Use the local adapter/relay commands in
-[README](../README.md#mcp-and-automation) to reach the existing native owner.
+[local MCP commands](OPERATIONS.md#mcp-and-automation) to reach the existing native owner.
 
 ## Reviewed Provider Contract
 

@@ -1,6 +1,6 @@
 # Source License Status
 
-This is a private source snapshot. No new outbound license is granted for the
+The Storycraft application source is available for inspection. No new outbound license is granted for the
 Storycraft application code by this publication. Retain this notice and seek
 the owner's license decision before redistributing that code.
 
