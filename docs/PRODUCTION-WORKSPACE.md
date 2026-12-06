@@ -1,0 +1,45 @@
+# Production workspace review
+
+This pass borrows the reference's hierarchy, not its branding or feature list.
+Production keeps a shot list, content area and inspector; the separate
+session-based Generator is unchanged.
+
+- **Generate**: scene-grouped shot list with name search, the existing central output
+  gallery and Image/Video filters, and the generation inspector. Only the settings
+  scroll; the generation action and short readiness message stay below the form.
+- **Storyboard**: the outline is closed by default to make room for scene sections
+  and numbered tiles. The Outline toggle still opens it. Selecting a tile now shows
+  the accepted **Info**, **Attributes** and **Shot Concept List** inspector. It keeps
+  shot name, editorial duration and video-prompt editing, actual concept-image
+  bindings and variant thumbnails. Details scroll while **Open Generations** stays
+  reachable below them and opens the same shot in Generate. From Generate, use
+  **Open sequencer** to preview the scene.
+- At smaller widths use the existing Outline and Inspector buttons; the inspector
+  remains a full-width view below 900 points. Breadcrumbs lose detail as width
+  shrinks rather than pushing the controls out of view.
+
+## Review in the native app
+
+In an offline QA workspace, open the Klaus project without attaching or generating
+anything. Check a wide window, a short desktop window, and a compact window:
+
+1. Move from Storyboard to Generate with a selected shot. Verify title, scene and
+   duration agree and the correct Image/Video prompts appear. Scan a long shot
+   title; the toolbar should still fit.
+2. Open the outline, find a shot by name and then clear the search. Confirm merely
+   searching does not alter the timeline, matching empty scenes remain visible,
+   and switching projects through the header, import or MCP clears the query.
+3. In Generate, switch filters with an empty shot and with existing takes. Preview
+   a take without changing the shot selection or trims. Scroll the right form and
+   confirm the Generate button and review gating remain visible.
+4. Toggle the compact inspector, return to the workspace, and preview a scene in
+   Sequencer. Check keyboard focus and the Back button. No provider call is needed.
+
+## Follow-ups, not controls in this pass
+
+Live UI parity still needs a native visual review. The reference's timeline tools,
+its standalone audio generation, and full script-ingestion workflow are not
+implemented by these layout changes. Continue using the existing Sequencer and
+provider setup rather than exposing placeholders. Large retimed takes can exceed
+the MCP import cap: reuse the asynchronous native media-import path in future work,
+with explicit file limits and replay behavior, instead of only raising that cap.
