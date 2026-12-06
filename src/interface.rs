@@ -937,8 +937,13 @@ impl App {
                     return;
                 }
                 if self.page == Page::Storyboard {
-                    if let Some(index)=self.selected_shot.as_ref().and_then(|key|self.p().shots.iter().position(|s|&s.id==key)) { self.shot_inspector(ui,index); }
-                    else {ui.label("Select a shot to edit its anchor and video.");}
+                    if let Some(index)=self.selected_shot.as_ref().and_then(|key|self.p().shots.iter().position(|s|&s.id==key)) {
+                        if self.ui.storyboard_view == StoryboardView::Board {
+                            self.board_shot_inspector(ui,index);
+                        } else {
+                            self.shot_inspector(ui,index);
+                        }
+                    } else {ui.label("Select a shot to inspect its details and concepts.");}
                     return;
                 }
                 egui::ScrollArea::vertical().id_salt("inspector_scroll").show(ui, |ui| {
@@ -997,6 +1002,127 @@ impl App {
                     }
                 });
             });
+    }
+
+    fn board_shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
+        let shot = self.p().shots[index].clone();
+        ui.add(egui::Label::new(RichText::new(&shot.title).size(16.).strong()).wrap());
+        ui.add_space(6.);
+        ui.separator();
+        let height = (ui.available_height() - 48.).max(80.);
+        egui::ScrollArea::vertical()
+            .id_salt(("board_shot_details", &shot.id))
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.push_id(("board_shot", &shot.id), |ui| {
+                    egui::CollapsingHeader::new("Info")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let outputs = self.p().shot_outputs(&shot.id);
+                            let images = outputs.iter().filter(|a| a.kind == Kind::Image).count();
+                            let videos = outputs.iter().filter(|a| a.kind == Kind::Video).count();
+                            let selected_name = |id: Option<&str>, kind: Kind| {
+                                id.and_then(|id| {
+                                    self.p()
+                                        .assets
+                                        .iter()
+                                        .find(|a| a.id == id && a.kind == kind)
+                                })
+                                .or_else(|| {
+                                    self.p().assets.iter().find(|a| {
+                                        Some(&a.id) == shot.asset.as_ref() && a.kind == kind
+                                    })
+                                })
+                                .map(|asset| asset.name.as_str())
+                                .unwrap_or("None selected")
+                            };
+                            egui::Grid::new("shot_info")
+                                .num_columns(2)
+                                .min_row_height(18.)
+                                .spacing(Vec2::new(12., 4.))
+                                .show(ui, |ui| {
+                                    for (label, value) in [
+                                        (
+                                            "Parent scene",
+                                            self.p().scene_title(&shot.scene).to_owned(),
+                                        ),
+                                        ("Anchor frames", images.to_string()),
+                                        ("Video takes", videos.to_string()),
+                                        ("Aspect ratio", shot.generation.aspect_ratio.clone()),
+                                        (
+                                            "Selected anchor",
+                                            selected_name(
+                                                shot.anchor_asset.as_deref(),
+                                                Kind::Image,
+                                            )
+                                            .to_owned(),
+                                        ),
+                                        (
+                                            "Selected video",
+                                            selected_name(shot.video_asset.as_deref(), Kind::Video)
+                                                .to_owned(),
+                                        ),
+                                    ] {
+                                        ui.label(RichText::new(label).size(12.).color(MUTED));
+                                        ui.add(egui::Label::new(value).wrap());
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    ui.add_space(8.);
+                    egui::CollapsingHeader::new("Attributes")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            field_label(ui, "Shot name");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.pm().shots[index].title)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Editorial duration").size(12.).color(MUTED),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.pm().shots[index].duration)
+                                        .range(0.5..=60.)
+                                        .clamp_existing_to_range(false)
+                                        .speed(0.25)
+                                        .suffix(" s"),
+                                );
+                            });
+                            ui.collapsing("Video prompt", |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("board_video_prompt")
+                                    .max_height(150.)
+                                    .show(ui, |ui| {
+                                        let mut prompt = self.p().shots[index].description.clone();
+                                        self.concept_prompt_editor(
+                                            ui,
+                                            &mut prompt,
+                                            Some(&shot.id),
+                                            egui::Id::new(("board_video_prompt", &shot.id)),
+                                        );
+                                        self.pm().shots[index].description = prompt;
+                                    });
+                            });
+                        });
+                    ui.add_space(8.);
+                    egui::CollapsingHeader::new("Shot Concept List")
+                        .default_open(true)
+                        .show(ui, |ui| self.shot_concept_inputs(ui, index));
+                });
+            });
+        ui.separator();
+        if ui
+            .add_sized(
+                [ui.available_width(), 36.],
+                egui::Button::new("Open Generations"),
+            )
+            .clicked()
+        {
+            self.ui.storyboard_view = StoryboardView::Generations;
+        }
     }
 
     fn shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
