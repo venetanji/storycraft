@@ -38,7 +38,7 @@ Preserve all saved projects, jobs, variants, legacy receipts and outputs.
   automation, or generation during migration qualification.
 - [x] Run targeted regressions, Node/Rust checks and native isolated-owner
   image/video import plus restart/replay proof. Independently review changes.
-- [ ] Publish reviewed source and give Thor isolated adoption instructions.
+- [x] Publish reviewed source and prepare Thor isolated qualification handoff.
   Do not restart Thor, migrate its workspace or resume its paid generation.
 
 ## Ownership
@@ -79,3 +79,8 @@ video, verified background attachment and real owner restart/import replay:
 four jobs/four assets, canonical Klaus nine scenes/17 shots/334 prompts unchanged.
 All owned QA processes exit. No paid provider call or production-data mutation
 is part of that qualification. Installed/frozen runtimes do not update implicitly.
+
+Published code/verification pin: `8b8cac15b1196bd75399f16a29d337c909855178` on
+private `venetanji/storycraft` main. Remote readback verifies the pin and unchanged
+RC1 tag. The final task receipt records delivery of the source-only Thor handoff;
+delivery is distinct from its acknowledgement or isolated adoption result.
