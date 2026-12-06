@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir, homedir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { command, tools } from './storycraft-mcp.mjs';
+import { mcpSdkDirectory } from './runtime-paths.mjs';
 
 async function fixture(run) {
   const dir = await mkdtemp(join(tmpdir(), 'storycraft-mcp-'));
@@ -41,7 +42,7 @@ test('oversized requests fail before connecting', async () => {
 });
 
 test('official SDK initializes, lists typed tools and calls generic and typed methods', async () => {
-  const sdk = process.env.STORYCRAFT_MCP_SDK || join(homedir(), '.local/share/storycraft/mcp-runtime/node_modules/@modelcontextprotocol/sdk/dist/esm');
+  const sdk = mcpSdkDirectory();
   const { Client } = await import(pathToFileURL(join(sdk, 'client/index.js')).href);
   const { StdioClientTransport } = await import(pathToFileURL(join(sdk, 'client/stdio.js')).href);
   await fixture(async socket => {
