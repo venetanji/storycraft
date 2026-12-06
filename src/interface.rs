@@ -1743,9 +1743,9 @@ impl App {
                         .show(ui, |ui| {
                             for (i, asset) in assets.iter().enumerate() {
                                 egui::Frame::new()
-                                    .fill(if selected { ACTIVE } else { CARD })
-                                    .corner_radius(9)
-                                    .inner_margin(8)
+                                    .fill(PANEL)
+                                    .corner_radius(12)
+                                    .inner_margin(12)
                                     .show(ui, |ui| {
                                         ui.with_layout(
                                             egui::Layout::top_down(egui::Align::LEFT),
@@ -2329,9 +2329,9 @@ impl App {
                             for (index, shot) in group.iter().enumerate() {
                                 let selected = self.selected_shot.as_ref() == Some(&shot.id);
                                 let card = egui::Frame::new()
-                                    .fill(PANEL)
-                                    .corner_radius(12)
-                                    .inner_margin(12)
+                                    .fill(if selected { ACTIVE } else { CARD })
+                                    .corner_radius(9)
+                                    .inner_margin(8)
                                     .stroke(Stroke::new(
                                         if selected { 1.5_f32 } else { 1.0_f32 },
                                         if selected { BLUE } else { BORDER },
