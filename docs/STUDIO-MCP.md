@@ -93,6 +93,7 @@ tools/list is authoritative for complete schemas.
 | `provider.select` | Select `BflStudio` or `Easel` for new requests using `backend` and stable `operation_id`. Saved jobs keep their original routing and receipts. |
 | `generation.mcp_pending` | Read queued work; optional `project_id`. |
 | `generation.mcp_cancel` | Cancel local, unclaimed work with `project_id`, `preparation_id`, mutation `operation_id`, `confirm:true`. It cannot cancel a provider call once reference binding freezes that call. |
+| `generation.mcp_adopt` | Import-only adoption of a completed historical Studio job using its saved `project_id`, `preparation_id`, `request_id`, verified `output_ids`, stable `operation_id` and `confirm:true`. The stored request and any stored output IDs must match. It never constructs a new paid call. |
 | `generation.mcp_bind` | `project_id`, `preparation_id`, mutation `operation_id`, and `bindings: [{asset_id, sha256, remote_asset_id}]`; returns the exact provider arguments after validating all frozen references. |
 | `generation.mcp_receipt` | `project_id`, `preparation_id`, mutation `operation_id`, `provider_operation_id`, `state`, `output_ids`, and a known `request_id`; the provider operation ID must equal the preparation UUID. Missing/null request ID is permitted only for unknown acceptance. |
 | `generation.mcp_import` | `project_id`, `preparation_id`, mutation `operation_id`, `remote_asset_id`, local `path`, `sha256`, `bytes`; requires a completed receipt containing that output ID and returns durable asynchronous import status. |
@@ -124,6 +125,20 @@ Store no signed URLs or raw tool responses. Target reservations, restart/replay
 and late output handling remain native-owner responsibilities. A failed import
 does not justify another paid generation; recover the receipt or retry the
 verified local file handoff with the appropriate existing operation identity.
+
+After a definite local import failure, corrected path/hash/byte metadata uses a
+new local import operation. The failed attempt is retained; the provider request
+and generation operation stay unchanged. A successful or active import cannot
+be replaced this way, and superseded failed attempts cannot run over a later
+success. Exact-parameter retries still use their original local operation ID.
+
+Completed legacy jobs awaiting download can be explicitly adopted for import
+only. Their original receipt remains unchanged, `legacy_import_only` is recorded,
+and binding a new provider call is forbidden. Obtain the existing owned output
+through Studio MCP, then use the same verified local import flow. If recovering
+that output must be deferred, `generation.detach` can release its local target
+with an explicit reason and confirmation while preserving the receipt. A late
+import then stays in the library without changing the selected take.
 
 ## Reuse And Migration Limits
 

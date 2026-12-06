@@ -555,6 +555,79 @@ fn unrelated_output_and_bad_checksum_leave_the_existing_take_selected() {
             .file_name()
             .to_string_lossy()
             .ends_with(".part")));
+    let corrected = import_params(&project, &token, &output, &source);
+    let corrected_asset = attach(&mut app, &corrected);
+    assert_ne!(corrected_asset, selected);
+    assert_eq!(app.w.projects[0].jobs.len(), 2);
+    assert_eq!(app.w.projects[0].assets.len(), 2);
+    let records = &app.w.projects[0].jobs[1].mcp.as_ref().unwrap().imports;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].status, "failed");
+    assert_eq!(records[1].status, "completed");
+    let completed = serde_json::to_value(&app.w).unwrap();
+    assert!(app
+        .control_mcp("generation.mcp_import", wrong_hash)
+        .is_err());
+    assert!(app.busy.is_empty());
+    assert_eq!(serde_json::to_value(&app.w).unwrap(), completed);
+}
+
+#[test]
+fn completed_legacy_receipt_can_import_without_recreating_a_provider_call() {
+    let (directory, mut app, project, shot) = owner();
+    let token = id();
+    let request = id();
+    let output = id();
+    let original_detail =
+        json!({"id":request,"status":"completed","outputs":[{"id":output,"kind":"image"}]})
+            .to_string();
+    app.w.projects[0].jobs.push(Job {
+        id: request.clone(),
+        submission_id: token.clone(),
+        kind: Kind::Image,
+        status: "completed".into(),
+        backend: Backend::BflStudio,
+        base: crate::bfl::BASE.into(),
+        model: "flux-3-1-image".into(),
+        prompt: "Historical authored prompt".into(),
+        shot: Some(shot.clone()),
+        detail: original_detail.clone(),
+        ..Default::default()
+    });
+    assert!(app.w.projects[0].jobs[0].reserves_target());
+    app.save();
+    let original = serde_json::to_value(&app.w).unwrap();
+    for (request_id, output_ids) in [(id(), vec![output.clone()]), (request.clone(), vec![id()])] {
+        assert!(app
+            .control_mcp(
+                "generation.mcp_adopt",
+                json!({"operation_id":id(),"project_id":project,"preparation_id":token,"request_id":request_id,"output_ids":output_ids,"confirm":true})
+            )
+            .is_err());
+        assert_eq!(serde_json::to_value(&app.w).unwrap(), original);
+    }
+    let adopted=app.control_mcp("generation.mcp_adopt",json!({"operation_id":id(),"project_id":project,"preparation_id":token,"request_id":request,"output_ids":[output],"confirm":true})).unwrap();
+    assert_eq!(adopted["mcp"]["legacy_import_only"], true);
+    assert!(adopted["mcp"]["call"].is_null());
+    assert_eq!(app.w.projects[0].jobs[0].detail, original_detail);
+    assert!(app
+        .control_mcp(
+            "generation.mcp_bind",
+            bind_params(&project, &token, json!([]))
+        )
+        .is_err());
+    let source = directory.path().join("assets/legacy-result.png");
+    image(&source, 10);
+    let imported = attach(&mut app, &import_params(&project, &token, &output, &source));
+    assert_eq!(
+        app.w.projects[0].shots[0].anchor_asset.as_deref(),
+        Some(imported.as_str())
+    );
+    assert!(!app.w.projects[0].jobs[0].reserves_target());
+    assert_eq!(app.w.projects[0].jobs[0].id, request);
+    assert_eq!(app.w.projects[0].jobs[0].detail, original_detail);
+    prepare(&mut app, json!({"shot_id":shot,"kind":"Image"}));
+    assert_eq!(app.w.projects[0].jobs.len(), 2);
 }
 
 fn await_scene_job(app: &mut App, render: &str, total_jobs: usize) -> Job {

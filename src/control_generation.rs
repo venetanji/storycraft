@@ -23,8 +23,10 @@ fn detach_unknown(workspace: &mut Workspace, params: &Value) -> Result<Value, St
         .iter_mut()
         .find(|j| Some(j.submission_id.as_str()) == params["preparation_id"].as_str())
         .ok_or("Submitted job not found")?;
-    if job.status != "submission_unknown" || job.downloaded || job.detached_reason.is_some() {
-        return Err("Only an unresolved, attached submission can be detached".into());
+    let reservable = job.status == "submission_unknown"
+        || (job.backend == Backend::BflStudio && job.status == "completed");
+    if !reservable || job.downloaded || job.detached_reason.is_some() {
+        return Err("Only an unknown submission or Studio output awaiting import can release its local reservation".into());
     }
     job.detached_reason = Some(reason.trim().into());
     Ok(
@@ -623,6 +625,7 @@ impl App {
             | "generation.mcp_bind"
             | "generation.mcp_receipt"
             | "generation.mcp_cancel"
+            | "generation.mcp_adopt"
             | "generation.mcp_import"
             | "generation.mcp_import_status" => self.control_mcp(method, params),
             "generation.detach" => self.control_apply_mutation(method, &params, |workspace| {
@@ -644,9 +647,14 @@ impl App {
                     })
                     .ok_or("Submitted job not found")?;
                 if job.backend == Backend::BflStudio {
-                    return Ok(
-                        json!({"preparation_id":token,"job":job,"agent_action":"Recover the existing Studio MCP operation/request, record its receipt, then import its local output. No generation is resubmitted."}),
-                    );
+                    let action = if job.mcp.is_none() {
+                        "Inspect the existing Studio request and owned output. Adopt a completed historical receipt with generation.mcp_adopt before local import. Never purchase it again; an explicit detach can release its local reservation."
+                    } else if job.mcp.as_ref().is_some_and(|mcp| mcp.legacy_import_only) {
+                        "Import the existing historical output. This receipt cannot create a new provider call."
+                    } else {
+                        "Recover the existing Studio MCP operation/request, record its receipt, then import its local output. No generation is resubmitted."
+                    };
+                    return Ok(json!({"preparation_id":token,"job":job,"agent_action":action}));
                 }
                 if job.status == "completed" && !job.downloaded {
                     self.auto_downloads.remove(&job.id);
@@ -1184,6 +1192,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_studio_output_can_release_only_its_local_reservation_with_an_explicit_reason() {
+        let mut workspace = Workspace::default();
+        let project = workspace.projects[0].id.clone();
+        workspace.projects[0].jobs.push(Job {
+            id: "historical-provider-request".into(),
+            submission_id: "historical-preparation".into(),
+            backend: Backend::BflStudio,
+            status: "completed".into(),
+            downloaded: false,
+            detail: "Retained historical receipt".into(),
+            ..Default::default()
+        });
+        let params = json!({"project_id":project,"preparation_id":"historical-preparation","confirm":true,"reason":"Keep this historical receipt and release the local target while recovering its output."});
+        let result = detach_unknown(&mut workspace, &params).unwrap();
+        let job = &workspace.projects[0].jobs[0];
+        assert!(!job.reserves_target());
+        assert_eq!(job.status, "completed");
+        assert_eq!(job.detail, "Retained historical receipt");
+        assert_eq!(result["provider_cancelled"], false);
+        assert!(workspace.projects[0].assets.is_empty());
+    }
 
     #[test]
     fn legacy_transport_batches_do_not_restart_when_mcp_source_is_opened() {

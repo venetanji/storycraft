@@ -4,6 +4,8 @@ use serde_json::{json, Value};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct McpJob {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_import_only: bool,
     pub request: api::Request,
     pub bindings: Vec<studio_mcp::MediaBinding>,
     pub call: Option<Value>,
@@ -72,6 +74,12 @@ fn bind(workspace: &mut Workspace, params: &Value) -> Result<Value, String> {
         .iter()
         .find(|j| Some(j.submission_id.as_str()) == params["preparation_id"].as_str())
     {
+        if job.mcp.as_ref().is_some_and(|mcp| mcp.legacy_import_only) {
+            return Err(
+                "This historical receipt is import-only; it cannot create a new provider call"
+                    .into(),
+            );
+        }
         if job
             .shot
             .as_ref()
@@ -218,7 +226,7 @@ fn start_import(workspace: &mut Workspace, params: &Value) -> Result<Value, Stri
         .as_u64()
         .is_some_and(|bytes| bytes > 0 && bytes <= 512 * 1024 * 1024)
     {
-        return Err("Output bytes must be between one and512MiB".into());
+        return Err("Output bytes must be between one and 512 MiB".into());
     }
     let remote = text(params, "remote_asset_id")?;
     let job = job_mut(workspace, params)?;
@@ -239,8 +247,12 @@ fn start_import(workspace: &mut Workspace, params: &Value) -> Result<Value, Stri
             json!({"operation_id":operation,"status":existing.status,"asset_id":existing.asset_id,"error":existing.error}),
         );
     }
-    if !mcp.imports.is_empty() {
-        return Err("This preparation already has an output import. Reconcile its same operation_id before importing another take.".into());
+    if mcp
+        .imports
+        .iter()
+        .any(|record| record.status != "failed" || record.asset_id.is_some())
+    {
+        return Err("An output import is active or complete. Reconcile its same operation_id before importing another take.".into());
     }
     mcp.imports.push(ImportRecord {
         operation_id: operation.into(),
@@ -271,6 +283,108 @@ fn cancel_queued(workspace: &mut Workspace, params: &Value) -> Result<Value, Str
         return Err("The provider call is already frozen. Recover its receipt; local cancellation cannot cancel remote work.".into());
     }
     job.status = "cancelled".into();
+    Ok(view(job))
+}
+
+fn adopt_legacy(workspace: &mut Workspace, params: &Value) -> Result<Value, String> {
+    fields(
+        params,
+        &[
+            "operation_id",
+            "project_id",
+            "preparation_id",
+            "request_id",
+            "output_ids",
+            "confirm",
+        ],
+    )?;
+    if params["confirm"] != true {
+        return Err("confirm:true is required to adopt a historical receipt".into());
+    }
+    let token = text(params, "preparation_id")?;
+    if uuid::Uuid::parse_str(token).is_err() {
+        return Err("The historical preparation UUID is required".into());
+    }
+    let incoming = studio_mcp::parse_receipt(
+        &json!({"request_id":params["request_id"],"state":"completed","output_ids":params["output_ids"]}),
+    )?;
+    let project = text(params, "project_id")?;
+    let job = workspace
+        .projects
+        .iter_mut()
+        .find(|p| p.id == project)
+        .and_then(|p| p.jobs.iter_mut().find(|j| j.submission_id == token))
+        .ok_or("Historical generation not found")?;
+    if job.backend != Backend::BflStudio
+        || job.base != crate::bfl::BASE
+        || job.status != "completed"
+        || !matches!(job.kind, Kind::Image | Kind::Video)
+    {
+        return Err(
+            "Only a completed Studio image/video receipt can be adopted for local import".into(),
+        );
+    }
+    let request = uuid::Uuid::parse_str(&job.id)
+        .map_err(|_| "The saved provider request UUID is invalid")?
+        .to_string();
+    if incoming.request_id.as_deref() != Some(request.as_str()) {
+        return Err("The provider request UUID differs from the historical receipt".into());
+    }
+    if let Some(existing) = &job.mcp {
+        if existing.legacy_import_only
+            && serde_json::to_value(&existing.receipt).ok()
+                == serde_json::to_value(Some(&incoming)).ok()
+        {
+            return Ok(view(job));
+        }
+        return Err(
+            "This generation already has a provider handoff; recover its existing receipt".into(),
+        );
+    }
+    if job.downloaded {
+        return Err("The historical output is already attached".into());
+    }
+    if let Ok(detail) = serde_json::from_str::<Value>(&job.detail) {
+        if let Some(outputs) = detail["outputs"].as_array() {
+            let kind = if job.kind == Kind::Image {
+                "image"
+            } else {
+                "video"
+            };
+            let mut known: Vec<_> = outputs
+                .iter()
+                .filter(|output| output["kind"] == kind)
+                .filter_map(|output| output["id"].as_str())
+                .filter_map(|value| uuid::Uuid::parse_str(value).ok())
+                .map(|value| value.to_string())
+                .collect();
+            if !known.is_empty() {
+                let mut supplied = incoming.output_ids.clone();
+                known.sort();
+                supplied.sort();
+                if known != supplied {
+                    return Err("Output UUIDs differ from the saved historical receipt".into());
+                }
+            }
+        }
+    }
+    let inputs = job.input_snapshot.clone().unwrap_or_default();
+    let request = api::Request {
+        kind: job.kind.clone(),
+        model: job.model.clone(),
+        prompt: job.prompt.clone(),
+        submission_id: job.submission_id.clone(),
+        media_refs: inputs.references,
+        first_frame: inputs.first_frame,
+        timed_keyframes: inputs.timed_keyframes,
+        ..Default::default()
+    };
+    job.mcp = Some(Box::new(McpJob {
+        legacy_import_only: true,
+        request,
+        receipt: Some(incoming),
+        ..Default::default()
+    }));
     Ok(view(job))
 }
 
@@ -385,6 +499,9 @@ impl crate::App {
             "generation.mcp_cancel" => self.control_apply_mutation(method, &params, |workspace| {
                 cancel_queued(workspace, &params)
             }),
+            "generation.mcp_adopt" => self.control_apply_mutation(method, &params, |workspace| {
+                adopt_legacy(workspace, &params)
+            }),
             "generation.mcp_import_status" => {
                 import_status(&self.w, text(&params, "operation_id")?)
             }
@@ -396,6 +513,19 @@ impl crate::App {
                 let current = import_status(&self.w, &operation)?;
                 if current["status"] == "completed" {
                     return Ok(current);
+                }
+                if current["status"] == "failed" {
+                    let job = job_mut(&mut self.w, &params)?;
+                    if job
+                        .mcp
+                        .as_ref()
+                        .unwrap()
+                        .imports
+                        .iter()
+                        .any(|record| record.operation_id != operation && record.status != "failed")
+                    {
+                        return Err("This failed attempt was superseded by another import. Inspect its saved status instead of replaying it.".into());
+                    }
                 }
                 let marker = format!("mcp-import:{operation}");
                 if self.busy.insert(marker.clone()) {
