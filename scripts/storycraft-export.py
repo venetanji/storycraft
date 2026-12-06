@@ -33,8 +33,12 @@ def export(spec):
     clips, audio_segments, rows = [], [], []
     for index, row in enumerate(spec["clips"]):
         source = Path(row["path"]).resolve(strict=True)
-        if not source.is_relative_to(assets):
-            raise ValueError("Selected source is outside workspace assets")
+        if not source.is_relative_to(assets) and not (
+            row.get("local_export") is True
+            and source.is_relative_to(root / "exports")
+            and source.name == "trailer.mp4"
+        ):
+            raise ValueError("Selected source is outside workspace assets or local exports")
         frames = round(row["duration"] * fps)
         if frames <= 0:
             raise ValueError("Empty source range")
@@ -50,6 +54,12 @@ def export(spec):
                 raise ValueError(f"Selected cut exceeds source duration: {row['title']}")
             inputs = ["-ss", str(start), "-i", str(source)]
             audio_input = inputs if any(s["codec_type"] == "audio" for s in probe["streams"]) else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        if row.get("dialogue_path"):
+            dialogue = Path(row["dialogue_path"]).resolve(strict=True)
+            if row["kind"] != "Video" or not dialogue.is_relative_to(assets):
+                raise ValueError("Dialogue must be a local workspace audio asset for a video")
+            # Alternate audio starts at the cut boundary, not at the video's source in-point.
+            audio_input = ["-i", str(dialogue)]
         run(["ffmpeg", "-y", "-v", "error", *inputs, "-an", "-vf", f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1", "-frames:v", str(frames), "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", str(candidate)])
         run(["ffmpeg", "-y", "-v", "error", *audio_input, "-vn", "-af", f"aresample=48000,apad,atrim=end_sample={frames * 48000 // fps}", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
         clips.append((candidate, 0, frames))
@@ -64,7 +74,7 @@ def export(spec):
             with wave.open(str(path), "rb") as source:
                 destination.writeframes(source.readframes(source.getnframes()))
     result = assembly.assemble_frame_spans(clips, master, output, fps=fps, width=width, height=height)
-    manifest = {"output": str(output), "assembly": result, "clips": rows, "native_audio_preserved": True}
+    manifest = {"output": str(output), "assembly": result, "clips": rows, "native_audio_preserved": not any(row.get("dialogue_path") for row in rows)}
     output.with_suffix(".timeline.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 

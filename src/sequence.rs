@@ -1,5 +1,12 @@
 use crate::model::{Asset, Kind, Shot};
 
+pub const FPS: f64 = 24.;
+
+pub fn frames(seconds: f64) -> u64 {
+    // Match Python's per-clip export rounding, including exact half-frame ties.
+    (seconds * FPS).round_ties_even().max(0.) as u64
+}
+
 pub struct Clip {
     pub shot_id: String,
     pub title: String,
@@ -7,8 +14,16 @@ pub struct Clip {
     pub start: f64,
     pub duration: f64,
     pub source_start: f64,
+    pub start_frame: u64,
+    pub frames: u64,
     pub video: Option<Asset>,
     pub anchor: Option<Asset>,
+}
+
+impl Clip {
+    pub fn timeline_duration(&self) -> f64 {
+        self.frames as f64 / FPS
+    }
 }
 
 pub struct Timeline {
@@ -18,7 +33,7 @@ pub struct Timeline {
 
 impl Timeline {
     pub fn new(shots: &[Shot], assets: &[Asset]) -> Self {
-        let mut start = 0.;
+        let mut start_frame = 0;
         let clips = shots
             .iter()
             .map(|shot| {
@@ -42,24 +57,27 @@ impl Timeline {
                         && e.fps_den > 0
                 });
                 let duration = edit.map_or(planned, |e| e.duration());
+                let frames = frames(duration);
                 let clip = Clip {
                     shot_id: shot.id.clone(),
                     title: shot.title.clone(),
                     description: shot.description.clone(),
-                    start,
+                    start: start_frame as f64 / FPS,
                     duration,
                     source_start: edit.map_or(0., |e| e.start()),
+                    start_frame,
+                    frames,
                     video,
                     anchor: media(&shot.anchor_asset, Kind::Image)
                         .or_else(|| media(&shot.asset, Kind::Image)),
                 };
-                start += duration;
+                start_frame += frames;
                 clip
             })
             .collect();
         Self {
             clips,
-            duration: start,
+            duration: start_frame as f64 / FPS,
         }
     }
 
@@ -71,7 +89,7 @@ impl Timeline {
         };
         self.clips
             .iter()
-            .find(|clip| time < clip.start + clip.duration)
+            .find(|clip| time < clip.start + clip.timeline_duration())
             .or_else(|| self.clips.last())
             .map(|clip| (clip, (time - clip.start).clamp(0., clip.duration)))
     }
@@ -84,10 +102,10 @@ impl Timeline {
             0.
         };
         clip.start
-            + if eof {
-                clip.duration
+            + if eof || position >= clip.duration {
+                clip.timeline_duration()
             } else {
-                position.min(clip.duration)
+                position.min(clip.timeline_duration())
             }
     }
 }

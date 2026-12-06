@@ -96,6 +96,8 @@ const definitions = [
   ['scene.render', 'Render a scene or collection serially through Storycraft; originals remain intact. stills lists shot IDs rendered as images instead of video. Requires explicit confirmation.', { ...mutation, scene_id: text, collection: text, confirm: { const: true }, anchors: flag, stills: strings, model: text, resolution: text, aspect_ratio: text, skip_existing: flag, max_shots: { type: 'integer', minimum: 1 } }, ['operation_id', 'project_id', 'confirm']],
   ['scene.status', 'Inspect a saved scene-render batch and its tasks.', { render_id: text }, ['render_id']],
   ['scene.resume', 'Resume an existing scene-render batch without duplicating accepted jobs.', { render_id: text, confirm: { const: true } }, ['render_id', 'confirm']],
+  ['timeline.selection', 'Read the active Sequencer shot, exact 24 fps timeline/source ranges, adjacent shots, and edit revision. Does not write or generate.', {}, []],
+  ['timeline.stage_dialogue', 'Stage an already imported audio asset as an unaccepted alternate for the whole selected video clip. Use the current timeline.selection revision; never replaces the cut or calls a provider.', { project_id: text, shot_id: text, revision: text, audio_asset_id: text }, ['project_id', 'shot_id', 'revision', 'audio_asset_id']],
   ['timeline.export', 'Export a local collection timeline after its media exists; does not generate media.', { ...mutation, collection: text, scene_id: text, width: { type: 'integer', minimum: 16 }, height: { type: 'integer', minimum: 16 } }, ['operation_id', 'project_id']],
   ['timeline.status', 'Inspect a local timeline export.', { export_id: text }, ['export_id']],
 ];

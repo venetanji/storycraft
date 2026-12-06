@@ -1,0 +1,48 @@
+# Sequencer: local picture cut and dialogue audition
+
+Open **Sequencer** from the rail or from a scene. Playback stays in the viewer with
+transport and frame stepping. The strip selects a clip separately from the playhead:
+scrubbing or playing into another shot does not silently change the editing target.
+
+- Drag a picture clip onto another slot, or use **Move earlier / Move later**.
+- For a video clip, set source-frame In and exclusive Out, then **Apply trim**.
+  **Split at playhead** makes two retained ranges on the original video, with no
+  change to the media file. Without source probe metadata, trimming is limited to
+  the known range rather than letting you extend into unknown frames.
+- **Export MP4** runs the existing local assembler. Watch the resulting movie in
+  the same viewer or save a copy. **Export edit list (JSON)** remains available.
+  A shot without either a selected video or a still blocks movie export.
+
+## Dialogue replacement
+
+Import a local audio file or have an agent import an audio result via the existing
+media API. Select a picture clip and pick the alternate. **Render dialogue audition**
+renders just that clip, starting the replacement at the retained picture's first
+frame and trimming or padding it to the picture. Review it with **Audition in
+viewer**. **Accept as new take** selects the rendered clip, preserving the original
+take in the shot's history and leaving adjacent shots unchanged. Longer alternates
+are cut at the shot boundary. This version replaces the entire clip's audio; it
+does not separate dialogue from an ambience already mixed into the original.
+
+The audition is a local render, not a paid generation. The replacement audio
+asset remains in the media library. Accepting it makes a new combined take. An
+independent music/dialogue mixer, arbitrary regional replacements and a qualified
+regeneration provider are follow-up work, not implied by this control.
+
+## Agent placement contract
+
+Use `timeline.selection` in the active Sequencer to read the project and shot ID,
+selected take, 24 fps timeline range, source seconds, neighboring clips and an
+edit revision. After an already imported audio result exists, call
+`timeline.stage_dialogue` with `project_id`, `shot_id`, `revision` and
+`audio_asset_id`. A stale target fails rather than replacing another clip.
+Staging does not edit the project, start a provider request or accept the take.
+The operator auditions and accepts in the viewer. Scope or selection changes do
+not apply any outstanding candidate.
+
+Offline validation:
+
+```sh
+cargo test --locked sequencer_ui::tests
+python3 -m unittest discover -s tests -v
+```

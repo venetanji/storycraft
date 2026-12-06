@@ -691,6 +691,7 @@ mod tests {
                 playhead: 0.,
                 sequence_scope: String::new(),
                 sequence_seek: false,
+                sequence_editor: Default::default(),
                 last_frame: Instant::now(),
                 control_generations: Default::default(),
                 control_boundaries: Default::default(),

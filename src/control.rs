@@ -725,6 +725,9 @@ impl App {
                     .unwrap_or_default();
                 self.selected_shot = Some(shot.into());
                 self.selected_scene = None;
+                if page == Page::Sequencer {
+                    self.sequence_select_shot(shot)?;
+                }
             }
             return Ok(
                 json!({"project_id":self.p().id,"page":params["page"],"concept_id":params["concept_id"],"shot_id":self.selected_shot}),
@@ -735,6 +738,12 @@ impl App {
         }
         if method == "shots.boundary_status" {
             return self.control_boundary_status(params);
+        }
+        if method == "timeline.selection" {
+            return self.sequence_selection();
+        }
+        if method == "timeline.stage_dialogue" {
+            return self.sequence_stage_dialogue(&params);
         }
         if method.starts_with("generation.")
             || method.starts_with("timeline.")
