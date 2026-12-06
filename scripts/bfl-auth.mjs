@@ -18,7 +18,7 @@ const secureAuth=cookie=>authScope(cookie)&&cookie.secure===true&&cookie.httpOnl
 function freshAuthCookies(cookies,time,minValidityMs) {
   if(!Array.isArray(cookies))return null;
   const selected=cookies.filter(secureAuth),access=selected.filter(c=>ACCESS.test(c.name)),refresh=selected.filter(c=>c.name==='__Host-studio-refresh');
-  if(!access.length||refresh.length!==1||!(refresh[0].expires*1000>time)||access.some(c=>!(c.expires*1000-time>=minValidityMs)))return null;
+  if(!access.length||refresh.length!==1||!(refresh[0].expires*1000>time)||access.some(c=>!(c.expires*1000>time)||!(c.expires*1000-time>=minValidityMs)))return null;
   const names=access.map(c=>c.name);
   if(names.includes('__Host-studio-access')) {if(names.length!==1)return null;}
   else if(names.map(name=>name.slice('__Host-studio-access.'.length)).sort((a,b)=>Number(a)-Number(b)).some((number,index)=>number!==String(index)))return null;
@@ -34,7 +34,7 @@ export function readApprovedStudioProfile() {
   return {root,profile:'Default',source:'storycraft:dedicated-chrome',...(Object.hasOwn(value,'cdp_url')?{cdp_url:value.cdp_url}:{}),...(Object.hasOwn(value,'debugging_origin')?{debugging_origin:value.debugging_origin}:{})};
 }
 
-export function createApprovedChromeCookieReader({chooseProfile,readApprovedProfile=readApprovedStudioProfile,readPassword=()=>execFileSync('secret-tool',['lookup','application','chrome'],{encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000}).trim(),readDedicatedCookies,now=Date.now,minValidityMs=10*60*1000}) {
+export function createApprovedChromeCookieReader({chooseProfile,readApprovedProfile=readApprovedStudioProfile,readPassword=()=>execFileSync('secret-tool',['lookup','application','chrome'],{encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000}).trim(),readDedicatedCookies,now=Date.now,minValidityMs=0}) {
   return async session=>{
     const approved=readApprovedProfile();
     if(!approved||approved.profile!=='Default'||approved.source!=='storycraft:dedicated-chrome'||!session.imports?.some(a=>a.domain===SITE&&a.source==='storycraft:dedicated-chrome'))return null;
@@ -135,11 +135,12 @@ export async function ensureFreshStudioSession({sessionApi,claim,fetchImpl=fetch
       if(!importCookies)return null;
       if(!pinnedIdentity)throw Error('Studio identity pin is missing; complete the dedicated Studio login with scripts/studio-bootstrap.mjs before automatic recovery');
       let cookies;try{cookies=await importCookies(session);}catch{return null;}
-      cookies=freshAuthCookies(cookies,now(),minValidityMs);
+      // The ten-minute lead schedules rotation; browser recovery needs live cookies and a pinned identity check.
+      cookies=freshAuthCookies(cookies,now(),0);
       if(!cookies)return null;
       const candidate=[...session.cookies.filter(c=>!authScope(c)),...cookies];
       const result=await readIdentity(candidate);
-      if(result.value&&freshAuthCookies(result.cookies,now(),minValidityMs)) {
+      if(result.value&&freshAuthCookies(result.cookies,now(),0)) {
         save({...session,cookies:result.cookies});
         if(state()?.fingerprint!==fingerprint(refreshCookie()))clearState();
         return result.value;

@@ -149,6 +149,14 @@ stay in memory until both pinned IDs match, then replace only the exact host's
 auth-cookie family. Old chunks are removed, unrelated session state is preserved,
 and a missing pin or another account cannot silently replace the session.
 
+The ten-minute access-token lead time triggers proactive rotation of the saved
+session; it is not a minimum lifetime for approved browser recovery. Browser
+access and refresh cookies must still be unexpired, and access must remain valid
+after the pinned identity GET. A matching sent refresh fingerprint stays in the
+journal even after explicit bootstrap or successful browser recovery. Valid
+browser cookies can be used without replaying that refresh; an expired or
+unverified candidate still stops the operation before generation.
+
 This recovery does not repeat a generation POST or an ambiguous refresh. A real
 Discord logout, revoked session or interactive challenge can still require the
 user to authenticate in the same dedicated window. No software can guarantee

@@ -4,6 +4,7 @@ import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {homedir} from 'node:os';
 import {pathToFileURL} from 'node:url';
 import {apiAnythingDirectory} from './runtime-paths.mjs';
@@ -27,6 +28,63 @@ function rotated() {return new Response('',{status:200,headers:[['set-cookie','_
 const freshCookies=()=>[cookie('__Host-studio-access','new-access',3600),cookie('__Host-studio-refresh','new-refresh',86400)];
 const approvedProfile=()=>({root:path.join(homedir(),'.api-anything/profile'),profile:'Default',source:'storycraft:dedicated-chrome',debugging_origin:'http://127.0.0.1:9226'});
 const dedicatedImports=[{domain:site,source:'storycraft:dedicated-chrome'}];
+
+for(const source of ['safe-storage','cdp'])test('approved '+source+' cookies with less than ten minutes of access remain eligible for identity verification',async()=>{
+  const cookies=[cookie('__Host-studio-access','browser-access',484),cookie('__Host-studio-refresh','browser-refresh',601684)];let cdpReads=0;
+  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:approvedProfile,readPassword:()=>source==='safe-storage'?'fake-safe-storage':'',chooseProfile:()=>({read:()=>cookies}),readDedicatedCookies:async()=>{cdpReads++;return cookies;}});
+  assert.deepEqual(await reader({imports:dedicatedImports}),cookies);
+  assert.equal(cdpReads,source==='cdp'?1:0);
+});
+
+test('rejected refresh recovers short-lived browser cookies and retains the same sent refresh fingerprint',async()=>{
+  const f=fixture();pinIdentity(f);f.state.imports=dedicatedImports;let refreshes=0,imports=0;
+  const browser=[cookie('__Host-studio-access','browser-access',484),cookie('__Host-studio-refresh','old-refresh',601684)];
+  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:approvedProfile,readPassword:()=>'',chooseProfile:()=>{throw Error('unexpected');},readDedicatedCookies:async()=>{imports++;return browser;}});
+  const fetchImpl=async(url,init)=>{
+    assert.equal(init.method,'GET');
+    if(new URL(url).pathname==='/') {refreshes++;return new Response('',{status:307,headers:[['set-cookie','__Host-studio-refresh=; Path=/; Secure; HttpOnly; Max-Age=0'],['set-cookie','__Host-studio-access=; Path=/; Secure; HttpOnly; Max-Age=0']]});}
+    return init.headers.cookie.includes('browser-access')?identity():new Response('{}',{status:401});
+  };
+  const result=await auth.ensureFreshStudioSession({...f,fetchImpl,importCookies:reader});
+  assert.equal(result.identity.userId,'user');assert.equal(refreshes,1);assert.equal(imports,1);
+  const journal=f.state.values.__storycraft_studio_auth_refresh;
+  assert.equal(JSON.parse(journal).fingerprint,createHash('sha256').update('old-refresh').digest('hex'));
+  await auth.ensureFreshStudioSession({...f,fetchImpl,importCookies:reader});
+  assert.equal(refreshes,1);assert.equal(imports,2);assert.equal(f.state.values.__storycraft_studio_auth_refresh,journal);
+  assert.equal(f.state.valueHosts.__storycraft_studio_auth_refresh,site);assert.equal(f.state.kinds.__storycraft_studio_auth_refresh,'credential');
+  assert.equal(f.state.cookies.find(c=>c.name==='unrelated').value,'preserved');assert.equal(f.state.values.setting,'keep');
+});
+
+test('bootstrapped short-lived access with a matching sent journal can be verified without replaying refresh',async()=>{
+  const f=fixture();pinIdentity(f);f.state.cookies[0]=cookie('__Host-studio-access','browser-access',484);
+  const journal=JSON.stringify({status:'sent',fingerprint:createHash('sha256').update('old-refresh').digest('hex'),startedAt:123});
+  f.state.values.__storycraft_studio_auth_refresh=journal;f.state.valueHosts.__storycraft_studio_auth_refresh=site;f.state.kinds.__storycraft_studio_auth_refresh='credential';
+  let reads=0,imports=0;
+  const result=await auth.ensureFreshStudioSession({...f,importCookies:async()=>{imports++;return f.state.cookies;},fetchImpl:async(url,init)=>{assert.equal(init.method,'GET');assert.equal(new URL(url).pathname,'/api/cloud/session');reads++;return identity();}});
+  assert.equal(result.identity.userId,'user');assert.equal(result.refreshed,false);assert.equal(reads,2);assert.equal(imports,1);assert.equal(f.state.values.__storycraft_studio_auth_refresh,journal);
+});
+
+for(const phase of ['before','during'])test('browser access expiring '+phase+' identity verification is rejected without persisting it',async()=>{
+  const f=fixture();pinIdentity(f);f.state.cookies[1].expires=now()/1000-1;
+  const at=now();let clock=at,checks=0;
+  const browser=[{...cookie('__Host-studio-access','browser-access',484),expires:(at+(phase==='before'?0:484000))/1000},cookie('__Host-studio-refresh','browser-refresh',601684)];
+  const before=structuredClone(f.state);
+  await assert.rejects(auth.ensureFreshStudioSession({...f,now:()=>clock,importCookies:async()=>browser,fetchImpl:async(url,init)=>{
+    assert.equal(new URL(url).pathname,'/api/cloud/session');
+    if(!init.headers.cookie.includes('browser-access'))return new Response('{}',{status:401});
+    checks++;clock=at+484000;return identity();
+  }}),/authentication|refresh/i);
+  assert.equal(checks,phase==='before'?0:1);assert.equal(f.writes,0);assert.deepEqual(f.state,before);
+});
+
+test('short-lived browser access still requires the pinned user and workspace',async()=>{
+  const f=fixture();pinIdentity(f);f.state.cookies[1].expires=now()/1000-1;const before=structuredClone(f.state);let checks=0;
+  await assert.rejects(auth.ensureFreshStudioSession({...f,importCookies:async()=>[cookie('__Host-studio-access','browser-access',484),cookie('__Host-studio-refresh','browser-refresh',601684)],fetchImpl:async(_url,init)=>{
+    if(!init.headers.cookie.includes('browser-access'))return new Response('{}',{status:401});
+    checks++;return new Response(JSON.stringify({userId:'another-user',workspaceId:'workspace'}));
+  }}),/identity|account|workspace/i);
+  assert.equal(checks,1);assert.equal(f.writes,0);assert.deepEqual(f.state,before);
+});
 
 test('expired access refreshes by the observed middleware GET and preserves unrelated session fields',async()=>{
   const f=fixture();let refreshes=0;
