@@ -1421,7 +1421,7 @@ impl App {
                 .cloned()
                 .collect();
             if let Some(job) = jobs.last() {
-                ui.collapsing(format!("Anchor activity / {}", job.status), |ui| {
+                ui.collapsing(format!("Anchor activity / {}", job.status_label()), |ui| {
                     self.job_list(ui, vec![job.clone()])
                 });
             }
@@ -1564,7 +1564,7 @@ impl App {
                 .cloned()
                 .collect();
             if let Some(job) = jobs.last() {
-                ui.collapsing(format!("Video activity / {}", job.status), |ui| {
+                ui.collapsing(format!("Video activity / {}", job.status_label()), |ui| {
                     self.job_list(ui, vec![job.clone()])
                 });
             }

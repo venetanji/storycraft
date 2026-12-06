@@ -9,6 +9,7 @@ mod continuity;
 mod control;
 mod control_boundary;
 mod control_generation;
+mod control_mcp;
 mod data_dir;
 mod design_library;
 mod file_tasks;
@@ -17,6 +18,7 @@ mod generation_review;
 mod inputs;
 mod interface;
 mod library_sync;
+mod mcp_media;
 mod mentions;
 mod model;
 mod output;
@@ -25,6 +27,7 @@ mod project_io;
 mod sequence;
 mod sequencer_ui;
 mod store;
+mod studio_mcp;
 mod ui_channel;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use model::*;
@@ -63,8 +66,13 @@ enum Event {
     ControlPrepared(String, Box<Result<PreparedGeneration, String>>),
     ControlExported(String, Result<serde_json::Value, String>),
     ControlBoundary(String, Result<continuity::BoundaryResult, String>),
-    LibrarySynced(String, String, Result<Vec<bfl::LibraryBinding>, String>),
     FileFinished(String, Result<Option<file_tasks::Output>, String>),
+    McpImported {
+        project: String,
+        preparation: String,
+        operation: String,
+        result: Result<mcp_media::ImportedMedia, String>,
+    },
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PreparedGeneration {
@@ -116,7 +124,6 @@ struct App {
     rx: mpsc::Receiver<Event>,
     busy: HashSet<String>,
     auto_downloads: HashSet<String>,
-    recovery_attempts: HashSet<String>,
     anchor_asset_id: Option<String>,
     last_poll: Instant,
     last_save: Instant,
@@ -206,7 +213,6 @@ impl App {
             rx,
             busy: HashSet::new(),
             auto_downloads: HashSet::new(),
-            recovery_attempts: HashSet::new(),
             anchor_asset_id: None,
             last_poll: Instant::now(),
             last_save: Instant::now(),
@@ -600,7 +606,7 @@ impl App {
         } else {
             self.w.easel.clone()
         };
-        let mut prepared = PreparedGeneration {
+        let prepared = PreparedGeneration {
             project: self.p().id.clone(),
             backend: self.w.backend,
             base,
@@ -637,41 +643,8 @@ impl App {
         self.notice = "Checking the selected reference images...".into();
         let tx = self.tx.clone();
         let root = self.root.clone();
-        let sync_root = root.clone();
         self.runtime.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                inputs::freeze_files(&root, &mut prepared.inputs)?;
-                prepared.request.media_refs = prepared.inputs.references.clone();
-                prepared.request.first_frame = prepared.inputs.first_frame.clone();
-                prepared.request.timed_keyframes = prepared.inputs.timed_keyframes.clone();
-                Ok(prepared)
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|value| value);
-            let result = match result {
-                Ok(mut prepared) => {
-                    if prepared.backend == Backend::BflStudio
-                        && (!prepared.inputs.references.is_empty()
-                            || prepared.inputs.first_frame.is_some())
-                    {
-                        match (bfl::Bfl { root: sync_root })
-                            .sync_library(&prepared.inputs)
-                            .await
-                        {
-                            Ok(bindings) => {
-                                prepared.request.library_bindings = bindings.clone();
-                                prepared.inputs.library_bindings = bindings;
-                                Ok(prepared)
-                            }
-                            Err(error) => Err(format!("BFL library sync: {error}")),
-                        }
-                    } else {
-                        Ok(prepared)
-                    }
-                }
-                Err(error) => Err(error),
-            };
+            let result = control_generation::freeze(prepared, root).await;
             let _ = tx.send(Event::GenerationPrepared(token, Box::new(result)));
         });
     }
@@ -729,8 +702,13 @@ impl App {
         } else {
             self.w.easel.clone()
         };
-        let Some(api) = self.api(&base, self.w.backend) else {
-            return Err("Invalid generation connection".into());
+        let api = if self.w.backend == Backend::BflStudio {
+            None
+        } else {
+            Some(
+                self.api(&base, self.w.backend)
+                    .ok_or("Invalid generation connection")?,
+            )
         };
         if prepared.request.kind == Kind::Audio {
             return Err("Suno generation is not connected yet.".into());
@@ -740,7 +718,12 @@ impl App {
         let job = Job {
             id: submission_id.clone(),
             kind: prepared.request.kind.clone(),
-            status: "submitting".into(),
+            status: if self.w.backend == Backend::BflStudio {
+                "awaiting_agent"
+            } else {
+                "submitting"
+            }
+            .into(),
             prompt: prepared.request.prompt.clone(),
             session: prepared.session,
             node: prepared.node,
@@ -756,6 +739,12 @@ impl App {
             input_snapshot: Some(prepared.inputs),
             detached_reason: None,
             character_sheet: prepared.request.character_sheet.clone(),
+            mcp: (self.w.backend == Backend::BflStudio).then(|| {
+                Box::new(control_mcp::McpJob {
+                    request: prepared.request.clone(),
+                    ..Default::default()
+                })
+            }),
         };
         let r = prepared.request;
         self.w.projects[project_index].jobs.push(job.clone());
@@ -765,6 +754,10 @@ impl App {
                 .retain(|j| j.id != job.id);
             return Err(self.notice.clone());
         }
+        let Some(api) = api else {
+            self.notice="Queued for the connected Studio MCP agent. References and operation ID are frozen; no browser or provider request was started.".into();
+            return Ok(submission_id);
+        };
         self.busy.insert(job.id.clone());
         let tx = self.tx.clone();
         self.runtime.spawn(async move {
@@ -852,16 +845,6 @@ impl App {
         while let Ok(e) = self.rx.try_recv() {
             match e {
                 Event::FileFinished(token, result) => self.finish_file_task(&token, result),
-                Event::LibrarySynced(project, concept, result) => {
-                    self.busy.remove(&format!("library:{project}:{concept}"));
-                    match result {
-                        Ok(bindings) => {
-                            self.record_library_bindings(&project, &bindings);
-                            self.notice=bindings.iter().find(|b|b.status!="synced").and_then(|b|b.message.clone()).unwrap_or_else(||"Selected concept image published to the BFL library. No generation submitted.".into());
-                        }
-                        Err(error) => self.notice = format!("BFL library sync: {error}"),
-                    }
-                }
                 Event::Control(call) => self.handle_control_call(call),
                 Event::ControlBoundary(operation, result) => {
                     self.control_boundary_finished(operation, result)
@@ -965,11 +948,14 @@ impl App {
                                             source_frame: frame.provenance.source_frame,
                                             source_info: frame.info,
                                         });
-                                        target.generation.model = "flux-3-video".into();
-                                        target.generation.resolution = "hd".into();
+                                        if !["flux-3-omni", "flux-3-video", "flux-3-max"]
+                                            .contains(&target.generation.model.as_str())
+                                        {
+                                            target.generation.model = "flux-3-omni".into();
+                                        }
                                         target.use_anchor = false;
                                     }
-                                    self.notice="Outgoing frame captured. The next generation will pin it with FLUX 3. Review the continuation action before submitting.".into();
+                                    self.notice="Outgoing frame captured as the next shot's explicit MCP start frame. Review the continuation before queueing generation.".into();
                                 } else {
                                     self.notice="Frame saved in the library, but the previous take or cut changed. Capture again to bind the current boundary.".into();
                                 }
@@ -993,11 +979,22 @@ impl App {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            self.notice =
-                                format!("Connected: {} advertised models", self.models.len());
+                            self.notice = if backend == Backend::BflStudio {
+                                format!("{} Studio MCP models in the saved catalogue. The agent checks the live connection before generation.",self.models.len())
+                            } else {
+                                format!("Connected: {} advertised models", self.models.len())
+                            };
                         }
                         Err(e) => self.notice = e,
                     }
+                }
+                Event::McpImported {
+                    project,
+                    preparation,
+                    operation,
+                    result,
+                } => {
+                    self.control_mcp_imported(&project, &preparation, &operation, result);
                 }
                 Event::Submitted(pid, original, r) => {
                     self.busy.remove(&original.id);
@@ -1067,7 +1064,6 @@ impl App {
                     self.busy.remove(&format!("download:{}", job.id));
                     match r {
                         Ok(path) => {
-                            let mut published = Vec::new();
                             if let Some(p) = self.w.projects.iter_mut().find(|p| p.id == pid) {
                                 let remote = serde_json::from_str::<serde_json::Value>(&job.detail)
                                     .ok()
@@ -1083,30 +1079,9 @@ impl App {
                                             .as_str()
                                             .map(str::to_string)
                                     });
-                                let output = p.accept_output(&job, &path.to_string_lossy(), remote);
-                                if job.backend == Backend::BflStudio && job.kind == Kind::Image {
-                                    published = p
-                                        .edges
-                                        .iter()
-                                        .filter(|(from, _)| Some(from) == job.node.as_ref())
-                                        .filter_map(|(_, to)| {
-                                            p.nodes
-                                                .iter()
-                                                .find(|node| {
-                                                    &node.id == to
-                                                        && node.concept_kind.is_some()
-                                                        && node.selected_image_id()
-                                                            == Some(output.as_str())
-                                                })
-                                                .map(|node| node.id.clone())
-                                        })
-                                        .collect();
-                                }
+                                p.accept_output(&job, &path.to_string_lossy(), remote);
                             }
                             self.notice = "Output saved in the local asset library".into();
-                            for concept in published {
-                                self.sync_concept_in_project(&pid, &concept);
-                            }
                         }
                         Err(e) => {
                             if let Some(saved) = self
@@ -1138,7 +1113,9 @@ impl App {
             .flat_map(|p| {
                 p.jobs
                     .iter()
-                    .filter(|j| !j.terminal() && j.status != "submitting")
+                    .filter(|j| {
+                        j.backend != Backend::BflStudio && !j.terminal() && j.status != "submitting"
+                    })
                     .map(|j| (p.id.clone(), j.clone()))
             })
             .collect();
@@ -1160,6 +1137,10 @@ impl App {
         self.fetch_for(self.p().id.clone(), j);
     }
     fn fetch_for(&mut self, pid: String, j: Job) {
+        if j.backend == Backend::BflStudio {
+            self.notice="The Studio MCP agent downloads the result and imports it with its original receipt.".into();
+            return;
+        }
         let marker = format!("download:{}", j.id);
         if self.busy.contains(&marker) {
             return;
@@ -1182,52 +1163,6 @@ impl App {
                 let r = api.download(&j, &dir).await.map_err(|e| e.to_string());
                 let _ = tx.send(Event::Downloaded(pid, Box::new(j), r));
             });
-        }
-    }
-    fn collect_outputs(&mut self) {
-        let unknown: Vec<_> = self
-            .w
-            .projects
-            .iter()
-            .flat_map(|p| {
-                p.jobs
-                    .iter()
-                    .filter(|j| j.backend == Backend::BflStudio && j.status == "submission_unknown")
-                    .map(|j| (p.id.clone(), j.clone()))
-            })
-            .collect();
-        for (pid, job) in unknown {
-            if self.recovery_attempts.insert(job.id.clone()) && !self.busy.contains(&job.id) {
-                if let Some(api) = self.api(&job.base, job.backend) {
-                    self.busy.insert(job.id.clone());
-                    let tx = self.tx.clone();
-                    self.runtime.spawn(async move {
-                        let result = api.poll(&job).await.map_err(|e| e.to_string());
-                        let _ = tx.send(Event::Polled(pid, job.id, result));
-                    });
-                }
-            }
-        }
-        let ready: Vec<_> = self
-            .w
-            .projects
-            .iter()
-            .flat_map(|p| {
-                p.jobs
-                    .iter()
-                    .filter(|j| {
-                        j.backend == Backend::BflStudio
-                            && j.status == "completed"
-                            && !j.downloaded
-                            && j.download_error.is_empty()
-                    })
-                    .map(|j| (p.id.clone(), j.clone()))
-            })
-            .collect();
-        for (pid, job) in ready {
-            if self.auto_downloads.insert(job.id.clone()) {
-                self.fetch_for(pid, job);
-            }
         }
     }
     fn open_output(&mut self, path: &str) {
@@ -1305,7 +1240,7 @@ impl App {
                     } else if j.downloaded {
                         "Ready"
                     } else {
-                        &j.status
+                        j.status_label()
                     };
                     ui.horizontal_wrapped(|ui| {
                         if !j.terminal() || downloading {
@@ -1332,6 +1267,15 @@ impl App {
                     });
                     if !j.download_error.is_empty() {
                         ui.add(egui::Label::new(&j.download_error).wrap());
+                    }
+                    if j.status=="awaiting_agent" {
+                        ui.small("Ask the connected agent to process Storycraft's pending MCP requests. No unattended worker is running.");
+                        if j.mcp.as_ref().is_some_and(|mcp|mcp.call.is_none())&&ui.button("Cancel queued request").clicked() {
+                            match self.control_mcp("generation.mcp_cancel",serde_json::json!({"operation_id":format!("cancel-{}",j.submission_id),"project_id":self.p().id,"preparation_id":j.submission_id,"confirm":true})) {
+                                Ok(_)=>self.notice="Queued request cancelled. No provider call was made.".into(),
+                                Err(error)=>self.notice=error,
+                            }
+                        }
                     }
                     if j.downloaded && self.page != Page::Storyboard {
                         if let Some(asset) = self
@@ -1363,22 +1307,16 @@ impl App {
                         && j.status == "submission_unknown"
                         && ui.button("Recover submission (read-only)").clicked()
                     {
-                        if let Some(api) = self.api(&j.base, j.backend) {
-                            if self.busy.insert(j.id.clone()) {
-                                let tx = self.tx.clone();
-                                let pid = self.p().id.clone();
-                                let job = j.clone();
-                                self.runtime.spawn(async move {
-                                    let result = api.poll(&job).await.map_err(|e| e.to_string());
-                                    let _ = tx.send(Event::Polled(pid, job.id, result));
-                                });
-                            }
-                        }
+                        self.notice=format!("Ask the Studio MCP agent to recover operation {}. The saved request is retained; do not purchase it again.",j.submission_id);
                     }
                     ui.collapsing("Request / receipt", |ui| {
                         ui.small(format!("{} / {} / {}", j.backend.label(), j.model, j.id));
                         ui.add(egui::Label::new(&j.prompt).wrap());
                         ui.add(egui::Label::new(&j.detail).wrap());
+                        if let Some(mcp)=&j.mcp {
+                            if let Some(receipt)=&mcp.receipt {ui.small(format!("Studio operation {} / request {}",j.submission_id,receipt.request_id.as_deref().unwrap_or("acceptance unknown")));}
+                            ui.small(format!("{} verified Library bindings / {} local output imports",mcp.bindings.len(),mcp.imports.len()));
+                        }
                     });
                 });
             });
@@ -1409,7 +1347,7 @@ impl App {
             .width(ui.available_width())
             .selected_text(self.w.backend.label())
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.w.backend, Backend::BflStudio, "BFL Studio");
+                ui.selectable_value(&mut self.w.backend, Backend::BflStudio, "BFL Studio MCP");
                 ui.selectable_value(&mut self.w.backend, Backend::Easel, "Easel");
             });
         if previous != self.w.backend {
@@ -1419,10 +1357,13 @@ impl App {
             self.anchor_asset_id = None;
         }
         if self.w.backend == Backend::BflStudio {
-            ui.label("Uses your existing authenticated API Anything session on this machine.");
+            ui.label(
+                "Uses the agent's connected BFL Studio MCP. No browser session or copied cookies.",
+            );
             ui.label(
                 "Create anchor images and videos with FLUX 3.1; FLUX 3 Max also supports text-only video.",
             );
+            ui.label("Generate queues a frozen request. A connected agent must process it; Storycraft does not start an unattended agent worker.");
         } else {
             ui.label("Easel base URL");
             ui.text_edit_singleline(&mut self.w.easel);
@@ -1433,7 +1374,14 @@ impl App {
                     .desired_width(420.),
             );
         }
-        if ui.button("Check connection / discover models").clicked() {
+        if ui
+            .button(if self.w.backend == Backend::BflStudio {
+                "Show MCP model catalogue"
+            } else {
+                "Check connection / discover models"
+            })
+            .clicked()
+        {
             self.discover_models();
         }
         ui.label("Audio default: Suno. Audio generation is not connected yet.");
@@ -1444,7 +1392,6 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();
-        self.collect_outputs();
         self.poll();
         self.control_tick();
         let dt = self.last_frame.elapsed().as_secs_f64();

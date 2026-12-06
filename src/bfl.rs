@@ -1,8 +1,7 @@
 use crate::{api::Request, model::Job};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use std::{path::PathBuf, process::Stdio, time::Duration};
-use tokio::io::AsyncWriteExt;
+use std::path::PathBuf;
 
 pub const BASE: &str = "https://bfl-studio.preview.bfl.ai";
 
@@ -34,88 +33,22 @@ pub struct Bfl {
     pub root: PathBuf,
 }
 impl Bfl {
-    async fn run(&self, mut input: Value) -> Result<Value> {
-        if std::env::var_os("STORYCRAFT_OFFLINE_QA").is_some()
-            && matches!(input["action"].as_str(), Some("submit" | "sync"))
-        {
-            bail!("Remote writes are disabled in this isolated test workspace");
-        }
-        let timeout = match input["action"].as_str() {
-            Some("sync") => Duration::from_secs(1200),
-            Some("submit") => Duration::from_secs(900),
-            _ => Duration::from_secs(240),
-        };
-        input["root"] = json!(self.root);
-        let mut child = tokio::process::Command::new("node")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/scripts/bfl-studio.mjs"
-            ))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .context("Could not start the BFL bridge (Node.js is required)")?;
-        let mut stdin = child.stdin.take().context("BFL bridge stdin unavailable")?;
-        stdin.write_all(&serde_json::to_vec(&input)?).await?;
-        drop(stdin);
-        let output = tokio::time::timeout(timeout, child.wait_with_output()).await??;
-        let value: Value =
-            serde_json::from_slice(&output.stdout).context("Invalid BFL bridge response")?;
-        if value["ok"] != true {
-            bail!("{}", value["error"].as_str().unwrap_or("BFL bridge failed"));
-        }
-        Ok(value)
-    }
     pub async fn models(&self) -> Result<Value> {
-        self.run(json!({"action":"models"})).await
+        let catalogue = crate::studio_mcp::catalog();
+        Ok(
+            json!({"data":catalogue["models"],"endpoint":crate::studio_mcp::ENDPOINT,"workspace":self.root,"auth":"agent_owned","catalogue":"snapshot; verify with the connected Studio MCP before generation"}),
+        )
     }
-    pub async fn sync_library(
-        &self,
-        inputs: &crate::inputs::CompiledInputs,
-    ) -> Result<Vec<LibraryBinding>> {
-        let value = self.run(json!({"action":"sync","inputs":inputs})).await?;
-        Ok(serde_json::from_value(value["bindings"].clone())?)
+    pub async fn submit(&self, _request: Request) -> Result<Value> {
+        bail!("Studio generation is queued through the native MCP owner for the connected agent")
     }
-    pub async fn submit(&self, request: Request) -> Result<Value> {
-        if request.reference.is_some() {
-            bail!("Import the reference into the workspace and bind it in the design canvas first");
-        }
-        let mut value = serde_json::to_value(request)?;
-        value["action"] = json!("submit");
-        self.run(value).await
+    pub async fn poll(&self, _job: &Job) -> Result<Value> {
+        bail!(
+            "The connected Studio MCP agent records provider status; no browser transport is used"
+        )
     }
-    pub async fn prepare_request(&self, request: &Request) -> Result<Value> {
-        let mut value = serde_json::to_value(request)?;
-        value["action"] = json!("prepare");
-        self.run(value).await
-    }
-    pub async fn poll(&self, job: &Job) -> Result<Value> {
-        self.run(json!({"action":"poll","submission_id":job.submission_id}))
-            .await
-    }
-    pub async fn download(&self, job: &Job) -> Result<PathBuf> {
-        let value = self
-            .run(json!({"action":"download","submission_id":job.submission_id,"kind":job.kind}))
-            .await?;
-        let path = PathBuf::from(value["path"].as_str().context("BFL output path missing")?);
-        if job.kind == crate::model::Kind::Video {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(20),
-                tokio::process::Command::new("ffmpeg")
-                    .args(["-nostdin", "-v", "error", "-y", "-i"])
-                    .arg(&path)
-                    .args(["-frames:v", "1", "-vf", "scale=640:-2"])
-                    .arg(path.with_extension("preview.jpg"))
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .status(),
-            )
-            .await;
-        }
-        Ok(path)
+    pub async fn download(&self, _job: &Job) -> Result<PathBuf> {
+        bail!("Download through the connected Studio MCP and import the local result with its receipt")
     }
 }
 

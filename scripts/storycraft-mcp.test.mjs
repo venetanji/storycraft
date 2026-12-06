@@ -57,6 +57,18 @@ test('official SDK initializes, lists typed tools and calls generic and typed me
       assert.equal(JSON.parse(ping.content[0].text).method, 'ping');
       const create = await client.callTool({ name: 'storycraft_command', arguments: { method: 'concepts.create', params: { operation_id: 'fixture-create', project_id: 'fixture', title: 'Fixture concept' } } });
       assert.equal(JSON.parse(create.content[0].text).params.operation_id, 'fixture-create');
+      const bindings={project_id:'fixture',preparation_id:'frozen-generation',operation_id:'stable-reference-bind',bindings:[{asset_id:'selected-local-variant',sha256:'a'.repeat(64),remote_asset_id:'studio-library-variant'}]};
+      const bound=await client.callTool({name:'storycraft_generation_mcp_bind',arguments:bindings});
+      assert.equal(bound.structuredContent.method,'generation.mcp_bind');
+      assert.deepEqual(bound.structuredContent.params,bindings);
+      const receipt={project_id:'fixture',preparation_id:'frozen-generation',operation_id:'stable-receipt',provider_operation_id:'frozen-generation',request_id:null,state:'submission_unknown',output_ids:[]};
+      const recorded=await client.callTool({name:'storycraft_generation_mcp_receipt',arguments:receipt});
+      assert.equal(recorded.structuredContent.method,'generation.mcp_receipt');
+      assert.deepEqual(recorded.structuredContent.params,receipt);
+      const imported={project_id:'fixture',preparation_id:'frozen-generation',operation_id:'stable-output-import',remote_asset_id:'studio-output',path:'/project/media/result.mp4',sha256:'b'.repeat(64),bytes:32*1024*1024+1};
+      const attached=await client.callTool({name:'storycraft_generation_mcp_import',arguments:imported});
+      assert.equal(attached.structuredContent.method,'generation.mcp_import');
+      assert.deepEqual(attached.structuredContent.params,imported);
     } finally { await client.close(); }
   });
 });

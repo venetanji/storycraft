@@ -170,6 +170,12 @@ pub struct Asset {
     #[serde(default)]
     pub origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_info: Option<crate::continuity::VideoInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_provenance: Option<crate::continuity::FrameProvenance>,
@@ -267,7 +273,7 @@ impl Backend {
     pub fn label(self) -> &'static str {
         match self {
             Self::Easel => "Easel",
-            Self::BflStudio => "BFL Studio",
+            Self::BflStudio => "BFL Studio MCP",
         }
     }
     pub fn default_model(self, kind: &Kind) -> &'static str {
@@ -309,8 +315,22 @@ pub struct Job {
     pub detached_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_sheet: Option<crate::character_sheet::Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Box<crate::control_mcp::McpJob>>,
 }
 impl Job {
+    pub fn status_label(&self) -> &str {
+        if self.status == "awaiting_agent" {
+            "Waiting for MCP agent"
+        } else if self.backend == Backend::BflStudio
+            && self.status == "completed"
+            && !self.downloaded
+        {
+            "Waiting for MCP media import"
+        } else {
+            &self.status
+        }
+    }
     pub fn reserves_target(&self) -> bool {
         self.detached_reason.is_none()
             && (!self.terminal()

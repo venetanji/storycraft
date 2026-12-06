@@ -674,7 +674,6 @@ mod tests {
                 rx,
                 busy: HashSet::new(),
                 auto_downloads: HashSet::new(),
-                recovery_attempts: HashSet::new(),
                 anchor_asset_id: None,
                 last_poll: Instant::now(),
                 last_save: Instant::now(),

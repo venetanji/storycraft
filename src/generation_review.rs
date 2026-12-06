@@ -72,9 +72,9 @@ impl App {
                     if request.kind == Kind::Audio { ui.collapsing("Lyrics", |ui| {ui.label(&request.lyrics);}); }
                 });
                 ui.separator();
-                ui.label("These inputs are frozen for this submission. Review again after changing them.");
+                ui.label(if prepared.backend==Backend::BflStudio {"These inputs are frozen. The connected MCP agent uploads and attaches the exact selected images before generating."}else{"These inputs are frozen for this submission. Review again after changing them."});
                 ui.horizontal(|ui| {
-                    if ui.button("Submit once").clicked() { action=Some(true); }
+                    if ui.button(if prepared.backend==Backend::BflStudio {"Queue for MCP agent"}else{"Submit once"}).clicked() { action=Some(true); }
                     if ui.button("Cancel").clicked() { action=Some(false); }
                 });
             });

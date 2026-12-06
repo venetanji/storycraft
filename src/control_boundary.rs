@@ -315,8 +315,9 @@ fn apply_boundary(
         source_frame: provenance.source_frame,
         source_info: frame.info.clone(),
     });
-    target.generation.model = "flux-3-video".into();
-    target.generation.resolution = "hd".into();
+    if !["flux-3-omni", "flux-3-video", "flux-3-max"].contains(&target.generation.model.as_str()) {
+        target.generation.model = "flux-3-omni".into();
+    }
     target.use_anchor = false;
     Ok(
         json!({"asset_id":record.asset_id,"project_id":record.project_id,"shot_id":record.shot_id,
@@ -644,7 +645,7 @@ mod tests {
         assert_eq!(p.shots[1].anchor_asset.as_deref(), Some("anchor"));
         assert_eq!(p.shots[1].video_asset.as_deref(), Some("target-take"));
         assert!(!p.shots[1].use_anchor);
-        assert_eq!(p.shots[1].generation.model, "flux-3-video");
+        assert_eq!(p.shots[1].generation.model, "flux-3-omni");
         assert_eq!(p.shots[1].generation.resolution, "hd");
         let image = p.assets.last().unwrap();
         assert_eq!(image.origin, "storycraft:boundary-frame");

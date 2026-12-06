@@ -7,11 +7,9 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "test": "node --test scripts/*.test.mjs",
-    "studio:catalog": "node scripts/install-studio-catalog.mjs"
+    "test": "node --test scripts/*.test.mjs"
   },
   "dependencies": {
-    "api-anything": "0.6.1",
     "@modelcontextprotocol/sdk": "1.32.2"
   }
 }

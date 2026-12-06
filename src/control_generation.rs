@@ -304,14 +304,27 @@ struct ExportRecord {
     result: Option<Value>,
     error: Option<String>,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct GenerationState {
+    #[serde(default)]
+    mcp_protocol: u32,
     preparations: Vec<Preparation>,
     batches: Vec<RenderBatch>,
     #[serde(default)]
     exports: Vec<ExportRecord>,
     #[serde(skip)]
     error: Option<String>,
+}
+impl Default for GenerationState {
+    fn default() -> Self {
+        Self {
+            mcp_protocol: 1,
+            preparations: Vec::new(),
+            batches: Vec::new(),
+            exports: Vec::new(),
+            error: None,
+        }
+    }
 }
 impl GenerationState {
     pub fn load(root: &Path) -> Self {
@@ -324,6 +337,24 @@ impl GenerationState {
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).map_err(|e| e.to_string()))
         {
             Ok(mut state) => {
+                if state.mcp_protocol == 0 {
+                    for record in &mut state.preparations {
+                        if record
+                            .prepared
+                            .as_ref()
+                            .is_some_and(|p| p.backend == Backend::BflStudio)
+                        {
+                            record.auto_submit = false;
+                        }
+                    }
+                    for batch in &mut state.batches {
+                        if batch.status == "running" {
+                            batch.status = "paused".into();
+                            batch.error=Some("Saved render paused for the Studio MCP migration. Review its requests and resume explicitly.".into());
+                        }
+                    }
+                    state.mcp_protocol = 1;
+                }
                 for record in &mut state.preparations {
                     if record.status == "preparing" {
                         record.status = "failed".into();
@@ -383,36 +414,8 @@ pub(super) async fn freeze(
     })
     .await
     .map_err(|e| e.to_string())??;
-    if prepared.backend == Backend::BflStudio
-        && (!prepared.inputs.references.is_empty() || prepared.inputs.first_frame.is_some())
-    {
-        let bindings = (bfl::Bfl { root: root.clone() })
-            .sync_library(&prepared.inputs)
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(binding) = bindings.iter().find(|b| b.status != "synced") {
-            return Err(binding
-                .message
-                .clone()
-                .unwrap_or_else(|| "Library synchronization is unconfirmed".into()));
-        }
-        prepared.request.library_bindings = bindings.clone();
-        prepared.inputs.library_bindings = bindings;
-    }
     if prepared.request.character_sheet.is_some() {
-        let frozen = (bfl::Bfl { root })
-            .prepare_request(&prepared.request)
-            .await
-            .map_err(|e| e.to_string())?;
-        prepared.request.pricing_revision = Some(
-            frozen["pricing_revision"]
-                .as_str()
-                .ok_or("Character Sheet pricing revision missing")?
-                .into(),
-        );
-        prepared.request.studio_envelope = Some(frozen["envelope"].clone());
-        prepared.request.studio_identity =
-            Some(serde_json::from_value(frozen["identity"].clone()).map_err(|e| e.to_string())?);
+        return Err("The connected Studio MCP does not advertise a Character Sheet tool. Its graph and selected source are preserved; use an image generator for supported MCP generation.".into());
     }
     Ok(prepared)
 }
@@ -508,7 +511,7 @@ impl App {
             self.control_generations.preparations.pop();
             return Err(error);
         }
-        self.notice=format!("MCP: checking {reference_count} reference images and BFL library bindings in the background.");
+        self.notice=format!("Checking {reference_count} selected reference images in the background. The MCP agent will attach their Library IDs.");
         let root = self.root.clone();
         let tx = self.tx.clone();
         let event_token = token.clone();
@@ -523,8 +526,10 @@ impl App {
             .control_generations
             .preparations
             .iter()
-            .find(|r| r.id == token)
-            .ok_or("Preparation not found")?;
+            .find(|r| r.id == token);
+        let Some(record) = record else {
+            return self.w.projects.iter().find_map(|project|project.jobs.iter().find(|job|job.submission_id==token&&job.mcp.is_some()).map(|job|json!({"preparation_id":token,"status":"submitted","project_id":project.id,"job":job}))).ok_or_else(||"Preparation not found".into());
+        };
         let job = self
             .w
             .projects
@@ -614,6 +619,12 @@ impl App {
             return Err(error.clone());
         }
         match method {
+            "generation.mcp_pending"
+            | "generation.mcp_bind"
+            | "generation.mcp_receipt"
+            | "generation.mcp_cancel"
+            | "generation.mcp_import"
+            | "generation.mcp_import_status" => self.control_mcp(method, params),
             "generation.detach" => self.control_apply_mutation(method, &params, |workspace| {
                 detach_unknown(workspace, &params)
             }),
@@ -632,6 +643,11 @@ impl App {
                             .map(|j| (p.id.clone(), j.clone()))
                     })
                     .ok_or("Submitted job not found")?;
+                if job.backend == Backend::BflStudio {
+                    return Ok(
+                        json!({"preparation_id":token,"job":job,"agent_action":"Recover the existing Studio MCP operation/request, record its receipt, then import its local output. No generation is resubmitted."}),
+                    );
+                }
                 if job.status == "completed" && !job.downloaded {
                     self.auto_downloads.remove(&job.id);
                     self.fetch_for(project, job);
@@ -746,6 +762,17 @@ impl App {
                             task.preparation = None;
                             task.attempt += 1;
                         }
+                    }
+                    if let Some(record) =
+                        self.control_generations
+                            .preparations
+                            .iter_mut()
+                            .find(|record| {
+                                Some(&record.id) == task.preparation.as_ref()
+                                    && record.status == "ready"
+                            })
+                    {
+                        record.auto_submit = true;
                     }
                 }
                 batch.status = "running".into();
@@ -1157,6 +1184,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_transport_batches_do_not_restart_when_mcp_source_is_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = Project::new("Legacy pending work");
+        let prepared = PreparedGeneration {
+            project: project.id.clone(),
+            backend: Backend::BflStudio,
+            base: bfl::BASE.into(),
+            session: "Session 1".into(),
+            node: None,
+            shot: None,
+            request: api::Request::default(),
+            inputs: inputs::CompiledInputs::default(),
+        };
+        let legacy = json!({"preparations":[{"id":"ready","operation_id":"prepare","params":{},"project":project.id,"status":"ready","error":null,"prepared":prepared,"auto_submit":true}],"batches":[{"id":"batch","operation_id":"render","params":{},"project":project.id,"status":"running","tasks":[],"error":null}],"exports":[]});
+        std::fs::write(
+            directory.path().join("control-generations.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let state = GenerationState::load(directory.path());
+        assert!(!state.preparations[0].auto_submit);
+        assert_eq!(state.preparations[0].status, "ready");
+        assert_eq!(state.batches[0].status, "paused");
+        assert!(state.batches[0].error.as_ref().unwrap().contains("MCP"));
+    }
 
     #[test]
     fn releasing_an_unknown_reservation_preserves_ambiguity_and_requires_confirmation() {

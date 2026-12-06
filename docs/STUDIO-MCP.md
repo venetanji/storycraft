@@ -1,0 +1,155 @@
+# Studio MCP
+
+Storycraft uses an external agent's authenticated BFL Studio MCP connection at
+`https://bfl-studio.preview.bfl.ai/mcp`. The agent's MCP client owns OAuth and
+provider tools. Storycraft's native document owner owns frozen local inputs,
+target reservations, scene sequencing, durable receipts, local media import and
+selected takes. No OAuth token or browser session is shared between them.
+
+**Generate waits for the MCP agent.** Confirmed work becomes `awaiting_agent`.
+A connected agent must actively process it. The local MCP SDK and persistent
+Storycraft relay do not install an unattended Studio worker or establish an
+automatic provider connection. Use the local adapter/relay commands in
+[README](../README.md#mcp-and-automation) to reach the existing native owner.
+
+## Reviewed Provider Contract
+
+The authenticated `list_models` snapshot was observed on 6 December 2026 at the
+endpoint above. The production workspace records the sanitized catalog at
+`media/storycraft/bfl-studio-mcp-20261206/capabilities.json`. That is observed
+capability evidence, not proof of paid generation or rendered output. Check the
+connected server's current tools and model schemas before later generation;
+retain the last tested implementation when provider behavior changes.
+
+| Model | Reviewed reference semantics |
+| --- | --- |
+| `flux-3-1-image` | Image inputs use `images: ["asset:<uuid>"]`, maximum ten. Every selected local reference needs an explicit verified Library mapping. |
+| `flux-3-omni` | Video inputs use `references: [{"type":"image","source":"asset:<uuid>","name":"reference_name"}]`, maximum eight. The provider also advertises video/audio reference kinds. Storycraft currently binds its frozen image inputs and conservatively counts a separate `start_frame` within eight total attached media. |
+| `flux-3-video`, `flux-3-max` | Keyframe video uses the model's advertised `mode`/`keyframes` contract, including timed tuples where supported. It cannot silently omit required concept/graph appearance references. |
+
+Omni's `start_frame: "asset:<uuid>"` is separate from `references` and can coexist
+with them. Named appearance references do not guarantee a first frame. The
+observed Omni schema has no `end_frame`; an intended end pose in prose does not
+create an exact end-frame constraint. Preserve the authored graph and surface an
+unsupported request rather than silently dropping a required input. Local graph
+validation can impose a smaller bound than the provider maximum.
+
+The observed Studio tools include `generate`, `create_upload`, `complete_upload`,
+`search_library`, `get_asset`, `recover_generation` and `get_generation`.
+Character Sheet's former HTTP tool is not advertised by this MCP contract.
+Existing Character Sheet graphs/options remain saved and editable, but that
+generation reports unsupported until a separately reviewed capability exists.
+
+## Agent Handoff
+
+1. Prepare and review the frozen generation through `generation.prepare` and
+   `generation.status`, or the native UI. `generation.submit` requires
+   `confirm:true`. UI Generate and confirmed scene rendering use the same queue.
+   Preparation and migration checks do not authorize paid generation.
+   Select Studio MCP in Settings or call `provider.select` with
+   `backend: "BflStudio"` and a stable mutation `operation_id` first.
+2. Read `generation.mcp_pending` for queued work. Keep the preparation UUID,
+   target, model, prompt, selected variants and hashes together. Do not substitute
+   a similarly named concept, another image variant or a new local file.
+3. Through the authenticated Studio tools, find and verify a matching Library
+   asset, or upload the exact frozen bytes using the advertised upload flow.
+   `get_asset`/upload completion supplies the verified Library identity; text in
+   the prompt or a search result name alone is not an image binding.
+4. Call `generation.mcp_bind` with every required local asset ID, its frozen
+   SHA-256 and its verified remote Library UUID. The native owner validates the
+   set and returns the exact Studio `generate` arguments. Use those arguments
+   without changing the model, prompt or references. They include
+   `operationId` equal to the preparation UUID and `waitSeconds: 0`.
+5. With the user's generation authorization, send that exact Studio call once.
+   Record accepted or recovered request state through `generation.mcp_receipt`.
+   Preserve its stable operation identity and returned request/output IDs even
+   if the provider result is ambiguous or the target is later detached.
+6. Obtain the output through the authenticated agent's authorized download
+   route and record its completed receipt with the actual output IDs. Download
+   to the production repository's `media/` directory, calculate its SHA-256 and
+   byte count, and pass the canonical local file and matching output ID to
+   `generation.mcp_import`. Never send a signed URL, token or raw tool response
+   into the native project.
+7. Poll `generation.mcp_import_status`. Import validates/copies the file and
+   probes video metadata in a background task, then the native owner attaches
+   the output through its existing lifecycle. Preserve original and rejected
+   takes. A detached target retains late media without changing its selection.
+
+The agent must retain accurate Library mappings and receipts. The native app can
+verify their shape and consistency with its frozen hashes; it cannot infer from
+an arbitrary Library UUID that the remote asset contains the intended bytes.
+Use the provider's authenticated upload/asset evidence for that assertion.
+
+## Native Methods
+
+MCP tool names replace dots with underscores, for example
+`generation_mcp_pending`. `storycraft_command` also accepts
+`{"method":"generation.mcp_pending","params":{}}`. The running adapter's
+tools/list is authoritative for complete schemas.
+
+| Native method | Inputs and result |
+| --- | --- |
+| `provider.status` | Read selected routing. It does not inspect or establish the external client's OAuth connection. |
+| `provider.select` | Select `BflStudio` or `Easel` for new requests using `backend` and stable `operation_id`. Saved jobs keep their original routing and receipts. |
+| `generation.mcp_pending` | Read queued work; optional `project_id`. |
+| `generation.mcp_cancel` | Cancel local, unclaimed work with `project_id`, `preparation_id`, mutation `operation_id`, `confirm:true`. It cannot cancel a provider call once reference binding freezes that call. |
+| `generation.mcp_bind` | `project_id`, `preparation_id`, mutation `operation_id`, and `bindings: [{asset_id, sha256, remote_asset_id}]`; returns the exact provider arguments after validating all frozen references. |
+| `generation.mcp_receipt` | `project_id`, `preparation_id`, mutation `operation_id`, `provider_operation_id`, `state`, `output_ids`, and a known `request_id`; the provider operation ID must equal the preparation UUID. Missing/null request ID is permitted only for unknown acceptance. |
+| `generation.mcp_import` | `project_id`, `preparation_id`, mutation `operation_id`, `remote_asset_id`, local `path`, `sha256`, `bytes`; requires a completed receipt containing that output ID and returns durable asynchronous import status. |
+| `generation.mcp_import_status` | Read the import by its mutation `operation_id`; reuse that identity to reconcile a disconnected client. |
+
+Native document mutations use stable `operation_id` values to reconcile replay.
+Those IDs identify local mutations. Studio's camel-case `operationId` identifies
+the provider generation and always equals the preparation UUID. Do not allocate
+a new provider operation ID to recover an ambiguous request.
+
+If `generate` times out or disconnects, use Studio `recover_generation` with the
+same provider operation identity. Once a provider request ID is known, inspect
+it with `get_generation`. Record the recovered receipt in Storycraft. Repeating
+a paid generation with a new identity can create duplicate work. A receipt must
+match the prepared job; changed local inputs require a new reviewed preparation.
+
+## Import And Provenance
+
+Studio output import accepts local images/videos up to 512 MiB
+(`536870912` bytes). It verifies expected SHA-256, byte count and supported media
+type, and performs video metadata probing away from the GUI thread. It accepts
+local files under the native owner's permitted media roots, not arbitrary remote
+URLs. The ordinary `assets.import` MCP operation retains its separate 32 MiB
+limit; it is not the Studio output handoff.
+
+New job provenance retains the model and frozen input bindings alongside
+provider operation, request and output IDs and imported local media hashes.
+Store no signed URLs or raw tool responses. Target reservations, restart/replay
+and late output handling remain native-owner responsibilities. A failed import
+does not justify another paid generation; recover the receipt or retry the
+verified local file handoff with the appropriate existing operation identity.
+
+## Reuse And Migration Limits
+
+This migration reuses RC1 `be4cbb6`, `src/inputs.rs` freezing/graph compilation,
+the native generation/scene journal, mutation replay and output attachment. The
+old Node transport could not be adapted directly: it sent cookie-authenticated
+HTTP through API Anything, whereas Studio MCP authentication and provider tools
+belong to the connected external client. Its transport, browser bootstrap,
+catalog installer, transport tests and npm dependency are removed from active
+source. The local MCP SDK remains pinned to `1.32.2`.
+
+Saved projects, graph options, legacy jobs/receipts and existing media are
+preserved. Historical release/source-freeze/catalog records describe their old
+implementation and do not restore it. Existing private browser profiles, sealed
+sessions and service definitions are outside this migration; no profile, token
+or key is copied or altered. Existing third-party notices/licenses remain intact.
+
+On the first load of an old generation journal, saved running batches are paused
+and Studio preparations lose automatic submission. Their requests and receipts
+remain available for inspection; resuming requires an explicit action. New MCP
+batches retain their normal restart/replay behavior. A local queued request can
+be cancelled before an agent binds its provider call; after binding, recover its
+stable operation identity instead of assuming no provider work occurred.
+
+Qualification covers request/reference guards, durable native state and local
+import behavior. It does not authorize provider generation, prove paid model
+acceptance or rendered quality, or resume Thor's frozen production. Any later
+generation requires the user's authorization and a connected agent handling the
+visible pending queue.

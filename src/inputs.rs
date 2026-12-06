@@ -74,6 +74,12 @@ pub(crate) fn reference(
             node.map_or(asset.name.as_str(), |n| n.title.as_str())
         ));
     }
+    let binding = node.and_then(|node| {
+        node.bfl_library
+            .iter()
+            .rev()
+            .find(|binding| binding.status == "mcp_bound" && binding.variant_asset_id == asset.id)
+    });
     Ok(ReferenceInput {
         asset_id: asset.id.clone(),
         concept_id: node
@@ -82,11 +88,19 @@ pub(crate) fn reference(
         role: role.into(),
         name,
         path: PathBuf::from(&asset.path),
-        sha256: asset.frame_provenance.as_ref().map(|p| p.sha256.clone()),
-        remote_asset_id: (asset.backend == crate::model::Backend::BflStudio
-            && asset.origin == crate::bfl::BASE)
-            .then(|| asset.remote_asset_id.clone())
-            .flatten(),
+        sha256: asset
+            .sha256
+            .clone()
+            .or_else(|| asset.frame_provenance.as_ref().map(|p| p.sha256.clone()))
+            .or_else(|| binding.map(|binding| binding.sha256.clone())),
+        remote_asset_id: binding
+            .and_then(|binding| binding.asset_id.clone())
+            .or_else(|| {
+                (asset.backend == crate::model::Backend::BflStudio
+                    && asset.origin == crate::bfl::BASE)
+                    .then(|| asset.remote_asset_id.clone())
+                    .flatten()
+            }),
         ai_generated: asset.backend == crate::model::Backend::BflStudio
             && asset.origin == crate::bfl::BASE
             && asset.remote_asset_id.is_some(),
@@ -292,8 +306,11 @@ pub fn compile_with_variants(
             if let Some(boundary) = &shot.continuity {
                 result.boundary = Some(boundary.clone());
                 validate_boundary(project, shot_id, &result)?;
-                if !["flux-3-video", "flux-3-max"].contains(&model) {
-                    return Err("An explicit start frame requires FLUX 3 keyframe video. Select that model or clear the start frame.".into());
+                if !["flux-3-omni", "flux-3-video", "flux-3-max"].contains(&model) {
+                    return Err(
+                        "This model does not expose an explicit Studio MCP start-frame control."
+                            .into(),
+                    );
                 }
                 let previous = project
                     .shots
@@ -322,7 +339,9 @@ pub fn compile_with_variants(
                     "start-frame".into(),
                     "Exact first frame",
                 )?);
-            } else if shot.use_anchor && ["flux-3-video", "flux-3-max"].contains(&model) {
+            } else if shot.use_anchor
+                && ["flux-3-omni", "flux-3-video", "flux-3-max"].contains(&model)
+            {
                 let asset = project
                     .assets
                     .iter()
@@ -334,22 +353,6 @@ pub fn compile_with_variants(
                     "start-frame".into(),
                     "Exact first frame",
                 )?);
-            } else if shot.use_anchor && model == "flux-3-omni" {
-                let asset = project
-                    .assets
-                    .iter()
-                    .find(|a| Some(&a.id) == shot.anchor_asset.as_ref() && a.kind == Kind::Image)
-                    .ok_or("Generate or select an anchor image first")?;
-                let mut name = "shot-anchor".to_string();
-                while names.contains(&name) {
-                    name.push('x');
-                }
-                result
-                    .references
-                    .push(reference(asset, None, name.clone(), "Shot anchor")?);
-                directions.push(format!(
-                    "Use @{name} as the visual reference for this shot."
-                ));
             }
         }
         if !result.references.is_empty() && model != "flux-3-omni" {
@@ -361,16 +364,22 @@ pub fn compile_with_variants(
                 .join(", ");
             return Err(format!("This video model cannot attach the required images directly ({required}). Choose FLUX 3.1 Omni video to retain the linked concept and graph images. A pinned start frame does not replace these references."));
         }
-        if model == "flux-3-omni" && result.references.len() > 8 {
-            return Err(format!("FLUX 3.1 Omni video supports at most eight references, including graph images and the optional shot anchor. This request needs {}. Revise the reference plan while retaining all required concept images.",result.references.len()));
+        if model == "flux-3-omni"
+            && result.references.len() + usize::from(result.first_frame.is_some()) > 8
+        {
+            return Err(format!("FLUX 3.1 Omni video supports at most eight references, including graph images and the optional shot anchor/start frame. This request needs {}. Revise the reference plan while retaining all required concept images.",result.references.len()+usize::from(result.first_frame.is_some())));
         }
         if model == "flux-3-omni"
-            && result
-                .references
-                .iter()
-                .any(|reference| reference.name.len() < 2)
+            && result.references.iter().any(|reference| {
+                reference.name.is_empty()
+                    || reference.name.len() > 32
+                    || !reference.name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                    })
+                    || !reference.name.as_bytes()[0].is_ascii_alphanumeric()
+            })
         {
-            return Err("Video reference aliases need 2-32 lowercase letters, digits, underscores or hyphens. Rename the concept handle before syncing its image.".into());
+            return Err("Studio MCP reference aliases need 1-32 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.".into());
         }
     }
     if result.references.is_empty()
@@ -975,14 +984,14 @@ mod tests {
     }
 
     #[test]
-    fn omni_rejects_aliases_the_provider_would_drop_before_sync() {
+    fn omni_mcp_accepts_the_advertised_single_character_alias() {
         let (_dir, mut p, person, _) = fixture();
         p.nodes
             .iter_mut()
             .find(|n| n.id == person)
             .unwrap()
             .reference_name = "k".into();
-        let error = compile(
+        let input = compile(
             &p,
             Some("shot"),
             None,
@@ -990,10 +999,8 @@ mod tests {
             "flux-3-omni",
             "A walk",
         )
-        .err()
-        .expect("The provider silently drops one-character aliases");
-        assert!(error.contains("alias"));
-        assert!(error.contains("2-32"));
+        .unwrap();
+        assert_eq!(input.references[0].name, "k");
     }
 
     #[test]
@@ -1105,18 +1112,14 @@ mod tests {
             "A walk",
         )
         .unwrap();
-        assert!(input.first_frame.is_none());
+        assert_eq!(input.first_frame.as_ref().unwrap().asset_id, "face");
         assert_eq!(
             input
                 .references
                 .iter()
                 .map(|r| (r.asset_id.as_str(), r.name.as_str()))
                 .collect::<Vec<_>>(),
-            [
-                ("costume", "young-klaus"),
-                ("room", "tavern"),
-                ("face", "shot-anchor")
-            ]
+            [("costume", "young-klaus"), ("room", "tavern"),]
         );
         assert_eq!(
             input.references[0].concept_id.as_deref(),
@@ -1124,7 +1127,7 @@ mod tests {
         );
         assert_eq!(input.concepts[0].references, ["costume"]);
         assert!(input.effective_prompt.contains("person in @young-klaus"));
-        assert!(input.effective_prompt.contains("@shot-anchor"));
+        assert!(!input.effective_prompt.contains("@shot-anchor"));
 
         let overrides = BTreeMap::from([(person.clone(), "face".into())]);
         let overridden = compile_with_variants(
@@ -1160,6 +1163,27 @@ mod tests {
         .expect("Missing required character images must fail in the native compiler");
         assert!(error.contains("Klaus"));
         assert!(error.contains("downloaded image"));
+    }
+
+    #[test]
+    fn omni_mcp_anchor_pins_frame_zero_and_keeps_direct_cast_and_location_images() {
+        let (_dir, mut project, _, _) = fixture();
+        project.shots[0].anchor_asset = Some("face".into());
+        project.shots[0].use_anchor = true;
+        let input = compile(
+            &project,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "A walk",
+        )
+        .unwrap();
+        assert_eq!(input.first_frame.as_ref().unwrap().asset_id, "face");
+        assert_eq!(input.references.len(), 2);
+        assert!(input.references.iter().all(|r| r.name != "shot-anchor"));
+        assert!(input.references.iter().any(|r| r.name == "young-klaus"));
+        assert!(input.references.iter().any(|r| r.name == "tavern"));
     }
 
     #[test]

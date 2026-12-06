@@ -745,6 +745,9 @@ impl App {
         if method == "timeline.stage_dialogue" {
             return self.sequence_stage_dialogue(&params);
         }
+        if matches!(method, "provider.select" | "provider.status") {
+            return self.control_mcp(method, params);
+        }
         if method.starts_with("generation.")
             || method.starts_with("timeline.")
             || matches!(
