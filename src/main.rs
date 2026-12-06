@@ -22,6 +22,7 @@ mod model;
 mod output;
 mod preview;
 mod project_io;
+mod scene_locator;
 mod sequence;
 mod sequencer_ui;
 mod store;

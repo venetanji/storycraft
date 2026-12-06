@@ -228,6 +228,8 @@ pub struct Scene {
     pub description: String,
     #[serde(default)]
     pub location_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<crate::scene_locator::SceneLocator>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Generation {

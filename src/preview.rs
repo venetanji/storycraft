@@ -86,6 +86,7 @@ impl Actions {
 pub struct ControlledPreview {
     pub snapshot: Snapshot,
     pub actions: Actions,
+    pub picture_rect: egui::Rect,
 }
 pub struct VideoPreview {
     worker: Option<Worker>,
@@ -305,6 +306,7 @@ impl VideoPreview {
         ControlledPreview {
             snapshot: self.snapshot.clone(),
             actions,
+            picture_rect: rect,
         }
     }
     fn apply_mute(&mut self, muted: Option<bool>) {

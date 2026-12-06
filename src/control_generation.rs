@@ -1033,7 +1033,8 @@ impl App {
         }
         let timeline = sequence::Timeline::new(&shots, &project.assets);
         let mut clips = Vec::new();
-        for clip in timeline.clips {
+        let locators = scene_locator::cues(project, &timeline);
+        for (clip, locator) in timeline.clips.into_iter().zip(locators) {
             let media = clip
                 .video
                 .or(clip.anchor)
@@ -1043,7 +1044,8 @@ impl App {
             }
             clips.push(json!({"shot_id":clip.shot_id,"title":clip.title,"path":media.path,"kind":media.kind,"source_start":clip.source_start,"duration":clip.duration,
                 "local_export": media.origin == "storycraft:timeline-export",
-                "dialogue_path": alternate.map(|a| &a.path)}));
+                "dialogue_path": alternate.map(|a| &a.path),
+                "scene_locator": if audition.is_none() { locator } else { None }}));
         }
         let export_id = id();
         let output = self

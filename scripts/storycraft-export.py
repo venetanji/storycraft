@@ -5,15 +5,51 @@ import importlib.util
 import json
 import subprocess
 import sys
+import unicodedata
 import wave
 from pathlib import Path
 
 
-def run(args):
-    result = subprocess.run(args, capture_output=True)
+def run(args, *, cwd=None):
+    result = subprocess.run(args, capture_output=True, cwd=cwd)
     if result.returncode:
         raise RuntimeError(result.stderr.decode(errors="replace")[-1800:])
     return result.stdout
+
+
+def locator_filters(cue, *, index, frames, width, height, workdir):
+    """Use fixed filter syntax and literal UTF-8 text files (never interpolate copy)."""
+    if cue is None:
+        return ""
+    place, date = cue.get("place"), cue.get("date")
+    start, show = cue.get("offset_frames"), cue.get("show_frames")
+    if not (isinstance(place, str) and 0 < len(place) <= 42
+            and isinstance(date, str) and len(date) <= 32
+            and all(unicodedata.category(c) != "Cc" for c in place + date)
+            and type(start) is int and 0 <= start < 72
+            and type(show) is int and 0 < show <= min(frames, 72 - start)):
+        raise ValueError("Invalid scene locator")
+    unit = min(height, width * 9 / 16)
+    x, y = round(width * .065), round(height * .715)
+    w, h = round(width * .53), max(5, round(unit * .139))
+    enable = f"enable='lt(n,{show})'"
+    filters = [
+        f"drawbox=x={x}:y={y}:w={w}:h={h}:color=black@0.77:t=fill:{enable}",
+        f"drawbox=x={x}:y={y}:w={max(1, round(unit * .004))}:h={h}:color=0x9f3238:t=fill:{enable}",
+    ]
+    lines = [("place", place, .024 if date else .044, .048, "serif", "0xe8dabe")]
+    if date:
+        lines.append(("date", date, .091, .025, "monospace", "0xc9b496"))
+    for suffix, value, top, ratio, face, color in lines:
+        name = f"locator-{index:03d}-{suffix}.txt"
+        (workdir / name).write_text(value, encoding="utf-8")
+        size = max(1, round(min(unit * ratio, width * .47 / max(12, len(value)))))
+        left, baseline = x + max(1, round(unit * .022)), y + round(unit * top)
+        filters.append(
+            f"drawtext=font={face}:textfile={name}:expansion=none:fontcolor={color}:"
+            f"fontsize={size}:x={left}:y={baseline}:{enable}"
+        )
+    return "," + ",".join(filters)
 
 
 def export(spec):
@@ -60,7 +96,15 @@ def export(spec):
                 raise ValueError("Dialogue must be a local workspace audio asset for a video")
             # Alternate audio starts at the cut boundary, not at the video's source in-point.
             audio_input = ["-i", str(dialogue)]
-        run(["ffmpeg", "-y", "-v", "error", *inputs, "-an", "-vf", f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1", "-frames:v", str(frames), "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", str(candidate)])
+        locator = locator_filters(row.get("scene_locator"), index=index, frames=frames,
+                                  width=width, height=height, workdir=output.parent)
+        picture_filters = (
+            f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1{locator}"
+        )
+        run(["ffmpeg", "-y", "-v", "error", *inputs, "-an", "-vf", picture_filters,
+             "-frames:v", str(frames), "-c:v", "libx264", "-preset", "veryfast",
+             "-crf", "18", "-pix_fmt", "yuv420p", str(candidate)], cwd=output.parent)
         run(["ffmpeg", "-y", "-v", "error", *audio_input, "-vn", "-af", f"aresample=48000,apad,atrim=end_sample={frames * 48000 // fps}", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
         clips.append((candidate, 0, frames))
         audio_segments.append(audio)

@@ -66,6 +66,50 @@ class DialogueExportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "local workspace"):
                 render("denied", {**clip, "dialogue_path": str(outside)})
 
+    def test_scene_locator_is_composited_only_on_its_retained_frames(self):
+        with tempfile.TemporaryDirectory(prefix="storycraft locator ") as directory:
+            root = Path(directory)
+            assets = root / "assets"
+            assets.mkdir()
+            source = assets / "plate.mp4"
+            run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=480x272:r=24",
+                "-t", "4", "-c:v", "libx264", str(source))
+            before = hashlib.sha256(source.read_bytes()).digest()
+            cue = {"place": "Åsle: %{pts} / Elin's quay", "date": "Winter 1393–94",
+                   "offset_frames": 64, "show_frames": 8}
+            clip = {"title": "Entry", "kind": "Video", "path": str(source),
+                    "source_start": 0., "duration": 64 / 24, "scene_locator": cue}
+            output = root / "exports" / "test" / "trailer.mp4"
+            spec = {
+                "root": str(root), "output": str(output), "clips": [clip],
+                "fps": 24, "width": 480, "height": 272,
+                "assembly_module": str(ROOT / "vendor/creative-skills/storyboard/lib/assemble.py"),
+            }
+            manifest = exporter.export(spec)
+            self.assertEqual(manifest["clips"][0]["scene_locator"], cue)
+            self.assertEqual(manifest["clips"][0]["frames"], 64)
+            self.assertEqual(hashlib.sha256(source.read_bytes()).digest(), before)
+            self.assertEqual((output.parent / "locator-000-place.txt").read_text(), cue["place"])
+
+            def frame_at(frame):
+                return run("ffmpeg", "-v", "error", "-i", str(output),
+                           "-vf", f"select=eq(n\\,{frame})", "-frames:v", "1",
+                           "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+
+            def pixel(data, x, y):
+                i = (y * 480 + x) * 3
+                return tuple(data[i:i+3])
+
+            first, last, hidden = frame_at(0), frame_at(7), frame_at(8)
+            self.assertLess(pixel(first, 80, 215)[2], 120)  # card backing
+            self.assertLess(pixel(last, 80, 215)[2], 120)
+            self.assertGreater(pixel(hidden, 80, 215)[2], 200)
+            self.assertGreater(pixel(first, 400, 215)[2], 200)  # outside card
+            self.assertTrue(any(min(pixel(first, x, y)) > 145
+                                for y in range(195, 220) for x in range(33, 240)))
+            with self.assertRaisesRegex(ValueError, "Invalid scene locator"):
+                exporter.export({**spec, "clips": [{**clip, "scene_locator": {**cue, "show_frames": 9}}]})
+
 
 if __name__ == "__main__":
     unittest.main()

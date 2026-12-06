@@ -630,7 +630,8 @@ impl App {
             let _ = self.sequence_select_shot(&clip.shot_id);
         }
         // The viewer stays in place while the timeline and editing tools scroll.
-        self.sequence_viewer(ui, dt, &cut);
+        let locators = scene_locator::cues(self.p(), &cut);
+        self.sequence_viewer(ui, dt, &cut, &locators);
         egui::ScrollArea::vertical()
             .id_salt("sequencer_workspace")
             .show(ui, |ui| {
@@ -641,13 +642,46 @@ impl App {
                     .position(|c| Some(&c.shot_id) == self.sequence_editor.clip.as_ref())
                     .unwrap();
                 let clip = &cut.clips[index];
+                self.sequence_locator_tools(ui, &clip.shot_id);
                 self.sequence_clip_tools(ui, &scope, &cut, index);
                 self.sequence_dialogue_tools(ui, &scope, &cut, clip);
                 self.sequence_export_tools(ui);
             });
     }
 
-    fn sequence_viewer(&mut self, ui: &mut egui::Ui, dt: f64, cut: &sequence::Timeline) {
+    fn sequence_locator_tools(&mut self, ui: &mut egui::Ui, shot_id: &str) {
+        let Some(index) = self.p().shots.iter().find(|shot| shot.id == shot_id)
+            .and_then(|shot| self.p().scenes.iter().position(|scene| scene.id == shot.scene))
+        else { return; };
+        let scene = &self.p().scenes[index];
+        let mut enabled = scene.locator.is_some();
+        let mut locator = scene.locator.clone().unwrap_or_default();
+        let mut changed = false;
+        ui.push_id(&scene.id, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui.checkbox(&mut enabled, "Scene locator").changed();
+                if enabled {
+                    ui.label("Place");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut locator.place)
+                        .desired_width(150.).char_limit(42).hint_text("Stockholm")).changed();
+                    ui.label("Date");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut locator.date)
+                        .desired_width(120.).char_limit(32).hint_text("Winter 1393–94")).changed();
+                }
+            });
+            if enabled { ui.weak("First 3 seconds on entering this scene. Leave Place blank to hide."); }
+        });
+        if changed {
+            let previous = self.p().scenes[index].locator.clone();
+            self.pm().scenes[index].locator = enabled.then_some(locator);
+            if !self.save() {
+                self.pm().scenes[index].locator = previous;
+            }
+        }
+    }
+
+    fn sequence_viewer(&mut self, ui: &mut egui::Ui, dt: f64, cut: &sequence::Timeline,
+        locators: &[Option<scene_locator::Cue>]) {
         egui::Frame::new()
             .fill(Color32::from_gray(19))
             .corner_radius(9)
@@ -675,6 +709,9 @@ impl App {
                         playing: self.play,
                     };
                     let mut actions = preview::Actions::default();
+                    let locator = locators.iter().zip(&cut.clips).find(|(_, c)| c.shot_id == clip.shot_id)
+                        .and_then(|(cue, _)| cue.as_ref());
+                    let cue_frame = (offset.max(0.) * FPS).floor() as u64;
                     // Keep the overlay's child ancestry identical across video, still and empty clips.
                     ui.vertical_centered(|ui| {
                         if let Some(asset) = &clip.video {
@@ -691,6 +728,9 @@ impl App {
                                 },
                                 transport,
                             );
+                            if let Some(cue) = locator {
+                                scene_locator::paint(ui, controlled.picture_rect, cue, cue_frame);
+                            }
                             let state = controlled.snapshot;
                             actions = controlled.actions;
                             if state.error.is_some() {
@@ -726,6 +766,9 @@ impl App {
                                 );
                                 rect
                             };
+                            if let Some(cue) = locator {
+                                scene_locator::paint(ui, rect, cue, cue_frame);
+                            }
                             actions = self.preview.show_transport_overlay(ui, rect, transport);
                             if self.play {
                                 self.playhead = (self.playhead + dt.min(0.25))
@@ -1716,7 +1759,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| app.sequence_viewer(ui, 0., &cut));
+                    egui::CentralPanel::default().show(ctx, |ui| app.sequence_viewer(ui, 0., &cut, &[]));
                 },
             )
         };
