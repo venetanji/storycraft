@@ -13,13 +13,20 @@ import * as auth from './bfl-auth.mjs';
 const site='bfl-studio.preview.bfl.ai',now=()=>Date.now();
 const cookie=(name,value,seconds)=>({name,value,domain:site,path:'/',secure:true,httpOnly:true,expires:now()/1000+seconds});
 const identity=()=>new Response(JSON.stringify({userId:'user',workspaceId:'workspace',role:'owner',mode:'on'}),{status:200});
+function pinIdentity(f,value={userId:'user',workspaceId:'workspace'}) {
+  const key='__storycraft_studio_identity';
+  f.state.values[key]=JSON.stringify(value);f.state.valueHosts={...f.state.valueHosts,[key]:site};f.state.kinds={...f.state.kinds,[key]:'credential'};
+}
 function fixture() {
-  let state={cookies:[cookie('__Host-studio-access','old-access',-1),cookie('__Host-studio-refresh','old-refresh',86400),{...cookie('unrelated','preserved',86400),domain:'other.example'}],values:{setting:'keep'},source:'window',origins:['https://'+site],pages:['https://'+site+'/images'],guestCookies:['consent']};
+  let state={cookies:[cookie('__Host-studio-access','old-access',-1),cookie('__Host-studio-refresh','old-refresh',86400),{...cookie('unrelated','preserved',86400),domain:'other.example'}],values:{setting:'keep'},valueHosts:{setting:'other.example'},kinds:{setting:'state'},source:'window',origins:['https://'+site],pages:['https://'+site+'/images'],guestCookies:['consent']};
   let writes=0,releases=0;
   const sessionApi={loadSession:()=>structuredClone(state),saveSession:(_site,value)=>{writes++;state=structuredClone(value);return value;},sessionFile:()=>'/fake/session',cookieHeaderFor:(cookies,url)=>cookies.filter(c=>c.domain===new URL(url).hostname&&c.expires*1000>now()).map(c=>c.name+'='+c.value).join('; '),parseSetCookie};
   return {sessionApi,claim:async()=>()=>{releases++;},get state(){return state;},set state(value){state=value;},get writes(){return writes;},get releases(){return releases;}};
 }
 function rotated() {return new Response('',{status:200,headers:[['set-cookie','__Host-studio-access=new-access; Path=/; Secure; HttpOnly; Max-Age=3600'],['set-cookie','__Host-studio-refresh=new-refresh; Path=/; Secure; HttpOnly; Max-Age=604800']]});}
+const freshCookies=()=>[cookie('__Host-studio-access','new-access',3600),cookie('__Host-studio-refresh','new-refresh',86400)];
+const approvedProfile=()=>({root:path.join(homedir(),'.api-anything/profile'),profile:'Default',source:'storycraft:dedicated-chrome',debugging_origin:'http://127.0.0.1:9226'});
+const dedicatedImports=[{domain:site,source:'storycraft:dedicated-chrome'}];
 
 test('expired access refreshes by the observed middleware GET and preserves unrelated session fields',async()=>{
   const f=fixture();let refreshes=0;
@@ -30,10 +37,38 @@ test('expired access refreshes by the observed middleware GET and preserves unre
   const result=await auth.ensureFreshStudioSession({...f,fetchImpl});
   assert.equal(result.refreshed,true);assert.equal(refreshes,1);assert.equal(result.identity.role,'owner');assert.equal(f.state.cookies.find(c=>c.name==='unrelated').value,'preserved');assert.equal(f.state.cookies.find(c=>c.name==='__Host-studio-refresh').value,'new-refresh');assert.equal(f.state.values.setting,'keep');assert.deepEqual(f.state.pages,['https://'+site+'/images']);assert.equal(f.releases,1);
 });
+test('middleware rotation from expired access chunks to one access cookie prunes only expired Studio auth cookies',async()=>{
+  const f=fixture();pinIdentity(f);let refreshes=0,imports=0;
+  const unrelated=[cookie('studio-preference','preserved',-60),{...cookie('__Host-studio-access.0','other-host',-60),domain:'other.example'},{...cookie('__Host-studio-access.1','other-path',-60),path:'/other'}];
+  f.state.cookies=[cookie('__Host-studio-access.0','expired-zero',-60),cookie('__Host-studio-access.1','expired-one',-60),cookie('__Host-studio-refresh','old-refresh',86400),...unrelated];
+  const before=structuredClone(f.state);
+  const result=await auth.ensureFreshStudioSession({...f,importCookies:async()=>{imports++;return null;},fetchImpl:async(url,init)=>{
+    if(new URL(url).pathname==='/') {refreshes++;assert.equal(init.headers.cookie,'__Host-studio-refresh=old-refresh');return rotated();}
+    return init.headers.cookie.includes('new-access')?identity():new Response('{}',{status:401});
+  }});
+  assert.equal(result.refreshed,true);assert.equal(refreshes,1);assert.equal(imports,0);
+  assert.deepEqual(f.state.cookies.filter(c=>c.domain===site&&c.path==='/'&&/^__Host-studio-access/.test(c.name)).map(c=>c.name),['__Host-studio-access']);
+  assert.deepEqual(f.state.cookies.filter(c=>c.name==='studio-preference'||c.domain==='other.example'||c.path==='/other'),unrelated);
+  assert.deepEqual(f.state.values,before.values);assert.deepEqual(f.state.valueHosts,before.valueHosts);assert.deepEqual(f.state.kinds,before.kinds);assert.deepEqual(f.state.pages,before.pages);
+});
 test('a valid access cookie is checked without a refresh or sealed-session mutation',async()=>{
-  const f=fixture();f.state.cookies[0].expires=now()/1000+3600;
-  const result=await auth.ensureFreshStudioSession({...f,fetchImpl:async url=>{assert.equal(new URL(url).pathname,'/api/cloud/session');return identity();}});
-  assert.equal(result.refreshed,false);assert.equal(f.writes,0);assert.equal(f.releases,1);
+  const f=fixture();f.state.cookies[0].expires=now()/1000+3600;let imports=0;
+  const result=await auth.ensureFreshStudioSession({...f,importCookies:async()=>{imports++;return freshCookies();},fetchImpl:async url=>{assert.equal(new URL(url).pathname,'/api/cloud/session');return identity();}});
+  assert.equal(result.refreshed,false);assert.equal(f.writes,0);assert.equal(f.releases,1);assert.equal(imports,0);
+});
+
+test('the initial identity must match the saved user and workspace before saving response cookies',async()=>{
+  const f=fixture();pinIdentity(f,{userId:'pinned-user',workspaceId:'workspace'});f.state.cookies[0].expires=now()/1000+3600;
+  const before=structuredClone(f.state);
+  await assert.rejects(auth.ensureFreshStudioSession({...f,fetchImpl:async()=>new Response(JSON.stringify({userId:'user',workspaceId:'workspace'}),{headers:[['set-cookie','__Host-studio-access=wrong-account; Path=/; Secure; HttpOnly; Max-Age=3600']]})}),/identity|account|workspace/i);
+  assert.equal(f.writes,0);assert.deepEqual(f.state,before);assert.equal(f.releases,1);
+});
+
+test('an unchanged identity response cookie keeps a pinned valid session read-only',async()=>{
+  const f=fixture();pinIdentity(f);const line='__Host-studio-access=unchanged; Path=/; Secure; HttpOnly; Expires=Thu, 01 Jan 2099 00:00:00 GMT';
+  f.state.cookies[0]=parseSetCookie(line,'https://'+site+'/',now());const before=structuredClone(f.state);
+  await auth.ensureFreshStudioSession({...f,fetchImpl:async()=>new Response(JSON.stringify({userId:'user',workspaceId:'workspace'}),{headers:[['set-cookie',line]]})});
+  assert.equal(f.writes,0);assert.deepEqual(f.state,before);
 });
 
 test('an admission denial remains an explicit account error without refresh or profile switching',async()=>{
@@ -64,27 +99,111 @@ test('a server deletion is saved without resurrecting an invalid refresh cookie'
   await assert.rejects(auth.ensureFreshStudioSession({...f,fetchImpl:async url=>new URL(url).pathname==='/'?new Response('',{status:307,headers:[['location','/signin'],['set-cookie','__Host-studio-refresh=; Path=/; Secure; HttpOnly; Max-Age=0'],['set-cookie','__Host-studio-access=; Path=/; Secure; HttpOnly; Max-Age=0']]}):new Response('{}',{status:401})}),/authentication|refresh/i);
   assert.equal(f.state.cookies.some(c=>c.name==='__Host-studio-refresh'),false);assert.equal(f.state.cookies.find(c=>c.name==='unrelated').value,'preserved');
 });
-test('browser import reads only the previously approved pinned BFL profile',async()=>{
-  let reads=0,passwordReads=0;
-  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:()=>null,readPassword:()=>{passwordReads++;return 'fake-safe-storage';},chooseProfile:options=>{reads++;assert.deepEqual(options.pin,{browser:'Chrome',profile:'Default'});return {read:()=>[cookie('__Host-studio-access','new-access',3600),{...cookie('foreign','private',3600),domain:'foreign.example'}]};}});
-  assert.equal(await reader({imports:[]}),null);assert.equal(reads,0);assert.equal(passwordReads,0);
-  const before=process.env.API_ANYTHING_BROWSER_ROOTS;
-  const result=await reader({imports:[{domain:'bfl.ai',source:'chrome:Default'}]});assert.equal(result.length,1);assert.equal(result[0].name,'__Host-studio-access');assert.equal(reads,1);assert.equal(process.env.API_ANYTHING_BROWSER_ROOTS,before);
+test('a legacy everyday Chrome marker cannot authorize browser cookie reads',async()=>{
+  let reads=0,passwordReads=0,cdpReads=0;
+  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:()=>null,readPassword:()=>{passwordReads++;return 'fake-safe-storage';},chooseProfile:()=>{reads++;return {read:freshCookies};},readDedicatedCookies:async()=>{cdpReads++;return freshCookies();}});
+  assert.equal(await reader({imports:[{domain:'bfl.ai',source:'chrome:Default'}]}),null);
+  assert.equal(reads,0);assert.equal(passwordReads,0);assert.equal(cdpReads,0);
 });
 
 test('the authorized dedicated profile is exclusive and never falls back to everyday Chrome',async()=>{
-  let reads=0;const root=path.join(homedir(),'.api-anything/profile');
-  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:()=>({root,profile:'Default',source:'storycraft:dedicated-chrome'}),readPassword:()=> 'fake-safe-storage',chooseProfile:options=>{
+  let reads=0,passwordReads=0,cdpReads=0;const root=path.join(homedir(),'.api-anything/profile');
+  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:approvedProfile,readPassword:()=>{passwordReads++;return 'fake-safe-storage';},readDedicatedCookies:async()=>{cdpReads++;return freshCookies();},chooseProfile:options=>{
     reads++;assert.equal(JSON.parse(process.env.API_ANYTHING_BROWSER_ROOTS)[0].root,root);assert.deepEqual(options.pin,{browser:'Chrome',profile:'Default'});
-    return {read:()=>[cookie('__Host-studio-access','dedicated-access',3600)]};
+    return {read:()=>[...freshCookies(),{...cookie('foreign','private',3600),domain:'foreign.example'},cookie('unrelated','ignored',3600)]};
   }});
-  assert.equal(await reader({imports:[{domain:'bfl.ai',source:'chrome:Default'}]}),null);assert.equal(reads,0);
-  const result=await reader({imports:[{domain:site,source:'storycraft:dedicated-chrome'}]});assert.equal(reads,1);assert.equal(result[0].value,'dedicated-access');
+  for(const imports of [[],[{domain:'bfl.ai',source:'chrome:Default'}],[{domain:site,source:'chrome:Default'}],[{domain:'bfl.ai',source:'storycraft:dedicated-chrome'}]])assert.equal(await reader({imports}),null);
+  assert.equal(reads,0);assert.equal(passwordReads,0);assert.equal(cdpReads,0);
+  const before=process.env.API_ANYTHING_BROWSER_ROOTS;
+  const result=await reader({imports:dedicatedImports});assert.deepEqual(result.map(c=>c.name),['__Host-studio-access','__Host-studio-refresh']);assert.equal(reads,1);assert.equal(cdpReads,0);assert.equal(process.env.API_ANYTHING_BROWSER_ROOTS,before);
 });
+
+for(const failure of ['password failure','empty password','profile failure','cookie read failure','incomplete family','stale access','stale refresh','missing chunk','noncanonical chunk'])test('dedicated CDP recovery is used after Safe Storage '+failure,async()=>{
+  let cdpReads=0;
+  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:approvedProfile,readPassword:()=>{if(failure==='password failure')throw Error('private');return failure==='empty password'?'':'fake-safe-storage';},chooseProfile:()=>{if(failure==='profile failure')throw Error('private');return {read:()=>{
+    if(failure==='cookie read failure')throw Error('private');
+    if(failure==='incomplete family')return [cookie('__Host-studio-access','partial',3600)];
+    if(failure==='stale access')return [cookie('__Host-studio-access','stale',-1),cookie('__Host-studio-refresh','refresh',86400)];
+    if(failure==='stale refresh')return [cookie('__Host-studio-access','access',3600),cookie('__Host-studio-refresh','stale',-1)];
+    if(failure==='missing chunk')return [cookie('__Host-studio-access.1','partial',3600),cookie('__Host-studio-refresh','refresh',86400)];
+    if(failure==='noncanonical chunk')return [cookie('__Host-studio-access.00','partial',3600),cookie('__Host-studio-refresh','refresh',86400)];
+    return freshCookies();
+  }};},readDedicatedCookies:async options=>{cdpReads++;assert.equal(options.cdpUrl,'http://127.0.0.1:9226');assert.equal(options.approved.root,approvedProfile().root);return freshCookies();}});
+  const result=await reader({imports:dedicatedImports});assert.ok(Array.isArray(result));assert.deepEqual(result.map(c=>c.value),['new-access','new-refresh']);assert.equal(cdpReads,1);
+});
+
+test('dedicated recovery rejects unsafe or incomplete cookies returned through CDP',async()=>{
+  const reader=auth.createApprovedChromeCookieReader({readApprovedProfile:approvedProfile,readPassword:()=>{throw Error('private');},chooseProfile:()=>{throw Error('unexpected');},readDedicatedCookies:async()=>[cookie('__Host-studio-access','access',3600),{...cookie('__Host-studio-refresh','refresh',86400),httpOnly:false}]});
+  assert.equal(await reader({imports:dedicatedImports}),null);
+});
+
 test('an approved fresh-cookie import can recover expired refresh without a refresh request',async()=>{
-  const f=fixture();f.state.cookies[1].expires=now()/1000-1;let refreshes=0;
-  const result=await auth.ensureFreshStudioSession({...f,importCookies:async()=>[cookie('__Host-studio-access','new-access',3600),cookie('__Host-studio-refresh','new-refresh',86400)],fetchImpl:async(url,init)=>{if(new URL(url).pathname==='/')refreshes++;return init.headers.cookie.includes('new-access')?identity():new Response('{}',{status:401});}});
+  const f=fixture();pinIdentity(f);f.state.cookies[1].expires=now()/1000-1;let refreshes=0;
+  const result=await auth.ensureFreshStudioSession({...f,importCookies:async()=>freshCookies(),fetchImpl:async(url,init)=>{if(new URL(url).pathname==='/')refreshes++;return init.headers.cookie.includes('new-access')?identity():new Response('{}',{status:401});}});
   assert.equal(result.identity.role,'owner');assert.equal(refreshes,0);assert.equal(f.state.cookies.find(c=>c.name==='unrelated').value,'preserved');assert.equal(f.state.values.setting,'keep');
+});
+
+test('automatic browser recovery requires a valid saved identity pin before reading cookies',async()=>{
+  for(const invalid of [undefined,'not-json',JSON.stringify({userId:'',workspaceId:'workspace'}),JSON.stringify({userId:'user',workspaceId:'workspace'})]) {
+    const f=fixture();f.state.cookies[1].expires=now()/1000-1;if(invalid!==undefined)f.state.values.__storycraft_studio_identity=invalid;
+    const before=structuredClone(f.state);let imports=0;
+    await assert.rejects(auth.ensureFreshStudioSession({...f,importCookies:async()=>{imports++;return freshCookies();},fetchImpl:async()=>new Response('{}',{status:401})}),/identity|sign.in|bootstrap/i);
+    assert.equal(imports,0);assert.equal(f.writes,0);assert.deepEqual(f.state,before);
+  }
+});
+
+test('identity pins require both the Studio host and credential metadata',async()=>{
+  for(const field of ['valueHosts','kinds']) {
+    const f=fixture();pinIdentity(f);f.state[field].__storycraft_studio_identity=field==='valueHosts'?'other.example':'state';let imports=0;
+    const before=structuredClone(f.state);
+    await assert.rejects(auth.ensureFreshStudioSession({...f,importCookies:async()=>{imports++;return freshCookies();},fetchImpl:async()=>identity()}),/identity pin/i);
+    assert.equal(imports,0);assert.equal(f.writes,0);assert.deepEqual(f.state,before);
+  }
+});
+
+for(const wrong of [{userId:'other-user',workspaceId:'workspace'},{userId:'user',workspaceId:'other-workspace'}])test('browser recovery rejects a changed '+(wrong.userId==='user'?'workspace':'user')+' without persisting candidate cookies',async()=>{
+  const f=fixture();pinIdentity(f);f.state.cookies[1].expires=now()/1000-1;f.state.values.__storycraft_studio_auth_refresh=JSON.stringify({status:'sent',fingerprint:'previous-ambiguous-refresh',startedAt:123});const before=structuredClone(f.state);let checked=0;
+  await assert.rejects(auth.ensureFreshStudioSession({...f,importCookies:async()=>freshCookies(),fetchImpl:async(_url,init)=>{
+    if(!init.headers.cookie.includes('new-access'))return new Response('{}',{status:401});
+    checked++;assert.equal(f.writes,0);assert.deepEqual(f.state,before);
+    return new Response(JSON.stringify(wrong),{headers:[['set-cookie','__Host-studio-refresh=wrong-account; Path=/; Secure; HttpOnly; Max-Age=604800']]});
+  }}),/identity|account|workspace/i);
+  assert.equal(checked,1);assert.equal(f.writes,0);assert.deepEqual(f.state,before);
+});
+
+test('a candidate admission denial does not persist any candidate or returned cookies',async()=>{
+  const f=fixture();pinIdentity(f);f.state.cookies[1].expires=now()/1000-1;const before=structuredClone(f.state);
+  await assert.rejects(auth.ensureFreshStudioSession({...f,importCookies:async()=>freshCookies(),fetchImpl:async(_url,init)=>init.headers.cookie.includes('new-access')?new Response(JSON.stringify({code:'not_admitted'}),{status:403,headers:[['set-cookie','__Host-studio-refresh=denied; Path=/; Secure; HttpOnly; Max-Age=3600']]}):new Response('{}',{status:401})}),/not_admitted|not admitted/i);
+  assert.equal(f.writes,0);assert.deepEqual(f.state,before);
+});
+
+test('an ambiguous refresh can recover from pinned browser cookies without replaying middleware',async()=>{
+  const f=fixture();pinIdentity(f);let refreshes=0;
+  const fetchImpl=async(url,init)=>{if(new URL(url).pathname==='/'){refreshes++;throw Error('unconfirmed');}return init.headers.cookie.includes('new-access')?identity():new Response('{}',{status:401});};
+  await assert.rejects(auth.ensureFreshStudioSession({...f,fetchImpl}),/unconfirmed/);
+  await auth.ensureFreshStudioSession({...f,fetchImpl,importCookies:async()=>freshCookies()});
+  assert.equal(refreshes,1);assert.equal(f.state.cookies.find(c=>c.name==='__Host-studio-refresh').value,'new-refresh');assert.equal(f.state.values.__storycraft_studio_auth_refresh,undefined);
+});
+
+test('browser recovery preserves the sent journal when its refresh credential has not changed',async()=>{
+  const f=fixture();pinIdentity(f);let refreshes=0;
+  const fetchImpl=async(url,init)=>{if(new URL(url).pathname==='/'){refreshes++;throw Error('unconfirmed');}return init.headers.cookie.includes('new-access')?identity():new Response('{}',{status:401});};
+  await assert.rejects(auth.ensureFreshStudioSession({...f,fetchImpl}),/unconfirmed/);
+  const journal=f.state.values.__storycraft_studio_auth_refresh;
+  await auth.ensureFreshStudioSession({...f,fetchImpl,importCookies:async()=>[cookie('__Host-studio-access','new-access',3600),cookie('__Host-studio-refresh','old-refresh',86400)]});
+  assert.equal(refreshes,1);assert.equal(f.state.values.__storycraft_studio_auth_refresh,journal);assert.equal(f.state.valueHosts.__storycraft_studio_auth_refresh,site);assert.equal(f.state.kinds.__storycraft_studio_auth_refresh,'credential');
+});
+
+for(const [oldNames,newNames] of [[['__Host-studio-access.0','__Host-studio-access.1'],['__Host-studio-access']],[['__Host-studio-access'],['__Host-studio-access.0','__Host-studio-access.1']],[['__Host-studio-access.0','__Host-studio-access.1','__Host-studio-access.2'],['__Host-studio-access.0','__Host-studio-access.1']]])test('verified browser replacement removes obsolete access chunks for '+oldNames.length+' to '+newNames.length+' cookies',async()=>{
+  const f=fixture();pinIdentity(f);f.state.cookies=[...oldNames.map((name,index)=>cookie(name,'old-'+index,-1)),cookie('__Host-studio-refresh','old-refresh',-1),cookie('studio-preference','keep',86400),{...cookie('__Host-studio-access','other-host',86400),domain:'other.example'}];
+  const imported=[...newNames.map((name,index)=>cookie(name,'new-'+index,3600)),cookie('__Host-studio-refresh','new-refresh',86400),cookie('studio-preference','overwrite',86400),{...cookie('__Host-studio-access','wrong-path',3600),path:'/other'},{...cookie('__Host-studio-access','wrong-host',3600),domain:'.'+site}];
+  const before=structuredClone(f.state);
+  await auth.ensureFreshStudioSession({...f,importCookies:async()=>imported,fetchImpl:async(_url,init)=>{
+    if(!init.headers.cookie.includes('new-0'))return new Response('{}',{status:401});
+    assert.equal(f.writes,0);assert.deepEqual(f.state,before);assert.equal(init.headers.cookie.includes('wrong-host'),false);assert.equal(init.headers.cookie.includes('wrong-path'),false);assert.equal(init.headers.cookie.includes('old-'),false);return identity();
+  }});
+  assert.deepEqual(f.state.cookies.filter(c=>c.domain===site&&/^__Host-studio-access/.test(c.name)).map(c=>c.name),newNames);
+  assert.equal(f.state.cookies.find(c=>c.name==='studio-preference').value,'keep');assert.equal(f.state.cookies.find(c=>c.domain==='other.example').value,'other-host');
 });
 test('parallel processes serialize rotation using the installed SDK OS lock',async t=>{
   const root=mkdtempSync(path.join(tmpdir(),'storycraft-auth-'));t.after(()=>rmSync(root,{recursive:true,force:true}));

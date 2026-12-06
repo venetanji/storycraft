@@ -7,7 +7,8 @@ import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createServer} from 'node:net';
 import {apiAnythingDirectory} from './runtime-paths.mjs';
-import {studioEndpoint,connectStudioCdp,processOwnsEndpoint,dedicatedCookies,importStudioSession} from './studio-bootstrap.mjs';
+import {STUDIO_IDENTITY_STATE} from './bfl-auth.mjs';
+import {studioEndpoint,studioRecordEndpoint,connectStudioCdp,processOwnsEndpoint,dedicatedCookies,importStudioSession} from './studio-bootstrap.mjs';
 
 const site='bfl-studio.preview.bfl.ai';
 const approved={root:'/test/dedicated-profile',profile:'Default',source:'storycraft:dedicated-chrome'};
@@ -30,6 +31,30 @@ function browserFixture() {
 test('bootstrap rejects non-loopback and credential-bearing CDP endpoints',()=>{
   for(const url of ['https://127.0.0.1:9226','http://example.com:9226','http://127.0.0.1:9226/json','http://user@127.0.0.1:9226','http://127.0.0.1:9226/?secret=1'])assert.throws(()=>studioEndpoint(url));
   assert.equal(studioEndpoint('http://127.0.0.1:9226').origin,'http://127.0.0.1:9226');
+});
+test('legacy debugging_origin records reuse the guarded dedicated-browser cookie reader without mutation',async()=>{
+  const record=Object.freeze({profile_root:approved.root,profile:'Default',authorized_site:site,debugging_origin:'http://127.0.0.1:9226',owner:'existing-record'});
+  const previous=JSON.stringify(record),f=browserFixture();
+  const endpoint=studioRecordEndpoint(record);
+  assert.equal(endpoint.origin,'http://127.0.0.1:9226');
+  assert.deepEqual(await dedicatedCookies({...f.options,cdpUrl:endpoint.origin}),cookies);
+  assert.deepEqual(f.state,{reads:1,closed:1,detached:1,connections:1});
+  assert.equal(JSON.stringify(record),previous);
+});
+test('record compatibility rejects unsafe legacy endpoints and never falls back from an invalid cdp_url',()=>{
+  for(const value of ['http://example.com:9226','http://localhost:9226','http://0.0.0.0:9226','https://127.0.0.1:9226','http://user@127.0.0.1:9226','http://127.0.0.1:9226/json','http://127.0.0.1:9226/?secret=1']){
+    assert.throws(()=>studioRecordEndpoint({debugging_origin:value}),/loopback/);
+    assert.throws(()=>studioRecordEndpoint({cdp_url:value,debugging_origin:'http://127.0.0.1:9226'}),/loopback/);
+  }
+  assert.throws(()=>studioRecordEndpoint({cdp_url:'',debugging_origin:'http://127.0.0.1:9226'}));
+  assert.throws(()=>studioRecordEndpoint({cdp_url:null,debugging_origin:'http://127.0.0.1:9226'}));
+  assert.throws(()=>studioRecordEndpoint({cdp_url:'http://127.0.0.1:9226',debugging_origin:'http://example.com:9226'}),/loopback/);
+});
+test('dual endpoint records must identify the same normalized loopback origin',()=>{
+  assert.equal(studioRecordEndpoint({cdp_url:'http://127.0.0.1:9226'}).origin,'http://127.0.0.1:9226');
+  assert.equal(studioRecordEndpoint({cdp_url:'http://127.0.0.1:9226/',debugging_origin:'http://127.0.0.1:9226'}).origin,'http://127.0.0.1:9226');
+  assert.equal(studioRecordEndpoint({cdp_url:'http://[::1]:9226'}).origin,'http://[::1]:9226');
+  for(const debugging_origin of ['http://127.0.0.1:9227','http://[::1]:9226'])assert.throws(()=>studioRecordEndpoint({cdp_url:'http://127.0.0.1:9226',debugging_origin}),/conflict/);
 });
 test('CDP discovery cannot redirect or open a different WebSocket endpoint',async()=>{
   for(const endpoint of ['ws://other.example:9226/devtools/browser/test','ws://127.0.0.1:9227/devtools/browser/test','wss://127.0.0.1:9226/devtools/browser/test','ws://user@127.0.0.1:9226/devtools/browser/test','ws://127.0.0.1:9226/devtools/browser/test?secret=1']) {
@@ -62,6 +87,48 @@ test('another process owner, profile root, profile name or port cannot expose co
     const f=browserFixture();await assert.rejects(dedicatedCookies({...f.options,readProcess:()=>record}),/another browser profile/);assert.equal(f.state.reads,0);assert.equal(f.state.closed,1);
   }
 });
+test('a single plain flattened Chrome title still verifies the dedicated process before cookie access',async()=>{
+  const command='/opt/google/chrome/chrome --ozone-platform=wayland --user-data-dir='+approved.root+' --profile-directory=Default --remote-debugging-port=9226';
+  for(const argv of [[command],[command,'']]){
+    const f=browserFixture();
+    assert.deepEqual(await dedicatedCookies({...f.options,readProcess:()=>({uid:1000,argv})}),cookies);
+    assert.deepEqual(f.state,{reads:1,closed:1,detached:1,connections:1});
+  }
+});
+test('normal NUL-separated security flags retain separate-value argument boundaries',async()=>{
+  const f=browserFixture();
+  const argv=['chrome','--user-data-dir',approved.root,'--profile-directory','Default','--remote-debugging-port','9226','--user-agent=synthetic spaced value',''];
+  assert.deepEqual(await dedicatedCookies({...f.options,readProcess:()=>({uid:1000,argv})}),cookies);
+  assert.deepEqual(f.state,{reads:1,closed:1,detached:1,connections:1});
+});
+test('duplicate security flags and ambiguous flattened titles cannot expose cookies',async()=>{
+  const required=['--user-data-dir='+approved.root,'--profile-directory=Default','--remote-debugging-port=9226'];
+  const command='chrome '+required.join(' ');
+  for(const argv of [
+    ['chrome',...required,'--user-data-dir=/test/everyday'],
+    ['chrome',...required,'--profile-directory','Default'],
+    ['chrome',...required,'--remote-debugging-port','9226'],
+    [command+' --user-data-dir='+approved.root,''],
+    ['chrome "'+required[0]+'" '+required.slice(1).join(' '),''],
+    [command+'\\',''],
+    [command+'\n',''],
+    [command.replace('chrome ','chrome\t'),''],
+    [command.replace('chrome ','chrome  '),''],
+    [command,...required],
+    ['chrome',...required,'--','--user-data-dir=/test/everyday'],
+    ['chrome',...required,'--profile-directory='],
+    ['chrome','--user-data-dir','--remote-debugging-port=9226'],
+  ]){
+    const f=browserFixture();
+    await assert.rejects(dedicatedCookies({...f.options,readProcess:()=>({uid:1000,argv})}),/ambiguous/);
+    assert.equal(f.state.reads,0);assert.equal(f.state.closed,1);
+  }
+  for(const command of ['chrome --user-data-dir=/test/everyday --remote-debugging-port=9226','chrome --user-data-dir='+approved.root+' --profile-directory=Other --remote-debugging-port=9226']){
+    const f=browserFixture();
+    await assert.rejects(dedicatedCookies({...f.options,readProcess:()=>({uid:1000,argv:[command,'']})}),/another browser profile/);
+    assert.equal(f.state.reads,0);assert.equal(f.state.closed,1);
+  }
+});
 test('verified dedicated CDP reads only the exact Studio auth cookies and disconnects',async()=>{
   const f=browserFixture();assert.deepEqual(await dedicatedCookies(f.options),cookies);assert.deepEqual(f.state,{reads:1,closed:1,detached:1,connections:1});
 });
@@ -79,8 +146,8 @@ test('Linux listener ownership uses actual process socket descriptors',async()=>
   } finally {await new Promise(resolve=>server.close(resolve));}
 });
 function sessionFixture() {
-  const calls=[];const old={cookies:[{name:'keep',domain:'other.example',path:'/',value:'test-setting'}],values:{setting:'preserve'},imports:[{domain:'other.example',source:'keep'}],source:'old'};
-  let saved;const sessionApi={sessionFile:()=>'/test/sealed-session',withLock:(_path,fn)=>{calls.push('lock');return fn();},loadSession:()=>old,saveSession:(_site,value)=>{calls.push('save');saved=value;}};
+  const calls=[];const old={cookies:[{name:'keep',domain:'other.example',path:'/',value:'test-setting'}],values:{setting:'preserve'},valueHosts:{setting:'other.example'},kinds:{setting:'credential'},imports:[{domain:'other.example',source:'keep'}],source:'old'};
+  let saved;const sessionApi={sessionFile:()=>'/test/sealed-session',withLock:(_path,fn)=>{calls.push('lock');return fn();},loadSession:()=>{calls.push('load');return old;},saveSession:(_site,value)=>{calls.push('save');saved=value;}};
   return {calls,old,sessionApi,get saved(){return saved;}};
 }
 test('admission failure cannot alter the sealed session',async()=>{
@@ -91,7 +158,18 @@ test('admission failure cannot alter the sealed session',async()=>{
 test('successful bootstrap verifies before saving and preserves unrelated session state',async()=>{
   const f=sessionFixture();
   const result=await importStudioSession({cookies:[...cookies,cookie('unrelated')],approved,sessionApi:f.sessionApi,sealApi,verifyIdentity:async selected=>{assert.deepEqual(selected,cookies);f.calls.push('verify');return {userId:'test-user',workspaceId:'test-workspace',role:'owner',mode:'on'};}});
-  assert.deepEqual(f.calls,['verify','lock','save']);assert.deepEqual(f.saved.values,f.old.values);assert.deepEqual(f.saved.cookies[0],f.old.cookies[0]);assert.equal(f.saved.imports.length,2);assert.equal(f.saved.source,approved.source);assert.equal(result.generation_posts,0);assert.equal(result.session_saved,true);
+  assert.deepEqual(f.calls,['verify','lock','load','save']);
+  assert.deepEqual(f.saved.values,{...f.old.values,[STUDIO_IDENTITY_STATE]:JSON.stringify({userId:'test-user',workspaceId:'test-workspace'})});
+  assert.deepEqual(f.saved.valueHosts,{...f.old.valueHosts,[STUDIO_IDENTITY_STATE]:site});
+  assert.deepEqual(f.saved.kinds,{...f.old.kinds,[STUDIO_IDENTITY_STATE]:'credential'});
+  assert.deepEqual(f.old.values,{setting:'preserve'});assert.deepEqual(f.old.valueHosts,{setting:'other.example'});assert.deepEqual(f.old.kinds,{setting:'credential'});
+  assert.deepEqual(f.saved.cookies[0],f.old.cookies[0]);assert.equal(f.saved.imports.length,2);assert.equal(f.saved.source,approved.source);assert.equal(result.generation_posts,0);assert.equal(result.session_saved,true);
+});
+test('encryption failure cannot load or overwrite a previously pinned identity',async()=>{
+  const f=sessionFixture();f.old.values[STUDIO_IDENTITY_STATE]=JSON.stringify({userId:'old-user',workspaceId:'old-workspace'});
+  const previous=JSON.stringify(f.old);
+  await assert.rejects(importStudioSession({cookies,approved,sessionApi:f.sessionApi,sealApi:{sealing:()=>({sealed:false})},verifyIdentity:async()=>{f.calls.push('verify');return {userId:'new-user',workspaceId:'new-workspace',role:'owner',mode:'on'};}}),/encryption/);
+  assert.deepEqual(f.calls,['verify','lock']);assert.equal(f.saved,undefined);assert.equal(JSON.stringify(f.old),previous);
 });
 test('check-only qualification never reads or writes the sealed session',async()=>{
   const f=sessionFixture();const result=await importStudioSession({cookies,approved,sessionApi:f.sessionApi,checkOnly:true,verifyIdentity:async()=>({userId:'test-user',workspaceId:'test-workspace',role:'owner',mode:'on'})});assert.deepEqual(f.calls,[]);assert.equal(result.session_saved,false);
@@ -125,7 +203,11 @@ test('bootstrap refuses SDK plaintext fallback and writes only sealed 0600 sessi
           assert.equal((await importStudioSession(options)).session_saved,true);
           assert.ok(sealApi.isSealedText(readFileSync(file,'utf8')));
           assert.equal(statSync(file).mode&0o777,0o600);
-          assert.deepEqual(sessionApi.loadSession(${JSON.stringify(site)}).cookies,options.cookies);
+          const stored=sessionApi.loadSession(${JSON.stringify(site)}),identityKey=${JSON.stringify(STUDIO_IDENTITY_STATE)};
+          assert.deepEqual(stored.cookies,options.cookies);
+          assert.deepEqual(JSON.parse(stored.values[identityKey]),{userId:'u',workspaceId:'w'});
+          assert.equal(stored.valueHosts[identityKey],${JSON.stringify(site)});
+          assert.equal(stored.kinds[identityKey],'credential');
         }
       `;
       const run=spawnSync(process.execPath,['--input-type=module','--eval',code],{encoding:'utf8',env:{...process.env,API_ANYTHING_HOME:join(directory,passphrase?'sealed':'unsealed'),API_ANYTHING_KEY:passphrase,API_ANYTHING_PLAINTEXT:'1'}});

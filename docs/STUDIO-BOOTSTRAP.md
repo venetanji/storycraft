@@ -115,3 +115,41 @@ dedicated signed-in browser; the stricter integrated CDP path is qualified
 offline only and does not re-import Thor's active session.
 API Anything remains 0.6.1 with the existing npm lock; no dependency
 version, model setting, license notice or generation endpoint changes here.
+
+## Keep The Approved Profile Available
+
+The profile directory persists on disk; BFL can still expire or invalidate its
+server credentials. Keep its dedicated browser available across desktop logins
+with the included user service, after checking the Chrome executable path:
+
+```sh
+install -Dm644 contrib/systemd/storycraft-bfl-browser.service \
+  "$HOME/.config/systemd/user/storycraft-bfl-browser.service"
+systemctl --user daemon-reload
+systemctl --user enable --now storycraft-bfl-browser.service
+systemctl --user is-enabled storycraft-bfl-browser.service
+```
+
+This uses the existing Default profile and normal desktop keyring, and starts
+only with the graphical session. It does not copy a profile or change everyday
+Chrome. A transient `systemd-run` unit alone does not install this behavior for
+the next login. To stop automatic startup, disable this exact user service.
+
+The approved connection record accepts `cdp_url` or the older `debugging_origin`.
+Conflicting or invalid endpoints fail closed. The process check also handles
+Chrome's single flattened process-title argument when it is unambiguous; UID,
+profile, listening-socket and exact-host cookie checks remain required.
+
+An explicit, admitted, encrypted bootstrap now pins the verified user and
+workspace in the private session. Run it once when upgrading an older session.
+The ordinary auth adapter keeps using its saved refresh lifecycle. If credentials
+are missing or unusable, it can recover from this approved browser: Safe Storage
+first, then guarded local CDP. Candidate credentials and identity-response cookies
+stay in memory until both pinned IDs match, then replace only the exact host's
+auth-cookie family. Old chunks are removed, unrelated session state is preserved,
+and a missing pin or another account cannot silently replace the session.
+
+This recovery does not repeat a generation POST or an ambiguous refresh. A real
+Discord logout, revoked session or interactive challenge can still require the
+user to authenticate in the same dedicated window. No software can guarantee
+that a provider will keep a credential valid indefinitely.

@@ -2,7 +2,7 @@ import {readFileSync,statSync,readdirSync,readlinkSync} from 'node:fs';
 import {homedir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {readApprovedStudioProfile} from './bfl-auth.mjs';
+import {readApprovedStudioProfile,STUDIO_IDENTITY_STATE} from './bfl-auth.mjs';
 import {apiAnythingDirectory} from './runtime-paths.mjs';
 import {createStudioLibraryTransport} from './bfl-library.mjs';
 
@@ -19,6 +19,13 @@ export function studioEndpoint(value) {
   let url;try{url=new URL(value);}catch{throw Error('Record the dedicated browser loopback CDP URL first');}
   if(url.protocol!=='http:'||!['127.0.0.1','[::1]'].includes(url.hostname)||!url.port||url.username||url.password||url.pathname!=='/'||url.search||url.hash)throw Error('Studio CDP must be an explicit loopback HTTP endpoint');
   return url;
+}
+
+export function studioRecordEndpoint(record) {
+  const current=record?.cdp_url,legacy=record?.debugging_origin;
+  const endpoint=studioEndpoint(current===undefined?legacy:current);
+  if(current!==undefined&&legacy!==undefined&&studioEndpoint(legacy).origin!==endpoint.origin)throw Error('Studio CDP record contains conflicting loopback endpoints');
+  return endpoint;
 }
 
 export async function connectStudioCdp(endpoint,{fetchImpl=fetch,WebSocketImpl=WebSocket,timeout=10000}={}) {
@@ -67,7 +74,30 @@ export async function connectStudioCdp(endpoint,{fetchImpl=fetch,WebSocketImpl=W
 }
 
 const processRecord=pid=>({uid:statSync('/proc/'+pid).uid,argv:readFileSync('/proc/'+pid+'/cmdline').toString().split('\0')});
-const flag=(args,name)=>{const equal=args.find(a=>a.startsWith(name+'='));if(equal)return equal.slice(name.length+1);const index=args.indexOf(name);return index<0?undefined:args[index+1];};
+function browserFlags(argv,approvedRoot) {
+  const ambiguous=()=>{throw Error('The dedicated browser arguments are ambiguous; no cookies were read');};
+  if(!Array.isArray(argv))ambiguous();
+  let args=argv.at(-1)===''?argv.slice(0,-1):[...argv];
+  if(!args.length||args.some(arg=>typeof arg!=='string'||!arg||/[\u0000-\u001f\u007f]/.test(arg)))ambiguous();
+  // Chrome may flatten its process title. Accept only plain single-space tokens.
+  if(args[0].includes(' ')) {
+    if(args.length!==1||/["'\\]|[^\S ]|^ | $| {2}/u.test(args[0])||/\s/u.test(approvedRoot))ambiguous();
+    args=args[0].split(' ');
+  }
+  const names=['--user-data-dir','--profile-directory','--remote-debugging-port'];
+  const nameOf=arg=>names.find(name=>arg===name||arg.startsWith(name+'='));
+  const flags=new Map();
+  for(let index=1;index<args.length;index++) {
+    const arg=args[index];
+    if(arg==='--') {if(args.slice(index+1).some(nameOf))ambiguous();break;}
+    const name=nameOf(arg);if(!name)continue;
+    if(flags.has(name))ambiguous();
+    const value=arg===name?args[++index]:arg.slice(name.length+1);
+    if(!value||value.startsWith('--'))ambiguous();
+    flags.set(name,value);
+  }
+  return flags;
+}
 
 export function processOwnsEndpoint(pid,endpoint) {
   try {
@@ -90,9 +120,9 @@ export async function dedicatedCookies({approved,cdpUrl,connect=connectStudioCdp
     const owners=processes.filter(p=>p.type==='browser');
     if(owners.length!==1||!Number.isSafeInteger(owners[0].id)||owners[0].id<=0)throw Error('Cannot establish the dedicated browser process');
     // Verify the process before reading cookies; a stale port may belong to another profile.
-    const owner=readProcess(owners[0].id),args=owner.argv;
-    const root=flag(args,'--user-data-dir'),profile=flag(args,'--profile-directory');
-    if(owner.uid!==uid||!root||resolve(root)!==resolve(approved.root)||flag(args,'--remote-debugging-port')!==endpoint.port||(profile&&profile!=='Default'))throw Error('CDP belongs to another browser profile; no cookies were read');
+    const owner=readProcess(owners[0].id),flags=browserFlags(owner.argv,approved.root);
+    const root=flags.get('--user-data-dir'),profile=flags.get('--profile-directory');
+    if(owner.uid!==uid||!root||resolve(root)!==resolve(approved.root)||flags.get('--remote-debugging-port')!==endpoint.port||(profile&&profile!=='Default'))throw Error('CDP belongs to another browser profile; no cookies were read');
     if(!ownsListener(owners[0].id,endpoint))throw Error('The approved browser does not own this loopback listener; no cookies were read');
     if((await browser.send('Target.getBrowserContexts')).browserContextIds.length)throw Error('The dedicated browser context is ambiguous');
     const targets=(await browser.send('Target.getTargets')).targetInfos;
@@ -119,7 +149,7 @@ export async function importStudioSession({cookies,approved,sessionApi,sealApi,v
     for(const cookie of cookies)jar.set(key(cookie),cookie);
     const imports=[...(previous.imports??[])];
     if(!imports.some(a=>a.domain===SITE&&a.source===approved.source))imports.push({domain:SITE,source:approved.source});
-    sessionApi.saveSession(SITE,{...previous,cookies:[...jar.values()],imports,source:approved.source,origins:[...new Set([...(previous.origins??[]),ORIGIN])]});
+    sessionApi.saveSession(SITE,{...previous,values:{...previous.values,[STUDIO_IDENTITY_STATE]:JSON.stringify({userId:identity.userId,workspaceId:identity.workspaceId})},valueHosts:{...previous.valueHosts,[STUDIO_IDENTITY_STATE]:SITE},kinds:{...previous.kinds,[STUDIO_IDENTITY_STATE]:'credential'},cookies:[...jar.values()],imports,source:approved.source,origins:[...new Set([...(previous.origins??[]),ORIGIN])]});
   });
   return {admitted:true,role:identity.role,mode:identity.mode,auth_cookie_count:cookies.length,session_saved:!checkOnly,generation_posts:0};
 }
@@ -131,7 +161,7 @@ async function main() {
   if(!approved)throw Error('The dedicated Storycraft browser record is required');
   const record=JSON.parse(readFileSync(join(homedir(),'.local/state/storycraft/bfl-browser.json')));
   const pkg=apiAnythingDirectory();
-  const cookies=await dedicatedCookies({approved,cdpUrl:record.cdp_url});
+  const cookies=await dedicatedCookies({approved,cdpUrl:studioRecordEndpoint(record).origin});
   const sessionApi=await import(pathToFileURL(join(pkg,'dist/session.js')));
   const sealApi=await import(pathToFileURL(join(pkg,'dist/seal.js')));
   const result=await importStudioSession({cookies,approved,sessionApi,sealApi,checkOnly:args.includes('--check'),verifyIdentity:jar=>createStudioLibraryTransport({session:{cookies:jar},cookieHeaderFor:sessionApi.cookieHeaderFor}).identity()});

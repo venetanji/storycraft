@@ -8,9 +8,22 @@ import path from 'node:path';
 
 const SITE='bfl-studio.preview.bfl.ai',ORIGIN='https://'+SITE;
 const STATE='__storycraft_studio_auth_refresh';
+export const STUDIO_IDENTITY_STATE='__storycraft_studio_identity';
 const ACCESS=/^__Host-studio-access(?:\.\d+)?$/;
 const fingerprint=cookie=>cookie?createHash('sha256').update(cookie.value).digest('hex'):null;
 const cookieKey=cookie=>[cookie.name,cookie.domain.toLowerCase(),cookie.path].join('\0');
+const authScope=cookie=>cookie?.domain===SITE&&cookie.path==='/'&&(ACCESS.test(cookie.name)||cookie.name==='__Host-studio-refresh');
+const secureAuth=cookie=>authScope(cookie)&&cookie.secure===true&&cookie.httpOnly===true&&typeof cookie.value==='string'&&cookie.value.length>0;
+
+function freshAuthCookies(cookies,time,minValidityMs) {
+  if(!Array.isArray(cookies))return null;
+  const selected=cookies.filter(secureAuth),access=selected.filter(c=>ACCESS.test(c.name)),refresh=selected.filter(c=>c.name==='__Host-studio-refresh');
+  if(!access.length||refresh.length!==1||!(refresh[0].expires*1000>time)||access.some(c=>!(c.expires*1000-time>=minValidityMs)))return null;
+  const names=access.map(c=>c.name);
+  if(names.includes('__Host-studio-access')) {if(names.length!==1)return null;}
+  else if(names.map(name=>name.slice('__Host-studio-access.'.length)).sort((a,b)=>Number(a)-Number(b)).some((number,index)=>number!==String(index)))return null;
+  return selected;
+}
 
 export function readApprovedStudioProfile() {
   const file=path.join(homedir(),'.local/state/storycraft/bfl-browser.json');
@@ -18,22 +31,31 @@ export function readApprovedStudioProfile() {
   let value;try{value=JSON.parse(readFileSync(file,'utf8'));}catch{throw Error('The approved Storycraft browser profile record is invalid');}
   const root=path.join(homedir(),'.api-anything/profile');
   if(value.profile_root!==root||value.profile!=='Default'||value.authorized_site!==SITE)throw Error('The Storycraft browser profile does not match the approved production profile');
-  return {root,profile:'Default',source:'storycraft:dedicated-chrome'};
+  return {root,profile:'Default',source:'storycraft:dedicated-chrome',...(Object.hasOwn(value,'cdp_url')?{cdp_url:value.cdp_url}:{}),...(Object.hasOwn(value,'debugging_origin')?{debugging_origin:value.debugging_origin}:{})};
 }
 
-export function createApprovedChromeCookieReader({chooseProfile,readApprovedProfile=readApprovedStudioProfile,readPassword=()=>execFileSync('secret-tool',['lookup','application','chrome'],{encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000}).trim()}) {
+export function createApprovedChromeCookieReader({chooseProfile,readApprovedProfile=readApprovedStudioProfile,readPassword=()=>execFileSync('secret-tool',['lookup','application','chrome'],{encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout:15000}).trim(),readDedicatedCookies,now=Date.now,minValidityMs=10*60*1000}) {
   return async session=>{
     const approved=readApprovedProfile();
-    if(approved?!session.imports?.some(a=>a.domain===SITE&&a.source===approved.source):!session.imports?.some(a=>a.domain==='bfl.ai'&&a.source==='chrome:Default'))return null;
+    if(!approved||approved.profile!=='Default'||approved.source!=='storycraft:dedicated-chrome'||!session.imports?.some(a=>a.domain===SITE&&a.source==='storycraft:dedicated-chrome'))return null;
     const previous=process.env.API_ANYTHING_BROWSER_ROOTS;
+    let cookies;
     try {
-      const password=readPassword();if(!password)return null;
-      // Adapt the SDK's existing importer: Linux Chrome v11 uses Safe Storage, not v10's fixed key.
-      process.env.API_ANYTHING_BROWSER_ROOTS=JSON.stringify([{name:'Chrome',family:'chromium',root:approved?.root??path.join(homedir(),'.config/google-chrome'),password,iterations:1}]);
-      const profile=chooseProfile({url:ORIGIN+'/',pin:{browser:'Chrome',profile:'Default'},loginCookies:['__Host-studio-access','__Host-studio-refresh']});
-      return profile?.read().filter(c=>c.domain.replace(/^\./,'')===SITE)??null;
-    } catch {return null;}
+      const password=readPassword();
+      if(password) {
+        // Adapt the SDK's existing importer: Linux Chrome v11 uses Safe Storage, not v10's fixed key.
+        process.env.API_ANYTHING_BROWSER_ROOTS=JSON.stringify([{name:'Chrome',family:'chromium',root:approved.root,password,iterations:1}]);
+        const profile=chooseProfile({url:ORIGIN+'/',pin:{browser:'Chrome',profile:'Default'},loginCookies:['__Host-studio-access','__Host-studio-refresh']});
+        cookies=freshAuthCookies(profile?.read(),now(),minValidityMs);
+      }
+    } catch {}
     finally {if(previous===undefined)delete process.env.API_ANYTHING_BROWSER_ROOTS;else process.env.API_ANYTHING_BROWSER_ROOTS=previous;}
+    if(cookies)return cookies;
+    try {
+      // Bootstrap imports this module; load its guarded CDP reader only during recovery.
+      const {dedicatedCookies,studioRecordEndpoint}=await import('./studio-bootstrap.mjs');
+      return freshAuthCookies(await (readDedicatedCookies??dedicatedCookies)({approved,cdpUrl:studioRecordEndpoint(approved).origin}),now(),minValidityMs);
+    } catch {return null;}
   };
 }
 
@@ -42,6 +64,11 @@ export async function ensureFreshStudioSession({sessionApi,claim,fetchImpl=fetch
   if(!release)throw Error('Studio authentication is being refreshed by another process; nothing was sent');
   try {
     let session=sessionApi.loadSession(SITE),refreshed=false;
+    let pinnedIdentity=null;
+    if(session.values?.[STUDIO_IDENTITY_STATE]!==undefined) {
+      try {pinnedIdentity=JSON.parse(session.values[STUDIO_IDENTITY_STATE]);}catch{}
+      if(!pinnedIdentity||typeof pinnedIdentity.userId!=='string'||!pinnedIdentity.userId.trim()||typeof pinnedIdentity.workspaceId!=='string'||!pinnedIdentity.workspaceId.trim()||session.valueHosts?.[STUDIO_IDENTITY_STATE]!==SITE||session.kinds?.[STUDIO_IDENTITY_STATE]!=='credential')throw Error('Studio identity pin is invalid; complete the dedicated Studio login with scripts/studio-bootstrap.mjs before automatic recovery');
+    }
     const save=next=>{
       try {
         session=sessionApi.saveSession(SITE,next);
@@ -58,21 +85,36 @@ export async function ensureFreshStudioSession({sessionApi,claim,fetchImpl=fetch
       if(session.values?.[STATE]===undefined)return;
       const values={...session.values},valueHosts={...session.valueHosts},kinds={...session.kinds};delete values[STATE];delete valueHosts[STATE];delete kinds[STATE];save({...session,values,valueHosts,kinds});
     };
-    const merge=cookies=>{
-      const jar=new Map(session.cookies.map(c=>[cookieKey(c),c]));
-      for(const cookie of cookies)jar.set(cookieKey(cookie),cookie);
-      save({...session,cookies:[...jar.values()].filter(c=>!(c.expires>0&&c.expires*1000<=now()))});
+    const mergedCookies=(previous,cookies)=>{
+      // Expired chunks must not block a middleware rotation to one access cookie.
+      const jar=new Map(previous.filter(c=>!authScope(c)||!(c.expires>0&&c.expires*1000<=now())).map(c=>[cookieKey(c),c]));
+      for(const cookie of cookies)if(cookie.expires>0&&cookie.expires*1000<=now())jar.delete(cookieKey(cookie));else jar.set(cookieKey(cookie),cookie);
+      return [...jar.values()];
     };
-    const takeCookies=(response,url)=>{
+    const merge=cookies=>{
+      const next=mergedCookies(session.cookies,cookies);
+      const unchanged=next.length===session.cookies.length&&next.every((cookie,index)=>{
+        const previous=session.cookies[index],keys=Object.keys(cookie);
+        return keys.length===Object.keys(previous).length&&keys.every(key=>cookie[key]===previous[key]);
+      });
+      if(!unchanged)save({...session,cookies:next});
+    };
+    const responseCookies=(response,url)=>{
       const cookies=(response.headers.getSetCookie?.()??[]).map(line=>sessionApi.parseSetCookie(line,url,now())).filter(Boolean);
       if(cookies.some(c=>/^__Host-studio-/.test(c.name)&&(c.domain!==SITE||c.path!=='/'||!c.secure||!c.httpOnly)))throw Error('Studio refresh returned invalid authentication cookie scope');
+      return cookies;
+    };
+    const takeCookies=(response,url)=>{
+      const cookies=responseCookies(response,url);
       if(cookies.length)merge(cookies);
     };
-    const identity=async()=>{
+    const readIdentity=async(cookies)=>{
       let response;
-      try {const url=ORIGIN+'/api/cloud/session';response=await fetchImpl(url,{method:'GET',headers:{cookie:sessionApi.cookieHeaderFor(session.cookies,url),accept:'application/json'},redirect:'manual',signal:AbortSignal.timeout(45000)});takeCookies(response,url);}
+      const url=ORIGIN+'/api/cloud/session';
+      try {response=await fetchImpl(url,{method:'GET',headers:{cookie:sessionApi.cookieHeaderFor(cookies,url),accept:'application/json'},redirect:'manual',signal:AbortSignal.timeout(45000)});}
       catch {throw Error('Studio authentication identity read failed; no private diagnostic was logged');}
-      if(response.status===401){await response.body?.cancel();return null;}
+      const updates=responseCookies(response,url);
+      if(response.status===401){await response.body?.cancel();return {value:null,updates,cookies:mergedCookies(cookies,updates)};}
       if(response.status===403) {
         const denied=await response.json().catch(()=>null);
         if(denied?.code==='not_admitted')throw Error('BFL Studio has not admitted this signed-in account (not_admitted). Use the admitted Studio account; no generation was sent.');
@@ -81,18 +123,27 @@ export async function ensureFreshStudioSession({sessionApi,claim,fetchImpl=fetch
       if(response.status!==200){await response.body?.cancel();throw Error('Studio authentication identity HTTP '+response.status);}
       const value=await response.json().catch(()=>null);
       if(!value||typeof value.userId!=='string'||typeof value.workspaceId!=='string')throw Error('Studio authentication identity is invalid');
-      return value;
+      if(pinnedIdentity&&(value.userId!==pinnedIdentity.userId||value.workspaceId!==pinnedIdentity.workspaceId))throw Error('Studio identity does not match the saved user and workspace; complete an explicit dedicated Studio login before changing accounts');
+      return {value,updates,cookies:mergedCookies(cookies,updates)};
+    };
+    const identity=async()=>{
+      const result=await readIdentity(session.cookies);
+      if(result.updates.length)merge(result.updates);
+      return result.value;
     };
     const importedIdentity=async()=>{
       if(!importCookies)return null;
+      if(!pinnedIdentity)throw Error('Studio identity pin is missing; complete the dedicated Studio login with scripts/studio-bootstrap.mjs before automatic recovery');
       let cookies;try{cookies=await importCookies(session);}catch{return null;}
-      if(!Array.isArray(cookies)||!cookies.length)return null;
-      const before=sessionApi.cookieHeaderFor(session.cookies,ORIGIN+'/');
-      const jar=new Map(session.cookies.map(c=>[cookieKey(c),c]));for(const cookie of cookies)jar.set(cookieKey(cookie),cookie);
-      if(sessionApi.cookieHeaderFor([...jar.values()],ORIGIN+'/')===before)return null;
-      merge(cookies);
-      const value=await identity();
-      if(value&&accessFresh()){if(state()?.fingerprint!==fingerprint(refreshCookie()))clearState();return value;}
+      cookies=freshAuthCookies(cookies,now(),minValidityMs);
+      if(!cookies)return null;
+      const candidate=[...session.cookies.filter(c=>!authScope(c)),...cookies];
+      const result=await readIdentity(candidate);
+      if(result.value&&freshAuthCookies(result.cookies,now(),minValidityMs)) {
+        save({...session,cookies:result.cookies});
+        if(state()?.fingerprint!==fingerprint(refreshCookie()))clearState();
+        return result.value;
+      }
       return null;
     };
     let verified=await identity();

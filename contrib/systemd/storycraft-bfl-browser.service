@@ -1,0 +1,13 @@
+[Unit]
+Description=Storycraft dedicated authenticated BFL browser
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/google-chrome-stable --user-data-dir=%h/.api-anything/profile --profile-directory=Default --remote-debugging-address=127.0.0.1 --remote-debugging-port=9226 --no-first-run --no-default-browser-check https://bfl-studio.preview.bfl.ai/
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
