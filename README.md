@@ -112,6 +112,10 @@ Project JSON imports accept up to 16 MiB; script imports accept up to 4 MiB and 
 paragraphs per action. Media imports retain full video files without the MCP control
 API's separate 32 MiB limit.
 
+## Sequencer
+
+Edit the picture cut, review imported dialogue alternatives, and export and play MP4s locally. See the [Sequencer guide](docs/SEQUENCER.md) for native controls and the agent placement contract.
+
 ## MCP and automation
 
 The app owns `$STORYCRAFT_DATA_DIR/storycraft.sock`. The MCP adapter uses the same

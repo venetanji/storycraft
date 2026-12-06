@@ -736,6 +736,12 @@ impl App {
         if method == "shots.boundary_status" {
             return self.control_boundary_status(params);
         }
+        if method == "timeline.selection" {
+            return self.sequence_selection();
+        }
+        if method == "timeline.stage_dialogue" {
+            return self.sequence_stage_dialogue(&params);
+        }
         if method.starts_with("generation.")
             || method.starts_with("timeline.")
             || matches!(

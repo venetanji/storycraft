@@ -1,0 +1,862 @@
+//! Native, non-destructive picture cut and a per-shot dialogue alternate.
+use super::*;
+use serde_json::{json, Value};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+const FPS: f64 = 24.;
+
+#[derive(Default)]
+pub(super) struct Editor {
+    clip: Option<String>,
+    trim: Option<Trim>,
+    dialogue: Option<Dialogue>,
+    export: Option<String>,
+    movie: Option<String>,
+}
+
+#[derive(Clone)]
+struct Trim {
+    revision: String,
+    edit: continuity::ShotEdit,
+    limit: u64,
+}
+
+#[derive(Clone)]
+struct Dialogue {
+    project: String,
+    shot: String,
+    revision: String,
+    audio: String,
+    render: Option<String>,
+}
+
+fn frame(time: f64) -> u64 {
+    (time * FPS).round().max(0.) as u64
+}
+
+fn revision(scope: &str, cut: &sequence::Timeline) -> String {
+    let mut hash = DefaultHasher::new();
+    scope.hash(&mut hash);
+    for clip in &cut.clips {
+        clip.shot_id.hash(&mut hash);
+        clip.description.hash(&mut hash);
+        clip.title.hash(&mut hash);
+        clip.start.to_bits().hash(&mut hash);
+        clip.duration.to_bits().hash(&mut hash);
+        clip.source_start.to_bits().hash(&mut hash);
+        clip.video
+            .as_ref()
+            .map(|a| (&a.id, &a.path))
+            .hash(&mut hash);
+        clip.anchor.as_ref().map(|a| &a.id).hash(&mut hash);
+    }
+    format!("{:016x}", hash.finish())
+}
+
+fn adjacent_clip(clip: &sequence::Clip) -> Value {
+    json!({
+        "shot_id": clip.shot_id,
+        "title": clip.title,
+        "take_asset_id": clip.video.as_ref().map(|a| &a.id),
+        "timeline_frames_half_open": [frame(clip.start), frame(clip.start + clip.duration)]
+    })
+}
+
+fn source_edit(shot: &Shot, asset: &Asset, clip: &sequence::Clip) -> (continuity::ShotEdit, u64) {
+    let info = asset.video_info.as_ref();
+    let mut edit = shot
+        .edit
+        .clone()
+        .filter(|e| e.asset_id == asset.id)
+        .unwrap_or_else(|| {
+            let (fps_num, fps_den) = info.map_or((24, 1), |i| (i.fps_num.max(1), i.fps_den.max(1)));
+            let frames = (clip.duration * fps_num as f64 / fps_den as f64)
+                .round()
+                .max(1.) as u64;
+            continuity::ShotEdit {
+                asset_id: asset.id.clone(),
+                in_frame: 0,
+                out_frame: frames,
+                fps_num,
+                fps_den,
+            }
+        });
+    let limit = info.map_or(edit.out_frame, |i| i.frames).max(1);
+    edit.out_frame = edit.out_frame.clamp(1, limit);
+    edit.in_frame = edit.in_frame.min(edit.out_frame - 1);
+    (edit, limit)
+}
+
+fn split_take(
+    edit: &continuity::ShotEdit,
+    offset: f64,
+) -> Option<(continuity::ShotEdit, continuity::ShotEdit)> {
+    let source_frame =
+        edit.in_frame + (offset * edit.fps_num as f64 / edit.fps_den as f64).round() as u64;
+    if source_frame <= edit.in_frame || source_frame >= edit.out_frame {
+        return None;
+    }
+    let mut first = edit.clone();
+    let mut second = edit.clone();
+    first.out_frame = source_frame;
+    second.in_frame = source_frame;
+    Some((first, second))
+}
+
+fn selection(
+    project: &str,
+    scope: &str,
+    cut: &sequence::Timeline,
+    selected: &str,
+) -> Result<Value, String> {
+    let index = cut
+        .clips
+        .iter()
+        .position(|c| c.shot_id == selected)
+        .ok_or("Select a clip first")?;
+    let clip = &cut.clips[index];
+    Ok(json!({
+        "project_id": project,
+        "shot_id": selected,
+        "track": "picture",
+        "fps": 24,
+        "revision": revision(scope, cut),
+        "selected": adjacent_clip(clip),
+        "source_seconds_half_open": [clip.source_start, clip.source_start + clip.duration],
+        "dialogue_instruction": clip.description.chars().take(2000).collect::<String>(),
+        "previous": index.checked_sub(1).map(|i| adjacent_clip(&cut.clips[i])),
+        "next": cut.clips.get(index + 1).map(adjacent_clip),
+    }))
+}
+
+impl App {
+    fn editor_scope(&self) -> String {
+        serde_json::to_string(&(
+            self.p().id.as_str(),
+            self.collection.as_str(),
+            &self.selected_scene,
+        ))
+        .unwrap_or_default()
+    }
+
+    pub(super) fn sequence_selection(&self) -> Result<Value, String> {
+        if self.page != Page::Sequencer {
+            return Err("Open Sequencer and select a clip first".into());
+        }
+        let selected = self
+            .sequence_editor
+            .clip
+            .as_deref()
+            .ok_or("Select a clip first")?;
+        let cut = sequence::Timeline::new(&self.visible_shots(), &self.p().assets);
+        selection(&self.p().id, &self.editor_scope(), &cut, selected)
+    }
+
+    pub(super) fn sequence_stage_dialogue(&mut self, params: &Value) -> Result<Value, String> {
+        let current = self.sequence_selection()?;
+        if ["project_id", "shot_id", "revision"]
+            .iter()
+            .any(|key| params[*key].as_str().is_none() || params[*key] != current[*key])
+        {
+            return Err("The selected clip or cut changed. Read timeline.selection again.".into());
+        }
+        if current["selected"]["take_asset_id"].is_null() {
+            return Err("Select a clip with a video take first".into());
+        }
+        let audio = params["audio_asset_id"]
+            .as_str()
+            .ok_or("audio_asset_id required")?;
+        if !self
+            .p()
+            .assets
+            .iter()
+            .any(|a| a.id == audio && a.kind == Kind::Audio)
+        {
+            return Err("Import the alternate as an audio asset in this project first".into());
+        }
+        let proposed = Dialogue {
+            project: self.p().id.clone(),
+            shot: current["shot_id"].as_str().unwrap().into(),
+            revision: current["revision"].as_str().unwrap().into(),
+            audio: audio.into(),
+            render: None,
+        };
+        if !self.sequence_editor.dialogue.as_ref().is_some_and(|d| {
+            d.project == proposed.project
+                && d.shot == proposed.shot
+                && d.revision == proposed.revision
+                && d.audio == proposed.audio
+        }) {
+            self.sequence_editor.dialogue = Some(proposed);
+        }
+        Ok(
+            json!({"status":"staged_for_review","shot_id": current["shot_id"],"audio_asset_id":audio}),
+        )
+    }
+
+    fn seek_sequence(&mut self, seconds: f64) {
+        self.playhead = seconds;
+        self.sequence_seek = true;
+    }
+
+    fn edit_cut(&mut self, change: impl FnOnce(&mut Project)) -> bool {
+        let before = self.p().clone();
+        change(self.pm());
+        if let Err(error) = self.p().validate() {
+            *self.pm() = before;
+            self.notice = error.to_string();
+            return false;
+        }
+        if self.save() {
+            self.undo.push(before);
+            if self.undo.len() > 50 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+            self.sequence_editor.trim = None;
+            self.play = false;
+            self.preview.pause();
+            self.sequence_seek = true;
+            true
+        } else {
+            *self.pm() = before;
+            false
+        }
+    }
+
+    fn render_record(&mut self, export: &str) -> Option<Value> {
+        self.control_generation("timeline.status", json!({"export_id":export}))
+            .ok()
+            .filter(|record| record["project"].as_str() == Some(&self.p().id))
+    }
+
+    pub(super) fn sequencer(&mut self, ui: &mut egui::Ui, dt: f64) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Sequencer");
+            if ui.small_button("Back to shots").clicked() {
+                self.page = Page::Storyboard;
+                self.play = false;
+                self.preview.pause();
+            }
+            self.collection_picker(ui);
+            let scene = self
+                .selected_scene
+                .as_deref()
+                .map(|id| self.p().scene_title(id))
+                .unwrap_or("All scenes")
+                .to_string();
+            egui::ComboBox::from_id_salt("sequence_scene")
+                .width(170.)
+                .truncate()
+                .selected_text(scene)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.selected_scene, None, "All scenes");
+                    for scene in self.visible_scenes() {
+                        ui.selectable_value(&mut self.selected_scene, Some(scene.id), scene.title);
+                    }
+                });
+        });
+
+        let scope = self.editor_scope();
+        if scope != self.sequence_scope {
+            self.sequence_scope = scope.clone();
+            self.sequence_editor = Editor::default();
+            self.play = false;
+            self.seek_sequence(0.);
+            self.preview.pause();
+        }
+        let cut = sequence::Timeline::new(&self.visible_shots(), &self.p().assets);
+        if cut.clips.is_empty() {
+            ui.label("Add a shot in Storyboard to start the cut.");
+            return;
+        }
+        self.playhead = self.playhead.clamp(0., cut.duration);
+        if self
+            .sequence_editor
+            .clip
+            .as_ref()
+            .is_none_or(|id| !cut.clips.iter().any(|c| &c.shot_id == id))
+        {
+            let clip = self
+                .selected_shot
+                .as_ref()
+                .and_then(|id| cut.clips.iter().find(|c| &c.shot_id == id))
+                .unwrap_or_else(|| cut.at(self.playhead).unwrap().0);
+            self.seek_sequence(clip.start);
+            self.sequence_editor.clip = Some(clip.shot_id.clone());
+        }
+        // The viewer stays in place while the timeline and editing tools scroll.
+        self.sequence_viewer(ui, dt, &cut);
+        egui::ScrollArea::vertical()
+            .id_salt("sequencer_workspace")
+            .show(ui, |ui| {
+                self.sequence_strip(ui, &cut);
+                let index = cut
+                    .clips
+                    .iter()
+                    .position(|c| Some(&c.shot_id) == self.sequence_editor.clip.as_ref())
+                    .unwrap();
+                let clip = &cut.clips[index];
+                self.sequence_clip_tools(ui, &scope, &cut, index);
+                self.sequence_dialogue_tools(ui, &scope, &cut, clip);
+                self.sequence_export_tools(ui);
+            });
+    }
+
+    fn sequence_viewer(&mut self, ui: &mut egui::Ui, dt: f64, cut: &sequence::Timeline) {
+        egui::Frame::new()
+            .fill(Color32::from_gray(19))
+            .corner_radius(9)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let bounds = Vec2::new(
+                    ui.available_width(),
+                    (ui.ctx().screen_rect().height() * 0.42).clamp(100., 410.),
+                );
+                if let Some(path) = self.sequence_editor.movie.clone() {
+                    if ui.small_button("Back to live cut").clicked() {
+                        self.sequence_editor.movie = None;
+                        self.preview.pause();
+                        self.sequence_seek = true;
+                        return;
+                    }
+                    ui.vertical_centered(|ui| self.preview.show(ui, &path, bounds));
+                    return;
+                }
+                if let Some((clip, offset)) = cut.at(self.playhead) {
+                    ui.vertical_centered(|ui| {
+                        if let Some(asset) = &clip.video {
+                            let seek = std::mem::take(&mut self.sequence_seek);
+                            let state = self.preview.show_controlled(
+                                ui,
+                                &asset.path,
+                                bounds,
+                                preview::PlaybackControl {
+                                    segment: &clip.shot_id,
+                                    position: clip.source_start + offset,
+                                    playing: self.play,
+                                    seek,
+                                },
+                            );
+                            if state.error.is_some() {
+                                self.play = false;
+                            } else if self.play && !state.loading && !state.seeking && !seek {
+                                if let Some(index) =
+                                    cut.clips.iter().position(|c| c.shot_id == clip.shot_id)
+                                {
+                                    self.playhead =
+                                        cut.video_position(index, state.position, state.eof);
+                                }
+                            }
+                        } else {
+                            self.preview.pause();
+                            let width = bounds.x.min(bounds.y * 16. / 9.);
+                            let size = Vec2::new(width, width * 9. / 16.);
+                            if let Some(asset) = &clip.anchor {
+                                Self::preview(ui, asset, size);
+                            } else {
+                                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                                ui.painter().rect_filled(rect, 6., Color32::BLACK);
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "No media for this shot",
+                                    egui::FontId::proportional(14.),
+                                    Color32::LIGHT_GRAY,
+                                );
+                            }
+                            if self.play {
+                                self.playhead =
+                                    (self.playhead + dt.min(0.25)).min(clip.start + clip.duration);
+                            }
+                        }
+                        ui.weak(&clip.title);
+                    });
+                }
+                if self.playhead >= cut.duration {
+                    self.play = false;
+                    self.preview.pause();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(if self.play { "Pause" } else { "Play" })
+                        .clicked()
+                    {
+                        if self.playhead >= cut.duration {
+                            self.seek_sequence(0.);
+                        }
+                        self.play = !self.play;
+                    }
+                    if ui.small_button("Start").clicked() {
+                        self.seek_sequence(0.);
+                    }
+                    for (label, delta) in [("−1 frame", -1.), ("+1 frame", 1.)] {
+                        if ui.small_button(label).clicked() {
+                            self.play = false;
+                            self.seek_sequence(
+                                ((frame(self.playhead) as f64 + delta) / FPS)
+                                    .clamp(0., cut.duration),
+                            );
+                        }
+                    }
+                    ui.monospace(format!(
+                        "F{:05} / F{:05}  ·  24 fps",
+                        frame(self.playhead),
+                        frame(cut.duration)
+                    ));
+                });
+            });
+        if self.play {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
+    }
+
+    fn sequence_strip(&mut self, ui: &mut egui::Ui, cut: &sequence::Timeline) {
+        ui.separator();
+        ui.label("Picture");
+        let mut playhead = frame(self.playhead);
+        if ui
+            .add(egui::Slider::new(&mut playhead, 0..=frame(cut.duration)).text("Playhead frame"))
+            .changed()
+        {
+            self.seek_sequence(playhead as f64 / FPS);
+        }
+        let mut drop = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("editable_picture_strip")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for clip in &cut.clips {
+                        let selected = self.sequence_editor.clip.as_ref() == Some(&clip.shot_id);
+                        let name: String = clip.title.chars().take(38).collect();
+                        let tile = ui
+                            .add_sized(
+                                [(clip.duration as f32 * 30.).clamp(95., 1000.), 48.],
+                                egui::Button::new(format!(
+                                    "{:05}   {name}\n{:.2} s",
+                                    frame(clip.start),
+                                    clip.duration
+                                ))
+                                .selected(selected)
+                                .sense(egui::Sense::click_and_drag()),
+                            )
+                            .on_hover_text(format!("{} • Drag onto a clip to reorder", clip.title));
+                        tile.dnd_set_drag_payload((
+                            "storycraft:picture-cut",
+                            self.sequence_scope.clone(),
+                            clip.shot_id.clone(),
+                        ));
+                        if let Some(source) =
+                            tile.dnd_release_payload::<(&'static str, String, String)>()
+                        {
+                            if source.0 == "storycraft:picture-cut"
+                                && source.1 == self.sequence_scope
+                                && source.2 != clip.shot_id
+                                && cut.clips.iter().any(|c| c.shot_id == source.2)
+                            {
+                                drop = Some((source.2.clone(), clip.shot_id.clone()));
+                            }
+                        }
+                        if tile.clicked() {
+                            self.sequence_editor.clip = Some(clip.shot_id.clone());
+                            self.selected_shot = Some(clip.shot_id.clone());
+                            self.sequence_editor.trim = None;
+                            self.sequence_editor.movie = None;
+                            self.play = false;
+                            self.seek_sequence(clip.start);
+                        }
+                    }
+                });
+            });
+        if let Some((source, target)) = drop {
+            self.edit_cut(|p| {
+                let from = p.shots.iter().position(|s| s.id == source).unwrap();
+                let to = p.shots.iter().position(|s| s.id == target).unwrap();
+                let clip = p.shots.remove(from);
+                p.shots.insert(to, clip);
+            });
+        }
+    }
+
+    fn sequence_clip_tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        scope: &str,
+        cut: &sequence::Timeline,
+        index: usize,
+    ) {
+        let clip = &cut.clips[index];
+        let key = clip.shot_id.clone();
+        let shot = self.p().shots.iter().find(|s| s.id == key).unwrap().clone();
+        let mut move_to = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&clip.title);
+            for (label, neighbor) in [
+                ("Move earlier", index.checked_sub(1)),
+                (
+                    "Move later",
+                    (index + 1 < cut.clips.len()).then_some(index + 1),
+                ),
+            ] {
+                if ui
+                    .add_enabled(neighbor.is_some(), egui::Button::new(label))
+                    .clicked()
+                {
+                    move_to = neighbor.map(|n| cut.clips[n].shot_id.clone());
+                }
+            }
+        });
+        if let Some(neighbor) = move_to {
+            self.edit_cut(|p| {
+                let a = p.shots.iter().position(|s| s.id == key).unwrap();
+                let b = p.shots.iter().position(|s| s.id == neighbor).unwrap();
+                p.shots.swap(a, b);
+            });
+            return;
+        }
+        let Some(asset) = &clip.video else {
+            ui.weak("This shot has no selected video take to trim.");
+            return;
+        };
+        let stamp = format!("{}:{}", revision(scope, cut), key);
+        if self
+            .sequence_editor
+            .trim
+            .as_ref()
+            .is_none_or(|t| t.revision != stamp)
+        {
+            let (edit, limit) = source_edit(&shot, asset, clip);
+            self.sequence_editor.trim = Some(Trim {
+                revision: stamp,
+                edit,
+                limit,
+            });
+        }
+        let mut apply = false;
+        let mut split = false;
+        let trim = self.sequence_editor.trim.as_mut().unwrap();
+        let source_clock = trim.edit.fps_num as f64 / trim.edit.fps_den as f64;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Source frames ({source_clock:.2} fps)"));
+            ui.add(
+                egui::DragValue::new(&mut trim.edit.in_frame)
+                    .range(0..=trim.edit.out_frame - 1)
+                    .prefix("In "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut trim.edit.out_frame)
+                    .range(trim.edit.in_frame + 1..=trim.limit)
+                    .prefix("Out "),
+            );
+            apply = ui.button("Apply trim").clicked();
+            split = ui
+                .add_enabled(
+                    self.playhead > clip.start && self.playhead < clip.start + clip.duration,
+                    egui::Button::new("Split at playhead"),
+                )
+                .clicked();
+        });
+        let next = trim.edit.clone();
+        if apply {
+            self.edit_cut(|p| {
+                let shot = p.shots.iter_mut().find(|s| s.id == key).unwrap();
+                shot.duration = next.duration() as f32;
+                shot.edit = Some(next);
+            });
+            self.seek_sequence(clip.start);
+        } else if split {
+            let (current, _) = source_edit(&shot, asset, clip);
+            if let Some((left, right)) = split_take(&current, self.playhead - clip.start) {
+                self.edit_cut(|p| {
+                    let index = p.shots.iter().position(|s| s.id == key).unwrap();
+                    p.shots[index].duration = left.duration() as f32;
+                    p.shots[index].edit = Some(left);
+                    let mut tail = shot.clone();
+                    tail.id = id();
+                    tail.title = format!("{} (part 2)", tail.title);
+                    tail.duration = right.duration() as f32;
+                    tail.edit = Some(right);
+                    tail.continuity = None;
+                    p.shots.insert(index + 1, tail);
+                });
+            }
+        }
+    }
+
+    fn sequence_dialogue_tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        scope: &str,
+        cut: &sequence::Timeline,
+        clip: &sequence::Clip,
+    ) {
+        ui.separator();
+        ui.label("Dialogue alternate");
+        let choices: Vec<_> = self
+            .p()
+            .assets
+            .iter()
+            .filter(|a| a.kind == Kind::Audio)
+            .map(|a| (a.id.clone(), a.name.clone()))
+            .collect();
+        let retained = self
+            .sequence_editor
+            .dialogue
+            .clone()
+            .filter(|d| d.project == self.p().id && d.shot == clip.shot_id);
+        let stamp = revision(scope, cut);
+        let live = retained.clone().filter(|d| d.revision == stamp);
+        if retained.is_some() && live.is_none() {
+            ui.weak("The cut changed. Reselect the audio to start a new audition.");
+        }
+        if clip.video.is_none() {
+            ui.weak("Select a video take before adding a dialogue alternate.");
+            return;
+        }
+        let mut picked = live.as_ref().map(|d| d.audio.clone());
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("sequence_dialogue_audio")
+                .width(240.)
+                .truncate()
+                .selected_text(
+                    picked
+                        .as_ref()
+                        .and_then(|id| choices.iter().find(|(a, _)| a == id))
+                        .map(|(_, title)| title.as_str())
+                        .unwrap_or("Choose imported audio"),
+                )
+                .show_ui(ui, |ui| {
+                    for (audio, title) in &choices {
+                        ui.selectable_value(&mut picked, Some(audio.clone()), title);
+                    }
+                });
+            if ui
+                .add_enabled(self.file_task.is_none(), egui::Button::new("Import media"))
+                .clicked()
+            {
+                self.import();
+            }
+            if ui.small_button("Copy agent context").clicked() {
+                if let Ok(context) = self.sequence_selection() {
+                    ui.ctx()
+                        .copy_text(serde_json::to_string_pretty(&context).unwrap_or_default());
+                }
+            }
+        });
+        if let Some(picked) = picked
+            .as_ref()
+            .filter(|a| live.as_ref().map(|d| &d.audio) != Some(*a))
+        {
+            let selected = json!({"project_id":self.p().id, "shot_id":clip.shot_id, "revision":stamp, "audio_asset_id":picked});
+            if let Err(error) = self.sequence_stage_dialogue(&selected) {
+                self.notice = error;
+            }
+        }
+        let Some(candidate) =
+            self.sequence_editor.dialogue.clone().filter(|d| {
+                d.project == self.p().id && d.shot == clip.shot_id && d.revision == stamp
+            })
+        else {
+            ui.weak("The agent can stage imported audio here. The original take stays untouched until you accept.");
+            return;
+        };
+        if let Some(render) = &candidate.render {
+            if let Some(record) = self.render_record(render) {
+                match record["status"].as_str() {
+                    Some("completed") => {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Audition in viewer").clicked() {
+                                self.sequence_editor.movie =
+                                    record["result"]["output"].as_str().map(str::to_owned);
+                                self.play = false;
+                                self.preview.pause();
+                            }
+                            if ui.button("Accept as new take").clicked() {
+                                let Some(asset_id) = record["result"]["asset_id"].as_str() else {
+                                    return;
+                                };
+                                if !self
+                                    .p()
+                                    .assets
+                                    .iter()
+                                    .any(|a| a.id == asset_id && a.kind == Kind::Video)
+                                {
+                                    return;
+                                }
+                                let key = clip.shot_id.clone();
+                                let frames = frame(clip.duration).max(1);
+                                let old = clip.video.as_ref().unwrap().id.clone();
+                                if self.edit_cut(|project| {
+                                    project.remember_shot_outputs(&key);
+                                    let s = project.shots.iter_mut().find(|s| s.id == key).unwrap();
+                                    if !s.output_assets.contains(&old) {
+                                        s.output_assets.push(old);
+                                    }
+                                    s.video_asset = Some(asset_id.to_owned());
+                                    s.edit = Some(continuity::ShotEdit {
+                                        asset_id: asset_id.to_owned(),
+                                        in_frame: 0,
+                                        out_frame: frames,
+                                        fps_num: 24,
+                                        fps_den: 1,
+                                    });
+                                }) {
+                                    self.sequence_editor.dialogue = None;
+                                    self.sequence_editor.movie = None;
+                                    self.seek_sequence(clip.start);
+                                }
+                            }
+                        });
+                    }
+                    Some("failed") => {
+                        ui.label(record["error"].as_str().unwrap_or("Audition failed"));
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Preparing synced audition…");
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        if ui.button("Render dialogue audition").clicked() {
+            let args = json!({"project_id": self.p().id, "operation_id": id()});
+            match self.control_export_with_dialogue(args, Some((&candidate.shot, &candidate.audio)))
+            {
+                Ok(record) => {
+                    if let Some(slot) = self.sequence_editor.dialogue.as_mut() {
+                        slot.render = record["id"].as_str().map(str::to_owned);
+                    }
+                }
+                Err(error) => self.notice = error,
+            }
+        }
+        ui.weak("The audition replaces this clip’s original audio; the audio file stays in the library.");
+    }
+
+    fn sequence_export_tools(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let prior = self
+                .sequence_editor
+                .export
+                .clone()
+                .and_then(|export| self.render_record(&export));
+            let exporting = prior.as_ref().is_some_and(|r| r["status"] == "exporting");
+            if ui
+                .add_enabled(!exporting, egui::Button::new("Export MP4"))
+                .clicked()
+            {
+                let mut params = json!({"project_id":self.p().id,"operation_id":id()});
+                if let Some(scene) = &self.selected_scene {
+                    params["scene_id"] = json!(scene);
+                } else if !self.collection.is_empty() {
+                    params["collection"] = json!(self.collection);
+                } else {
+                    params["all_scenes"] = json!(true);
+                }
+                match self.control_export(params) {
+                    Ok(record) => {
+                        self.sequence_editor.export = record["id"].as_str().map(str::to_owned)
+                    }
+                    Err(error) => self.notice = error,
+                }
+            }
+            if let Some(record) = prior {
+                match record["status"].as_str() {
+                    Some("completed") => {
+                        if ui.button("Play exported cut").clicked() {
+                            self.sequence_editor.movie =
+                                record["result"]["output"].as_str().map(str::to_owned);
+                            self.play = false;
+                            self.preview.pause();
+                        }
+                        if ui.button("Save MP4 as…").clicked() {
+                            if let Some(asset) = record["result"]["asset_id"]
+                                .as_str()
+                                .and_then(|id| self.p().assets.iter().find(|a| a.id == id))
+                                .cloned()
+                            {
+                                self.export_original(&asset);
+                            }
+                        }
+                    }
+                    Some("failed") => {
+                        ui.label(record["error"].as_str().unwrap_or("Export failed"));
+                    }
+                    _ => {
+                        ui.spinner();
+                        ui.label("Exporting…");
+                    }
+                }
+            }
+            if ui.small_button("Export edit list (JSON)").clicked() {
+                self.export_edit_list();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Vec<Shot>, Vec<Asset>) {
+        let asset = Asset {
+            id: "take".into(),
+            kind: Kind::Video,
+            ..Default::default()
+        };
+        let shots = ["first", "second", "third"]
+            .into_iter()
+            .map(|id| Shot {
+                id: id.into(),
+                title: id.into(),
+                duration: 2.,
+                video_asset: Some(asset.id.clone()),
+                ..Default::default()
+            })
+            .collect();
+        (shots, vec![asset])
+    }
+
+    #[test]
+    fn selected_clip_context_reads_adjacent_shots_and_detects_a_reorder_or_trim() {
+        let (mut shots, assets) = fixture();
+        let first_cut = sequence::Timeline::new(&shots, &assets);
+        let prior = selection("project", "cut", &first_cut, "second").unwrap();
+        assert_eq!(
+            prior["selected"]["timeline_frames_half_open"],
+            json!([48, 96])
+        );
+        assert_eq!(prior["previous"]["shot_id"], "first");
+        assert_eq!(prior["next"]["shot_id"], "third");
+        shots.swap(0, 1);
+        let revised = sequence::Timeline::new(&shots, &assets);
+        assert_ne!(
+            prior["revision"],
+            selection("project", "cut", &revised, "second").unwrap()["revision"]
+        );
+        let (edit, _) = source_edit(&shots[0], &assets[0], &revised.clips[0]);
+        let (before, after) = split_take(&edit, 0.75).unwrap();
+        assert_eq!(
+            (
+                before.in_frame,
+                before.out_frame,
+                after.in_frame,
+                after.out_frame
+            ),
+            (0, 18, 18, 48)
+        );
+        assert_eq!(before.asset_id, after.asset_id);
+        assert!(split_take(&edit, 0.).is_none());
+        assert!(split_take(&edit, 2.).is_none());
+        shots[0].edit = Some(before);
+        let shortened = sequence::Timeline::new(&shots, &assets);
+        assert_ne!(revision("cut", &revised), revision("cut", &shortened));
+    }
+}

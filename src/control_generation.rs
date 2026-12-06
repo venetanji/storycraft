@@ -945,7 +945,15 @@ impl App {
         batch.error = Some(error);
         let _ = self.control_generations.save(&self.root);
     }
-    fn control_export(&mut self, params: Value) -> Result<Value, String> {
+    pub(super) fn control_export(&mut self, params: Value) -> Result<Value, String> {
+        self.control_export_with_dialogue(params, None)
+    }
+
+    pub(super) fn control_export_with_dialogue(
+        &mut self,
+        params: Value,
+        audition: Option<(&str, &str)>,
+    ) -> Result<Value, String> {
         let operation = params["operation_id"]
             .as_str()
             .ok_or("operation_id required")?;
@@ -967,7 +975,7 @@ impl App {
             .iter()
             .find(|p| p.id == project_id)
             .ok_or("Project not found")?;
-        if params["scene_id"].as_str().is_none() && params["collection"].as_str().is_none() {
+        if audition.is_none() && params["all_scenes"] != true && params["scene_id"].as_str().is_none() && params["collection"].as_str().is_none() {
             return Err("scene_id or collection required".into());
         }
         let scenes: HashSet<_> = project
@@ -984,9 +992,16 @@ impl App {
         let shots: Vec<_> = project
             .shots
             .iter()
-            .filter(|s| scenes.contains(s.scene.as_str()))
+            .filter(|s| match audition {
+                Some((shot, _)) => s.id == shot,
+                None => params["all_scenes"] == true || scenes.contains(s.scene.as_str()),
+            })
             .cloned()
             .collect();
+        let alternate = audition.map(|(_, audio)| {
+            project.assets.iter().find(|a| a.id == audio && a.kind == Kind::Audio)
+                .ok_or("Dialogue alternate is not an imported audio asset")
+        }).transpose()?;
         if shots.is_empty() {
             return Err("No shots selected".into());
         }
@@ -997,7 +1012,12 @@ impl App {
                 .video
                 .or(clip.anchor)
                 .ok_or_else(|| format!("{} has no rendered output", clip.title))?;
-            clips.push(json!({"shot_id":clip.shot_id,"title":clip.title,"path":media.path,"kind":media.kind,"source_start":clip.source_start,"duration":clip.duration}));
+            if alternate.is_some() && media.kind != Kind::Video {
+                return Err("Dialogue auditions require a selected video take".into());
+            }
+            clips.push(json!({"shot_id":clip.shot_id,"title":clip.title,"path":media.path,"kind":media.kind,"source_start":clip.source_start,"duration":clip.duration,
+                "local_export": media.origin == "storycraft:timeline-export",
+                "dialogue_path": alternate.map(|a| &a.path)}));
         }
         let export_id = id();
         let output = self
