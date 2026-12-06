@@ -45,6 +45,12 @@ existing projects and refuses duplicate IDs. Start the app after a CLI import. K
 native owner per workspace. A default fresh workspace is local to the current host;
 no Prometheus SQLite file is required or copied.
 
+On Omarchy, opening the installed desktop launcher again focuses the existing
+Storycraft window, including its workspace, without starting another owner or
+showing an already-running alert. A fresh launch builds the latest local source.
+If you pass document-command arguments while an owner is running, the launcher
+returns an error directing you to MCP instead of pretending the command ran.
+
 ## Provider and login
 
 Settings selects BFL Studio or Easel. Current replication uses **BFL Studio** with the

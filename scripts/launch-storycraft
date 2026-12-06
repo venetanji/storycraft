@@ -10,8 +10,21 @@ log_file="$state_dir/launcher.log"
 # Keep one document owner; another process would overwrite the same SQLite document.
 exec 9>"${XDG_RUNTIME_DIR:-$state_dir}/storycraft.lock"
 if ! flock -n 9; then
+    if (($# > 0)); then
+        printf '%s\n' 'Storycraft is already running. Use its MCP connection for document commands.' >&2
+        exit 1
+    fi
+    if command -v hyprctl >/dev/null && command -v jq >/dev/null; then
+        window_address=$(hyprctl clients -j 2>/dev/null | jq -r '[.[] | select(.class == "storycraft" and .mapped == true)] | .[0].address // empty') || window_address=""
+        if [[ "$window_address" =~ ^0x[[:xdigit:]]+$ ]]; then
+            # Reuse Omarchy's exact-window focus dispatcher without starting another owner.
+            if hyprctl dispatch "hl.dsp.focus({ window = \"address:$window_address\" })" >/dev/null 2>&1; then
+                exit 0
+            fi
+        fi
+    fi
     notify-send --app-name=Storycraft Storycraft \
-        "Storycraft is already running. Close and reopen it to load source updates." || true
+        "Storycraft is already running, but its window could not be focused. Check your workspaces." || true
     exit 0
 fi
 
