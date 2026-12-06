@@ -36,7 +36,7 @@ Preserve all saved projects, jobs, variants, legacy receipts and outputs.
 - [x] Remove API Anything/browser runtime code/dependency and update the
   provider copy/docs. No cookie fallback, private token transfer, OAuth browser
   automation, or generation during migration qualification.
-- [ ] Run targeted regressions, Node/Rust checks and native isolated-owner
+- [x] Run targeted regressions, Node/Rust checks and native isolated-owner
   image/video import plus restart/replay proof. Independently review changes.
 - [ ] Publish reviewed source and give Thor isolated adoption instructions.
   Do not restart Thor, migrate its workspace or resume its paid generation.
@@ -63,3 +63,19 @@ control_generation/main/model files or live workspaces.
 - Record provider request/operation/output IDs, model and frozen input bindings
   alongside local media hashes. Never store signed URLs or raw tool responses.
 - UI goal remains paused; this work is the separately requested MCP migration.
+
+## Verification
+
+Reviewed code candidate: `81341373983fe5b60644316aff50115dca09cf0f`.
+261 Rust tests and 14 Node/SDK tests pass, along with formatting, all-target
+Clippy with warnings denied and a native build. Both recovery findings are
+resolved and independently reviewed. The final Omni compatibility delta also
+has an independent review with no actionable findings.
+
+Compiled native app plus official SDK qualification uses a fresh isolated
+workspace, simulated receipts and tiny synthetic files. It verifies 52 typed
+tools, concept/anchor images, direct-reference video, separate first-frame-only
+video, verified background attachment and real owner restart/import replay:
+four jobs/four assets, canonical Klaus nine scenes/17 shots/334 prompts unchanged.
+All owned QA processes exit. No paid provider call or production-data mutation
+is part of that qualification. Installed/frozen runtimes do not update implicitly.
