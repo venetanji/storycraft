@@ -889,7 +889,9 @@ fn project_mut<'a>(
 }
 fn query(workspace: &Workspace, method: &str, params: &Value) -> Option<Result<Value, String>> {
     Some(match method {
-        "ping" => Ok(json!({"application":"Storycraft","protocol":1,"document_owner":"live GUI"})),
+        "ping" => Ok(
+            json!({"application":"Storycraft","version":env!("CARGO_PKG_VERSION"),"protocol":1,"document_owner":"live GUI"}),
+        ),
         "workspace.get" => encode(json!({"workspace":workspace})),
         "projects.list" => Ok(
             json!({"projects":workspace.projects.iter().map(|p|json!({"project_id":p.id,"name":p.name,"scenes":p.scenes.len(),"shots":p.shots.len(),"concepts":p.nodes.iter().filter(|n|n.concept_kind.is_some()).count(),"assets":p.assets.len(),"jobs":p.jobs.len()})).collect::<Vec<_>>()}),

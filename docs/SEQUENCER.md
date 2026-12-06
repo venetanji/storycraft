@@ -9,6 +9,11 @@ scrubbing or playing into another shot does not silently change the editing targ
   **Split at playhead** makes two retained ranges on the original video, with no
   change to the media file. Without source probe metadata, trimming is limited to
   the known range rather than letting you extend into unknown frames.
+- Cut **Undo / Redo** restores edits without removing later generation receipts or
+  media. Undo refuses to delete a split tail that has since acquired edits or
+  provider work. Structural cut changes clear older Canvas Undo/Redo snapshots
+  because those snapshots contain the entire graph; current canvas content stays
+  intact. Nonstructural trims, reordering and take changes retain canvas history.
 - **Export MP4** runs the existing local assembler. Watch the resulting movie in
   the same viewer or save a copy. **Export edit list (JSON)** remains available.
   A shot without either a selected video or a still blocks movie export.
@@ -28,6 +33,12 @@ The audition is a local render, not a paid generation. The replacement audio
 asset remains in the media library. Accepting it makes a new combined take. An
 independent music/dialogue mixer, arbitrary regional replacements and a qualified
 regeneration provider are follow-up work, not implied by this control.
+
+Timeline placement uses the exporter's per-clip rounding to 24 fps while retaining
+exact source-frame ranges. Splitting a source at another frame rate can change
+the combined output length by one frame through independent rounding. Source
+ranges shorter than one output frame remain subject to the exporter's empty-range
+validation. Review these boundaries before final editorial acceptance.
 
 ## Agent placement contract
 

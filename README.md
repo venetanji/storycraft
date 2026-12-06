@@ -1,8 +1,9 @@
 # Storycraft
 
 Native Linux workspace for concept production, scenes/shots, explicit image references,
-video generation and in-app preview. This private source snapshot includes the completed
-Character Sheet/MCP/inspector integration and a small, documented portability delta.
+video generation and in-app preview. Release candidate `0.0.1-rc1` includes the Production
+workspace, timeline sequencer, Character Sheet/MCP integration and persistent Studio
+authentication recovery. See the [RC1 review guide](docs/RC1-REVIEW.md) for checks and limits.
 
 ## Install and start
 

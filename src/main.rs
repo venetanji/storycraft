@@ -403,6 +403,7 @@ impl App {
         }
     }
     fn reset_selection(&mut self) {
+        self.ui.shot_search.clear();
         self.design = Default::default();
         self.selected = None;
         self.selected_edge = None;

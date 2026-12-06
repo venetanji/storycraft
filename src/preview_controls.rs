@@ -39,7 +39,9 @@ struct Geometry {
 impl Geometry {
     fn new(rect: Rect) -> Self {
         let padding = (rect.width() * 0.03).clamp(4., 12.);
-        let button = 30_f32.min((rect.width() - padding * 2.) / 5.);
+        let compact = rect.width() < 220.;
+        let button =
+            (if compact { 22_f32 } else { 30_f32 }).min((rect.width() - padding * 2.) / 5.);
         let bottom = rect.bottom() - 5.;
         let play = Rect::from_min_size(
             Pos2::new(rect.left() + padding, bottom - button),
@@ -52,21 +54,38 @@ impl Geometry {
         );
         Self {
             scrim: Rect::from_min_max(
-                Pos2::new(rect.left(), (bottom - button - 32.).max(rect.top())),
+                Pos2::new(
+                    rect.left(),
+                    (bottom - button - if compact { 48. } else { 32. }).max(rect.top()),
+                ),
                 rect.max,
             ),
             seek: Rect::from_min_max(
-                Pos2::new(play.left(), bottom - button - 23.),
-                Pos2::new(mute.right(), bottom - button - 3.),
+                Pos2::new(
+                    play.left(),
+                    bottom - button - if compact { 39. } else { 23. },
+                ),
+                Pos2::new(
+                    mute.right(),
+                    bottom - button - if compact { 19. } else { 3. },
+                ),
             )
             .intersect(rect),
             play,
             restart,
             mute,
-            clock: Rect::from_min_max(
-                Pos2::new(restart.right() + 8., play.top()),
-                Pos2::new(mute.left() - 6., play.bottom()),
-            ),
+            clock: if compact {
+                // Small portrait/square viewers need a separate clock row.
+                Rect::from_min_max(
+                    Pos2::new(play.left(), play.top() - 16.),
+                    Pos2::new(mute.right(), play.top() - 2.),
+                )
+            } else {
+                Rect::from_min_max(
+                    Pos2::new(restart.right() + 8., play.top()),
+                    Pos2::new(mute.left() - 6., play.bottom()),
+                )
+            },
         }
     }
 }
@@ -171,7 +190,13 @@ impl Overlay {
                 clock(transport.position),
                 clock(transport.duration)
             );
-            let font = egui::FontId::monospace(if rect.width() < 280. { 11. } else { 12. });
+            let font = egui::FontId::monospace(if rect.width() < 220. {
+                10.
+            } else if rect.width() < 280. {
+                11.
+            } else {
+                12.
+            });
             overlay
                 .painter()
                 .with_clip_rect(geometry.clock.intersect(rect))
@@ -524,6 +549,28 @@ mod tests {
             }])
             .0
         }
+    }
+
+    #[test]
+    fn narrow_square_preview_keeps_the_complete_clock_readable() {
+        let mut fixture = Fixture::new();
+        fixture.size = Vec2::splat(155.);
+        let (_, output) = fixture.frame(vec![]);
+        let clock = Geometry::new(fixture.rect).clock;
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "0:04 / 3:00" => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("elapsed and total time must be drawn");
+        assert!(
+            clock.contains_rect(text),
+            "clock {text:?} is clipped by {clock:?}"
+        );
     }
 
     #[test]

@@ -1,0 +1,42 @@
+name: Offline validation
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: Node and MCP tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm test
+
+  native:
+    name: Native Rust tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      STORYCRAFT_OFFLINE_QA: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Linux build and media dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libmpv-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev ffmpeg
+      - run: cargo +stable test --locked

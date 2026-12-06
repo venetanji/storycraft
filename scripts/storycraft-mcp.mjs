@@ -112,7 +112,7 @@ export async function startMcp(socketPath = defaultSocket()) {
   const sdk = mcpSdkDirectory();
   const load = relative => import(pathToFileURL(join(sdk, relative)).href);
   const [{ Server }, { StdioServerTransport }, { ListToolsRequestSchema, CallToolRequestSchema }] = await Promise.all([load('server/index.js'), load('server/stdio.js'), load('types.js')]);
-  const server = new Server({ name: 'storycraft', version: '0.1.0' }, { capabilities: { tools: {} } });
+  const server = new Server({ name: 'storycraft', version: '0.0.1-rc1' }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, async request => {
     try {
