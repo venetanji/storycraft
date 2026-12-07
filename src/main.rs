@@ -1366,103 +1366,87 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        use interface::settings_section;
-        settings_section(
-            ui,
-            "Project",
-            "Name, notes and project files.",
-            false,
-            |ui| {
-                ui.label("Project name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.pm().name)
-                        .margin(egui::Margin::symmetric(9, 7))
-                        .desired_width(f32::INFINITY),
-                );
-                ui.label("Production notes");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.pm().notes)
-                        .margin(egui::Margin::symmetric(9, 7))
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_enabled_ui(self.file_task.is_none(), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Import project JSON").clicked() {
-                            self.import_project();
-                        }
-                        if ui.button("Export project JSON").clicked() {
-                            self.export_project();
-                        }
-                    });
-                });
-            },
-        );
-        let jump = std::mem::take(&mut self.ui.jump_to_agent);
-        settings_section(
-            ui,
-            "Agent",
-            "Choose how to discuss shots and their references.",
-            jump,
-            |ui| self.agent_settings(ui),
-        );
-        settings_section(
-            ui,
-            "Generation",
-            "Image and video provider. Separate from shot chat.",
-            false,
-            |ui| self.generation_settings(ui),
-        );
-        settings_section(
-            ui,
-            "Desktop",
-            "Display preferences and workspace location.",
-            false,
-            |ui| {
-                if ui
-                    .checkbox(&mut self.ui.reduce_motion, "Reduce motion")
-                    .changed()
-                {
-                    if self
-                        .store
-                        .set_reduced_motion(self.ui.reduce_motion)
-                        .is_err()
-                    {
-                        self.notice = "Could not save the motion preference.".into();
-                    }
-                }
+        use interface::{form_input, input_label, settings_section, INPUT_INSET};
+        settings_section(ui, "Project", "Name and project exchange", |ui| {
+            let label = input_label(ui, "Project name");
+            ui.add(form_input(&mut self.pm().name))
+                .labelled_by(label.id);
+            ui.add_space(5.);
+            let label = input_label(ui, "Production notes");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.pm().notes)
+                    .margin(INPUT_INSET)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(label.id);
+            ui.add_space(4.);
+            ui.add_enabled_ui(self.file_task.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Local workspace");
-                    if ui.button("Copy folder path").clicked() {
-                        ui.ctx().copy_text(self.root.display().to_string());
-                        self.notice = "Workspace folder path copied.".into();
+                    if ui.button("Import project JSON").clicked() {
+                        self.import_project();
+                    }
+                    if ui.button("Export project JSON").clicked() {
+                        self.export_project();
                     }
                 });
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(self.root.display().to_string())
-                            .small()
-                            .weak(),
-                    )
-                    .wrap(),
-                );
-            },
-        );
+            });
+        });
+        settings_section(ui, "Generation", "Where generation runs", |ui| {
+            self.generation_settings(ui)
+        });
+        settings_section(ui, "Local data", "Workspace storage and display", |ui| {
+            if ui
+                .checkbox(&mut self.ui.reduce_motion, "Reduce motion")
+                .changed()
+            {
+                if self
+                    .store
+                    .set_reduced_motion(self.ui.reduce_motion)
+                    .is_err()
+                {
+                    self.notice = "Could not save the motion preference.".into();
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Local workspace");
+                if ui.button("Copy folder path").clicked() {
+                    ui.ctx().copy_text(self.root.display().to_string());
+                    self.notice = "Workspace folder path copied.".into();
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(self.root.display().to_string())
+                        .small()
+                        .weak(),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(24.);
+        if ui.button("Back to workspace").clicked() {
+            self.ui.settings_open = false;
+        }
+        ui.add_space(18.);
     }
 
     fn generation_settings(&mut self, ui: &mut egui::Ui) {
         let previous = self.w.backend;
-        ui.label("Generation backend");
+        interface::input_label(ui, "Generation backend");
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 42.;
+            egui::ComboBox::from_id_salt("backend")
+                .width(ui.available_width())
+                .selected_text(self.w.backend.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.w.backend, Backend::BflStudio, "BFL Studio MCP");
+                    ui.selectable_value(&mut self.w.backend, Backend::Easel, "Easel");
+                });
+        });
         if cfg!(windows) {
-            ui.label(platform::WINDOWS_STUDIO);
+            ui.small(platform::WINDOWS_STUDIO);
         }
-        egui::ComboBox::from_id_salt("backend")
-            .width(ui.available_width())
-            .selected_text(self.w.backend.label())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.w.backend, Backend::BflStudio, "BFL Studio MCP");
-                ui.selectable_value(&mut self.w.backend, Backend::Easel, "Easel");
-            });
         if previous != self.w.backend {
             self.models.clear();
             self.model = self.w.backend.default_model(&self.kind).into();
@@ -1478,14 +1462,15 @@ impl App {
             );
             ui.label("Generate queues a frozen request. A connected agent must process it; Storycraft does not start an unattended agent worker.");
         } else {
-            ui.label("Easel base URL");
-            ui.text_edit_singleline(&mut self.w.easel);
-            ui.label("Bearer token (memory only; optionally EASEL_API_KEY)");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.token)
-                    .password(true)
-                    .desired_width(420.),
-            );
+            ui.add_space(5.);
+            let label = interface::input_label(ui, "Easel server URL");
+            ui.add(interface::form_input(&mut self.w.easel))
+                .labelled_by(label.id);
+            ui.add_space(5.);
+            let label = interface::input_label(ui, "Bearer token · this session only");
+            ui.add(interface::form_input(&mut self.token).password(true))
+                .labelled_by(label.id);
+            ui.small("You can also set EASEL_API_KEY before launching Storycraft.");
         }
         if ui
             .button(if self.w.backend == Backend::BflStudio {

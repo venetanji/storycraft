@@ -76,11 +76,9 @@ impl App {
             self.close_regen();
             return;
         };
-        let width = ctx.available_rect().width();
-        let narrow = ctx.screen_rect().width() < 900.;
         egui::SidePanel::right("regenerate_draft")
-            .exact_width(if narrow { width } else { width.min(400.) })
-            .frame(interface::drawer_frame())
+            .exact_width(interface::drawer_width(ctx))
+            .frame(interface::drawer_frame(ctx))
             .show(ctx, |ui| {
                 let opened = *self.ui.drawer_opened.get_or_insert_with(|| ui.input(|i| i.time));
                 interface::drawer_reveal(ui, Some(opened), self.ui.reduce_motion);
@@ -94,12 +92,19 @@ impl App {
                 ui.separator();
                 let pending = self.preparing.is_some();
                 let mut valid = false;
+                let footer = if ui.available_width() < 420. { 123. } else { 106. }
+                    + if self.notice.is_empty() { 0. } else { 26. };
                 egui::ScrollArea::vertical()
-                    .max_height((ui.available_height() - 84.).max(48.))
+                    .auto_shrink([true, false])
+                    .max_height((ui.available_height() - footer).max(48.))
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!pending, |ui| {
-                            ui.strong("Prompt");
-                            ui.small("Type @ to choose a concept and its image.");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong("Prompt");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.small("@ Mention a concept");
+                                });
+                            });
                             let mut text = std::mem::take(&mut self.prompt);
                             self.concept_prompt_editor(
                                 ui,
@@ -123,7 +128,8 @@ impl App {
                                 }
                                 Ok(input) => {
                                     valid = !self.prompt.trim().is_empty();
-                                    ui.strong("Inputs");
+                                    ui.add_space(16.);
+                                    ui.strong("Appearance references");
                                     for r in input
                                         .first_frame
                                         .iter()

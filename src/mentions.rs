@@ -206,6 +206,8 @@ fn highlighted_prompt_editor(
     };
     egui::TextEdit::multiline(text)
         .id(editor_id)
+        .margin(crate::interface::PROMPT_INSET)
+        .min_size(Vec2::new(0., 155.))
         .desired_width(f32::INFINITY)
         .desired_rows(7)
         .hint_text("Describe the shot. Type @ to attach a concept image...")

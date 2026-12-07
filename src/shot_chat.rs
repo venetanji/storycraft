@@ -496,31 +496,35 @@ fn envelope(question: &str, context: &Value, c: &Conversation, route: Option<&st
 }
 impl App {
     pub(super) fn agent_settings(&mut self, ui: &mut egui::Ui) {
-        ui.add_enabled_ui(
-            self.chat.active.is_none() && self.chat.login.is_none(),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(self.chat.mode == Mode::Codex, "Codex chat")
-                        .clicked()
-                    {
-                        self.chat.set_mode(&self.store, Mode::Codex);
-                    }
-                    if ui
-                        .selectable_label(self.chat.mode == Mode::Responses, "Responses API")
-                        .clicked()
-                    {
-                        self.chat.set_mode(&self.store, Mode::Responses);
-                    }
-                    if ui
-                        .selectable_label(self.chat.mode == Mode::External, "External MCP")
-                        .clicked()
-                    {
-                        self.chat.set_mode(&self.store, Mode::External);
-                    }
-                });
-            },
-        );
+        interface::settings_section(ui, "Controller", "", |ui| {
+            ui.add_enabled_ui(
+                self.chat.active.is_none() && self.chat.login.is_none(),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, label) in [
+                            (Mode::Codex, "Codex chat"),
+                            (Mode::External, "External MCP"),
+                            (Mode::Responses, "Responses API"),
+                        ] {
+                            if ui
+                                .add(
+                                    egui::Button::new(label)
+                                        .min_size(Vec2::new(112., 36.))
+                                        .selected(self.chat.mode == mode),
+                                )
+                                .clicked()
+                            {
+                                self.chat.set_mode(&self.store, mode);
+                            }
+                        }
+                    });
+                },
+            );
+        });
+        interface::settings_section(ui, "Connection", "", |ui| self.agent_connection(ui));
+    }
+
+    fn agent_connection(&mut self, ui: &mut egui::Ui) {
         if self.chat.mode == Mode::Responses {
             self.responses_settings(ui);
             return;
@@ -536,7 +540,9 @@ impl App {
             });
             return;
         }
-        ui.small("Uses your installed Codex CLI and a separate ChatGPT sign-in for Storycraft. Read-only text discussion; no shell, media, or workspace tools.");
+        ui.strong("Codex CLI");
+        ui.label("Uses your installed Codex CLI and a separate ChatGPT sign-in for Storycraft. Text only; no tools or workspace access.");
+        ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
             ui.label(match self.chat.ready {
                 Ready::Disconnected => "Not connected",
@@ -548,7 +554,7 @@ impl App {
                 && self.chat.login.is_none()
                 && self.chat.ready != Ready::Checking
             {
-                if ui.small_button("Check account").clicked() {
+                if ui.button("Check account").clicked() {
                     self.chat.notice = "";
                     self.chat.ready = Ready::Checking;
                     self.chat.action(Action::Check);
@@ -560,7 +566,7 @@ impl App {
                     self.chat.ready = Ready::Checking;
                     self.chat.action(Action::SignIn);
                 }
-                if self.chat.ready == Ready::SignedIn && ui.small_button("Sign out").clicked() {
+                if self.chat.ready == Ready::SignedIn && ui.button("Sign out").clicked() {
                     self.chat.notice = "";
                     self.chat.ready = Ready::Checking;
                     self.chat.action(Action::SignOut);
@@ -581,22 +587,43 @@ impl App {
         }
     }
     fn responses_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label("Use a custom OpenAI-compatible endpoint for text chat. This is separate from Codex sign-in and media generation.");
-        ui.add_enabled_ui(self.chat.active.is_none(),|ui|{
-            ui.label("Responses endpoint");
-            ui.add(egui::TextEdit::singleline(&mut self.chat.response_settings.endpoint).hint_text("https://api.openai.com/v1/responses").desired_width(f32::INFINITY));
-            ui.label("Model ID");
-            ui.add(egui::TextEdit::singleline(&mut self.chat.response_settings.model).hint_text("Model ID from your provider").desired_width(f32::INFINITY));
-            if ui.button("Save connection settings").clicked(){self.chat.save_response_settings(&self.store);}
-            ui.add_space(6.);
-            ui.label("API key · optional for local endpoints");
-            ui.horizontal_wrapped(|ui|{
-                ui.add(egui::TextEdit::singleline(&mut self.chat.response_key).password(true).hint_text("Bearer key").desired_width(280.));
-                if ui.small_button("Clear key").clicked(){self.chat.response_key.clear();}
-            });
-            ui.small("The key stays in memory and is cleared if you change endpoints or quit. Enter a key only for a provider you trust.");
+        use crate::interface::{form_input, input_label};
+        ui.strong("OpenAI-compatible Responses endpoint");
+        ui.label("Use your provider’s full URL and model ID for shot chat. This won’t change the media provider.");
+        ui.add_space(7.);
+        ui.add_enabled_ui(self.chat.active.is_none(), |ui| {
+            let label = input_label(ui, "Responses endpoint");
+            ui.add(
+                form_input(&mut self.chat.response_settings.endpoint)
+                    .hint_text("https://api.openai.com/v1/responses"),
+            )
+            .labelled_by(label.id);
+            ui.add_space(5.);
+            let label = input_label(ui, "Model ID");
+            ui.add(
+                form_input(&mut self.chat.response_settings.model)
+                    .hint_text("Model ID from your provider"),
+            )
+            .labelled_by(label.id);
+            ui.add_space(5.);
+            if ui.button("Save connection settings").clicked() {
+                self.chat.save_response_settings(&self.store);
+            }
+            ui.add_space(10.);
+            let label = input_label(ui, "API key · optional for local endpoints");
+            ui.add(
+                form_input(&mut self.chat.response_key)
+                    .password(true)
+                    .hint_text("Bearer key"),
+            )
+            .labelled_by(label.id);
+            ui.small("The key stays in memory until you change endpoints or quit.");
+            if !self.chat.response_key.is_empty() && ui.button("Clear key").clicked() {
+                self.chat.response_key.clear();
+            }
         });
-        ui.small("Nothing is sent until you click Send. The selected provider receives the visible text snapshot and applies its own usage and data policies.");
+        ui.add_space(8.);
+        ui.small("Nothing is sent until you click Send. Your provider receives the previewed text and applies its own data and usage policies.");
         if !self.chat.notice.is_empty() {
             ui.small(self.chat.notice);
         }
@@ -672,8 +699,10 @@ impl App {
         });
         let active = self.chat.active.as_ref().filter(|a| a.pin == pin);
         let conversation = &self.chat.records[&pin];
+        let viewport_remaining = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.);
         egui::ScrollArea::vertical().id_salt(("shot-discussion",&pin)).stick_to_bottom(true)
-            .max_height((ui.available_height()-220.).max(45.)).show(ui,|ui|{
+            .auto_shrink([true, false])
+            .max_height((viewport_remaining - 220.).max(45.)).show(ui,|ui|{
                 if conversation.pairs.is_empty()&&active.is_none(){
                     ui.label("Discuss the prompt, continuity, or a story concept. Type @ to bring a concept into the conversation.");
                 }
@@ -823,6 +852,8 @@ impl App {
         };
         let mut out = egui::TextEdit::multiline(text)
             .id(editor)
+            .margin(interface::PROMPT_INSET)
+            .min_size(Vec2::new(0., 104.))
             .desired_rows(3)
             .desired_width(f32::INFINITY)
             .hint_text("Discuss this shot… @ to mention")

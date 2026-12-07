@@ -136,15 +136,10 @@ impl App {
             self.show_inspector = Some(false);
             return;
         }
-        let width = ctx.available_rect().width();
         let mut close = false;
         egui::SidePanel::right("story_context")
-            .exact_width(if ctx.screen_rect().width() < 900. {
-                width
-            } else {
-                width.min(400.)
-            })
-            .frame(interface::drawer_frame())
+            .exact_width(interface::drawer_width(ctx))
+            .frame(interface::drawer_frame(ctx))
             .show(ctx, |ui| {
                 interface::drawer_reveal(ui, self.ui.drawer_opened, self.ui.reduce_motion);
                 close = interface::drawer_title(

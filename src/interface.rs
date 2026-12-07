@@ -45,7 +45,7 @@ pub(super) struct UiState {
     pub shot_search: String,
     pub preview_output: Option<(String, String)>,
     pub drawer_opened: Option<f64>,
-    pub jump_to_agent: bool,
+    pub agent_settings_open: bool,
     pub reduce_motion: bool,
 }
 
@@ -350,10 +350,42 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> eg
     action_row(ui, Vec2::splat(32.), icon, label, None, selected, false)
 }
 
-pub(super) fn drawer_frame() -> egui::Frame {
+pub(super) const INPUT_INSET: egui::Margin = egui::Margin::symmetric(12, 9);
+pub(super) const PROMPT_INSET: egui::Margin = egui::Margin::symmetric(13, 12);
+
+pub(super) fn form_input<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text)
+        .margin(INPUT_INSET)
+        .min_size(Vec2::new(0., 42.))
+        .vertical_align(egui::Align::Center)
+        .desired_width(f32::INFINITY)
+}
+
+pub(super) fn input_label(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.label(RichText::new(label).size(13.).color(MUTED))
+}
+
+pub(super) fn drawer_width(ctx: &egui::Context) -> f32 {
+    let available = ctx.available_rect().width();
+    let window = ctx.screen_rect().width();
+    if window < 900. {
+        available
+    } else if window < 1280. {
+        available.min(380.)
+    } else {
+        available.min(444.)
+    }
+}
+
+pub(super) fn drawer_frame(ctx: &egui::Context) -> egui::Frame {
+    let inset = if ctx.screen_rect().width() >= 1280. {
+        26
+    } else {
+        18
+    };
     egui::Frame::new()
         .fill(PANEL)
-        .inner_margin(egui::Margin::symmetric(18, 12))
+        .inner_margin(egui::Margin::symmetric(inset, 18))
 }
 
 /// Reserve space immediately; reveal the drawer's contents without scaling the viewer
@@ -378,57 +410,58 @@ pub(super) fn drawer_title(ui: &mut egui::Ui, title: &str, close_label: &str) ->
     .inner
 }
 
-fn centered_settings(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
-    let width = ui.available_width().min(900.);
-    let gutter = (ui.available_width() - width) * 0.5;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        ui.add_space(gutter);
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 0.),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(width);
-                contents(ui);
-            },
-        );
-    });
+fn settings_measure(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width().min(1022.);
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 0.),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(width);
+            contents(ui);
+        },
+    );
 }
 
 pub(super) fn settings_section(
     ui: &mut egui::Ui,
     title: &str,
     description: &str,
-    jump: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.add_space(20.);
+    ui.add_space(23.);
     let heading = |ui: &mut egui::Ui| {
-        let label = ui.label(RichText::new(title).strong().size(17.));
-        if jump {
-            label.scroll_to_me(Some(egui::Align::Min));
+        ui.label(RichText::new(title).strong().size(18.));
+        if !description.is_empty() {
+            ui.label(RichText::new(description).size(13.).color(MUTED));
         }
-        ui.label(RichText::new(description).size(13.).color(MUTED));
     };
-    if ui.available_width() >= 665. {
+    if ui.available_width() >= 810. {
         ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 30.;
+            ui.spacing_mut().item_spacing.x = 42.;
             ui.allocate_ui_with_layout(
-                Vec2::new(182., 0.),
+                Vec2::new(240., 0.),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.set_width(182.);
+                    ui.set_width(240.);
                     heading(ui);
                 },
             );
-            ui.vertical(|ui| contents(ui));
+            ui.vertical(|ui| {
+                ui.set_max_width(590.);
+                ui.spacing_mut().item_spacing = Vec2::new(10., 6.);
+                contents(ui);
+            });
         });
     } else {
         heading(ui);
         ui.add_space(9.);
-        contents(ui);
+        ui.vertical(|ui| {
+            ui.set_max_width(590.);
+            ui.spacing_mut().item_spacing = Vec2::new(10., 6.);
+            contents(ui);
+        });
     }
-    ui.add_space(16.);
+    ui.add_space(19.);
     ui.separator();
 }
 
@@ -536,14 +569,16 @@ impl App {
                 self.ui.story.panel = None;
             }
             self.ui.settings_open = false;
-            self.ui.jump_to_agent = false;
+            self.ui.agent_settings_open = false;
             self.page = page;
         }
     }
 
     pub(super) fn open_agent_settings(&mut self) {
-        self.ui.settings_open = true;
-        self.ui.jump_to_agent = true;
+        if !self.ui.agent_settings_open {
+            self.ui.settings_open = true;
+            self.ui.agent_settings_open = true;
+        }
     }
 
     fn outline_open(&self, width: f32) -> bool {
@@ -695,9 +730,9 @@ impl App {
                     });
                 });
             });
-        let wide_rail = width >= 1020.;
+        let wide_rail = width >= 1060.;
         egui::SidePanel::left("navigation_rail")
-            .exact_width(if wide_rail { 140. } else { 45. })
+            .exact_width(if wide_rail { 170. } else { 45. })
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -744,7 +779,7 @@ impl App {
                     {
                         self.close_regen();
                         self.ui.settings_open = !self.ui.settings_open;
-                        self.ui.jump_to_agent = false;
+                        self.ui.agent_settings_open = false;
                     }
                 });
             });
@@ -797,7 +832,8 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.ui.shot_search)
                                     .desired_width(f32::INFINITY)
-                                    .margin(egui::Margin::symmetric(8, 5))
+                                    .margin(egui::Margin::symmetric(10, 6))
+                                    .min_size(Vec2::new(0., 32.))
                                     .hint_text("Find a scene or shot…"),
                             );
                             let query = self.ui.shot_search.trim().to_lowercase();
@@ -1547,41 +1583,53 @@ impl App {
         if !self.ui.settings_open {
             return;
         }
+        let inset = if ctx.screen_rect().width() >= 1100. {
+            46
+        } else {
+            20
+        };
+        let agent = self.ui.agent_settings_open;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(BACKGROUND)
-                    .inner_margin(egui::Margin::symmetric(20, 0)),
-            )
+            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(inset, 0)))
             .show(ctx, |ui| {
-                centered_settings(ui, |ui| {
-                    ui.add_space(20.);
-                    ui.horizontal(|ui| {
-                        if action_row(
-                            ui,
-                            Vec2::new(78., 34.),
-                            Icon::Back,
-                            "Back to workspace",
-                            Some("Back"),
-                            false,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.ui.settings_open = false;
-                        }
-                        ui.label(RichText::new("Settings").size(25.).strong());
-                    });
-                    ui.add_space(9.);
+                settings_measure(ui, |ui| {
+                    ui.add_space(if agent { 30. } else { 54. });
+                    if agent && action_row(ui, Vec2::new(106., 34.), Icon::Back, "Back to Settings",
+                        Some("Settings"), false, false).clicked() {
+                        self.ui.agent_settings_open = false;
+                    }
+                    if agent { ui.add_space(22.); }
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 40.),
+                        egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(if agent { "Agent" } else { "Settings" })
+                                .size(30.).strong());
+                            if !agent {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let full = ui.available_width() >= 146.;
+                                    if action_row(ui, Vec2::new(if full { 146. } else { 32. }, 36.), Icon::Agent,
+                                        "Agent settings", full.then_some("Agent settings"), false, true).clicked() {
+                                        self.open_agent_settings();
+                                    }
+                                });
+                            }
+                        });
+                    ui.label(RichText::new(if agent {
+                        "Choose where conversations happen. Media generation is configured separately."
+                    } else { "Project, generation and storage." }).size(14.).color(MUTED));
+                    ui.add_space(17.);
                     ui.separator();
                 });
-                egui::ScrollArea::vertical()
-                    .id_salt("workspace_settings")
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| centered_settings(ui, |ui| self.settings(ui)));
+                egui::ScrollArea::vertical().id_salt(("workspace_settings", agent)).auto_shrink([false; 2])
+                    .show(ui, |ui| settings_measure(ui, |ui| {
+                        if agent { self.agent_settings(ui); } else { self.settings(ui); }
+                    }));
             });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.ui.settings_open = false;
+            if agent {
+                self.ui.agent_settings_open = false;
+            } else {
+                self.ui.settings_open = false;
+            }
         }
     }
 
@@ -2837,6 +2885,36 @@ mod production_tests {
     }
 
     #[test]
+    fn settings_inputs_keep_the_design_inset_and_height_at_both_window_sizes() {
+        for width in [620., 1022.] {
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            let mut value = "https://api.example.org/v1/responses".to_string();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 480.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        settings_section(ui, "Connection", "", |ui| {
+                            let label = input_label(ui, "Endpoint");
+                            let field = form_input(&mut value).show(ui);
+                            let rect = field.response.rect + INPUT_INSET;
+                            assert!(rect.height() >= 42.);
+                            assert!((field.galley_pos.x - rect.left() - 12.).abs() < 1.);
+                            assert!(field.galley_pos.y - rect.top() >= 9.);
+                            assert!(rect.width() >= 500. && rect.width() <= 590.1);
+                            assert!((label.rect.left() - rect.left()).abs() < 1.);
+                            assert!(ctx.screen_rect().contains_rect(rect));
+                        });
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
     fn inspector_toggle_closes_the_visible_pinned_drawer() {
         let (_dir, _ctx, mut app) = fixture();
         let project = app.p().id.clone();
@@ -2850,14 +2928,14 @@ mod production_tests {
     }
 
     #[test]
-    fn agent_settings_link_keeps_workspace_and_targets_agent_section() {
+    fn agent_settings_link_keeps_workspace_and_opens_agent_page() {
         let (_dir, _ctx, mut app) = fixture();
         app.page = Page::Storyboard;
         app.open_agent_settings();
-        assert!(app.ui.settings_open && app.ui.jump_to_agent);
+        assert!(app.ui.settings_open && app.ui.agent_settings_open);
         assert!(app.page == Page::Storyboard);
         app.navigate_workspace(Page::Sequencer);
-        assert!(!app.ui.settings_open && !app.ui.jump_to_agent);
+        assert!(!app.ui.settings_open && !app.ui.agent_settings_open);
         assert!(app.page == Page::Sequencer);
     }
 
