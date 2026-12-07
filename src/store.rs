@@ -24,6 +24,24 @@ impl Store {
         self.0.execute("INSERT INTO workspace(id,document) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET document=excluded.document",params![serde_json::to_string(w)?])?;
         Ok(())
     }
+    pub fn ui_scale_percent(&self) -> Result<u16> {
+        use rusqlite::OptionalExtension;
+        let value: Option<String> = self.0.query_row(
+            "SELECT document FROM editor_settings WHERE key='ui_scale_percent'",
+            [], |row| row.get(0),
+        ).optional()?;
+        Ok(value.and_then(|value| value.parse::<u16>().ok())
+            .filter(|percent| [80, 85, 90, 100, 110, 125].contains(percent)).unwrap_or(100))
+    }
+
+    pub fn set_ui_scale_percent(&self, percent: u16) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO editor_settings VALUES('ui_scale_percent',?1) ON CONFLICT(key) DO UPDATE SET document=excluded.document",
+            [percent.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn reduced_motion(&self) -> Result<bool> {
         self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM editor_settings WHERE key='reduce_motion' AND document='true')",
