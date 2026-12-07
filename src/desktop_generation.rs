@@ -107,6 +107,28 @@ impl App {
         let initial = mcp.desktop && mcp.receipt.is_none() && job.status == "awaiting_agent";
         if self.busy.contains(&format!("studio:{}", job.submission_id)) {
             ui.weak("Working with Studio…");
+        } else if job.ready_for_studio_import() {
+            let asset = &mcp.receipt.as_ref().unwrap().output_ids[0];
+            if ui
+                .add_enabled(
+                    !self.ui.canvas_media.busy(),
+                    egui::Button::new(if self.ui.canvas_media.downloading(asset) {
+                        "Waiting for Studio media…"
+                    } else {
+                        "Import from Studio"
+                    }),
+                )
+                .clicked()
+                && self.ui.canvas_media.download_for_shot(
+                    ui.ctx(),
+                    &self.root,
+                    asset,
+                    project,
+                    &job.submission_id,
+                )
+            {
+                self.notice = "Downloading the Studio take…".into();
+            }
         } else if ui
             .button(if initial {
                 "Continue confirmed request"

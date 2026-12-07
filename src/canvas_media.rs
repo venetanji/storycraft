@@ -1,6 +1,11 @@
 use super::*;
 use interface::{paint_icon, Icon};
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Command, Stdio},
+};
 
 pub(super) fn paint_kind(painter: &egui::Painter, center: Pos2, kind: &str, zoom: f32) {
     let (icon, color) = match kind {
@@ -23,8 +28,14 @@ pub(super) struct State {
     selection: Option<(String, String, String)>,
     cached: Option<(Kind, PathBuf)>,
     poster: Option<PathBuf>,
-    pending: Option<(PathBuf, mpsc::Receiver<Result<(), String>>)>,
-    error: Option<(PathBuf, String)>,
+    pending: Option<(String, mpsc::Receiver<TransferEvent>)>,
+    error: Option<(String, String)>,
+    recover_shot: Option<(String, String)>,
+}
+
+enum TransferEvent {
+    Authorize(String),
+    Done(Result<(), String>),
 }
 
 pub(super) fn native_asset<'a>(
@@ -101,10 +112,8 @@ fn cached(dir: &Path, asset: &str, mode: &str) -> Option<(Kind, PathBuf)> {
     Some((kind, path))
 }
 
-pub(super) fn graph_cached(root: &Path, asset: &str, mode: &str) -> Option<(Kind, PathBuf)> {
-    if !matches!(mode, "original" | "preview") || uuid::Uuid::parse_str(asset).is_err() {
-        return None;
-    }
+fn cache_target(root: &Path, asset: &str) -> Option<(String, PathBuf)> {
+    uuid::Uuid::parse_str(asset).ok()?;
     let server = std::env::var("STORYCRAFT_CANVAS_SERVER").unwrap_or_else(|_| "bfl-studio".into());
     if server.is_empty()
         || !server
@@ -113,14 +122,69 @@ pub(super) fn graph_cached(root: &Path, asset: &str, mode: &str) -> Option<(Kind
     {
         return None;
     }
-    cached(
-        &root.join("canvas-media").join(server).join(asset),
-        asset,
-        mode,
-    )
+    let dir = root.join("canvas-media").join(&server).join(asset);
+    Some((server, dir))
+}
+
+pub(super) fn graph_cached(root: &Path, asset: &str, mode: &str) -> Option<(Kind, PathBuf)> {
+    let (_, dir) = cache_target(root, asset)?;
+    cached(&dir, asset, mode)
 }
 
 impl State {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn downloading(&self, asset: &str) -> bool {
+        self.pending.as_ref().is_some_and(|(id, _)| id == asset)
+    }
+
+    pub(super) fn error(&self, asset: &str) -> Option<&str> {
+        self.error
+            .as_ref()
+            .filter(|(id, _)| id == asset)
+            .map(|(_, message)| message.as_str())
+    }
+
+    pub(super) fn needs_download_scope(&self, asset: &str) -> bool {
+        self.error(asset).is_some_and(|message| {
+            message.starts_with("Studio MCP lacks permission to download originals")
+        })
+    }
+
+    pub(super) fn download(&mut self, ctx: &egui::Context, root: &Path, asset: &str) -> bool {
+        let Some((server, dir)) = cache_target(root, asset) else {
+            return false;
+        };
+        if self.busy() {
+            return false;
+        }
+        self.fetch(ctx.clone(), "original", &server, asset, &dir);
+        true
+    }
+
+    pub(super) fn download_for_shot(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        asset: &str,
+        project: &str,
+        preparation: &str,
+    ) -> bool {
+        if !self.download(ctx, root, asset) {
+            return false;
+        }
+        self.recover_shot = Some((project.to_owned(), preparation.to_owned()));
+        true
+    }
+
+    pub(super) fn take_shot_recovery(&mut self, asset: &str) -> Option<(String, String)> {
+        self.recover_shot
+            .take()
+            .filter(|_| self.error(asset).is_none())
+    }
+
     fn fetch(
         &mut self,
         ctx: egui::Context,
@@ -130,7 +194,7 @@ impl State {
         dir: &Path,
     ) {
         let (tx, rx) = mpsc::channel();
-        self.pending = Some((dir.to_path_buf(), rx));
+        self.pending = Some((id.to_owned(), rx));
         self.error = None;
         let mut cmd = Command::new("node");
         cmd.arg(platform::resource("scripts/canvas-output-media.mjs"))
@@ -138,8 +202,27 @@ impl State {
             .arg(dir);
         std::thread::spawn(move || {
             let result = cmd
-                .output()
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
                 .map_err(|_| "Could not start the Studio media helper.".to_owned())
+                .and_then(|mut child| {
+                    if let Some(stdout) = child.stdout.take() {
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            if mode == "original"
+                                && line.starts_with(
+                                    "https://bfl-studio.preview.bfl.ai/oauth/authorize?",
+                                )
+                            {
+                                let _ = tx.send(TransferEvent::Authorize(line));
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    child
+                        .wait_with_output()
+                        .map_err(|_| "The Studio media helper stopped.".to_owned())
+                })
                 .and_then(|out| {
                     if out.status.success() {
                         Ok(())
@@ -159,22 +242,34 @@ impl State {
                         )
                     }
                 });
-            let _ = tx.send(result);
+            let _ = tx.send(TransferEvent::Done(result));
             ctx.request_repaint();
         });
     }
 
-    fn poll(&mut self) -> Option<PathBuf> {
-        let (dir, rx) = self.pending.as_ref()?;
+    pub(super) fn poll(&mut self, ctx: &egui::Context) -> Option<String> {
+        let (asset, rx) = self.pending.as_ref()?;
         let result = match rx.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => Err("The Studio media helper stopped.".into()),
-            Ok(result) => result,
+            Ok(TransferEvent::Done(result)) => result,
+            Ok(TransferEvent::Authorize(url)) => {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+                ctx.request_repaint();
+                return None;
+            }
         };
-        let dir = dir.clone();
+        let asset = asset.clone();
         self.pending = None;
-        self.error = result.err().map(|message| (dir.clone(), message));
-        Some(dir)
+        self.error = result.err().map(|message| (asset.clone(), message));
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|(_, _, id)| id == &asset)
+        {
+            self.selection = None;
+        }
+        Some(asset)
     }
 }
 
@@ -190,14 +285,7 @@ impl App {
     ) {
         let local = native_asset(self.p(), asset_id, local_id)
             .map(|a| (a.kind.clone(), PathBuf::from(&a.path)));
-        let server =
-            std::env::var("STORYCRAFT_CANVAS_SERVER").unwrap_or_else(|_| "bfl-studio".into());
-        let valid = uuid::Uuid::parse_str(asset_id).is_ok()
-            && !server.is_empty()
-            && server
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        let dir = self.root.join("canvas-media").join(&server).join(asset_id);
+        let target = cache_target(&self.root, asset_id);
         let playing_in_graph = self.graph_video_active(board_id, node_id);
         let state = &mut self.ui.canvas_media;
         if playing_in_graph && !state.graph_active {
@@ -207,16 +295,15 @@ impl App {
         state.graph_active = playing_in_graph;
         let key = (board_id.to_owned(), node_id.to_owned(), asset_id.to_owned());
         let changed = state.selection.as_ref() != Some(&key);
-        let finished = state.poll();
-        if changed || finished.as_deref() == Some(dir.as_path()) {
-            if changed {
-                state.player.dismiss_inline();
-            }
+        if changed {
+            state.player.dismiss_inline();
             state.selection = Some(key);
-            state.cached = valid.then(|| cached(&dir, asset_id, "original")).flatten();
-            state.poster = valid
-                .then(|| cached(&dir, asset_id, "preview"))
-                .flatten()
+            state.cached = target
+                .as_ref()
+                .and_then(|(_, dir)| cached(dir, asset_id, "original"));
+            state.poster = target
+                .as_ref()
+                .and_then(|(_, dir)| cached(dir, asset_id, "preview"))
                 .map(|(_, p)| p);
         }
         let width = ui.available_width().max(1.);
@@ -241,18 +328,19 @@ impl App {
             }
             return;
         }
-        if !valid {
+        let Some((server, dir)) = target else {
             ui.label("This output has no valid Studio media identity.");
             return;
-        }
+        };
         if let Some(poster) = &state.poster {
             ui.add(egui::Image::from_uri(format!("file://{}", poster.display())).max_size(size));
         }
-        let busy = state.pending.is_some();
-        if state.pending.as_ref().is_some_and(|(d, _)| d == &dir) {
-            ui.label("Loading Studio media…");
+        let busy = state.busy();
+        let reconnect = state.needs_download_scope(asset_id);
+        if state.downloading(asset_id) {
+            ui.label("Waiting for Studio media…");
         }
-        if let Some((_, message)) = state.error.as_ref().filter(|(d, _)| d == &dir) {
+        if let Some(message) = state.error(asset_id) {
             ui.label(message);
         }
         ui.horizontal_wrapped(|ui| {
@@ -282,7 +370,13 @@ impl App {
                 )
                 .clicked()
             {
-                state.fetch(ui.ctx().clone(), "original", &server, asset_id, &dir);
+                state.download(ui.ctx(), &self.root, asset_id);
+            }
+            if reconnect {
+                ui.hyperlink_to(
+                    "Open asset in Studio",
+                    format!("{}/library?asset={asset_id}", crate::bfl::BASE),
+                );
             }
         });
     }

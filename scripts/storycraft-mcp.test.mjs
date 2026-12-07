@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import { mkdtemp, rm, mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { command, tools } from './storycraft-mcp.mjs';
+import { agentTool, command, tools } from './storycraft-mcp.mjs';
 import { mcpSdkDirectory } from './runtime-paths.mjs';
 
 async function fixture(run, project) {
@@ -42,6 +42,33 @@ test('socket adapter preserves method, params and operation identity', async () 
 
 test('oversized requests fail before connecting', async () => {
   await assert.rejects(command('nodes.update', { prompt: 'x'.repeat(256 * 1024) }, '/not-a-socket'), /256 KiB/);
+});
+
+test('desktop Agent discovers scoped schemas and calls the same native bridge', async () => {
+  await fixture(async (socket, requests) => {
+    const request = { name: 'find_storycraft_tools', args: { query: 'concepts_create' } };
+    const schemas = await agentTool(request, socket);
+    assert.equal(schemas[0].name, 'storycraft_concepts_create');
+    const bulk = await agentTool({ ...request, args: { query: 'canvas_inspect' } }, socket);
+    assert.equal(bulk[0].name, 'storycraft_canvas_inspect');
+    assert.equal(bulk[0].inputSchema.properties.node_ids.maxItems, 8);
+    assert.equal(requests.length, 0);
+    const call = {
+      name: 'call_storycraft_tool', project_id: 'pinned-project', operation_id: 'fixture-operation',
+      args: { tool: 'storycraft_concepts_create', arguments: { title: 'Crewed cog' } },
+    };
+    const result = await agentTool(call, socket);
+    assert.deepEqual(result, { method: 'concepts.create', params: {
+      title: 'Crewed cog', project_id: 'pinned-project', operation_id: 'fixture-operation',
+    }});
+    assert.deepEqual(await agentTool({
+      ...call, args: {tool:'storycraft_generation_submit',arguments:{preparation_id:'prep',confirm:true}},
+    }, socket), {method:'generation.submit_desktop',params:{preparation_id:'prep',confirm:true}});
+    for (const tool of ['storycraft_command', 'storycraft_agent_send']) {
+      await assert.rejects(agentTool({...call,args:{tool,arguments:{}}}, socket), /Discover the exact/);
+    }
+    assert.equal(requests.length, 2);
+  });
 });
 
 test('official SDK initializes, lists typed tools and calls generic and typed methods', async () => {
@@ -84,9 +111,13 @@ test('packaged MCP performs bulk inspect/preview/apply through the official SDK 
   const dir=await mkdtemp(join(tmpdir(),'storycraft-bulk-sdk-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const scripts=join(dir,'app','scripts');await mkdir(scripts,{recursive:true});
   const packaging=await readFile(new URL('./package-preview.py',import.meta.url),'utf8');
-  const shipped=[...packaging.matchAll(/"(scripts\/[^"\n]+\.mjs)"/g)].map(m=>m[1]);
+  const shipped=[...packaging.matchAll(/"((?:scripts|\.agents|docs)\/[^"\n]+\.(?:mjs|md))"/g)].map(m=>m[1]);
   assert.ok(shipped.includes('scripts/studio-workflow.mjs'));
-  for(const path of shipped)await copyFile(new URL('../'+path,import.meta.url),join(dir,'app',path));
+  assert.ok(shipped.includes('docs/MCP-WORKFLOW.md'));
+  for(const path of shipped) {
+    const target=join(dir,'app',path);await mkdir(dirname(target),{recursive:true});
+    await copyFile(new URL('../'+path,import.meta.url),target);
+  }
   const raw={revision:1,scenes:[{id:'s',name:'Sea',position:{x:0,y:0},size:{width:900,height:600},inputs:[]}],nodes:[
     {id:'sheet',kind:'image',name:'Sheet',alias:'cast',scene:'s',position:{x:0,y:0},inputs:[],supplied:true,selections:{image:{assetId:'chosen-sheet'}}},
     {id:'shot',kind:'video',name:'Shot',scene:'s',position:{x:300,y:0},inputs:['sheet'],prompt:'@cast waits.',camera:'Wide.',supplied:false,videoSettings:{model:'flux-3-omni',mode:'references',resolution:'uhd'},selections:{video:{assetId:'prior-take'}}}
@@ -119,6 +150,9 @@ lines.on('line',line=>{
     try {
       await client.connect(new StdioClientTransport({command:process.execPath,args:[join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'}));
       const tools=await client.listTools();assert.ok(tools.tools.some(t=>t.name==='storycraft_canvas_inspect'));
+      const guide=await client.callTool({name:'storycraft_agent_reference',arguments:{topic:'workflows'}});
+      assert.equal(guide.isError,undefined,JSON.stringify(guide));
+      assert.match(guide.structuredContent.guide,/canvas\.inspect/);
       const inspect=await client.callTool({name:'storycraft_canvas_inspect',arguments:{project_id:'project',canvas_id:'board',node_ids:['shot'],previews:[{node_id:'sheet',asset_id:'chosen-sheet'}]}});
       assert.equal(inspect.isError,undefined,JSON.stringify(inspect));assert.equal(inspect.structuredContent.references[0].selections.image.assetId,'chosen-sheet');
       assert.equal(inspect.content.filter(c=>c.type==='image').length,1);assert.equal(inspect.structuredContent.preview_content,undefined);

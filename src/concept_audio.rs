@@ -93,12 +93,93 @@ impl Project {
     }
 }
 
+
 impl App {
+    pub(super) fn elevenlabs_settings(&mut self, ui: &mut egui::Ui) {
+        if std::mem::take(&mut self.ui.focus_audio_settings) {
+            ui.scroll_to_cursor(Some(egui::Align::Center));
+        }
+        ui.add_space(12.);
+        let label = interface::input_label(ui, "ElevenLabs API key");
+        let field = interface::form_input(&mut self.concept_audio.key)
+            .password(true).char_limit(256).show(ui);
+        let response = field.response.labelled_by(label.id);
+        let mut edit_state = field.state;
+        edit_state.clear_undoer();
+        edit_state.store(ui.ctx(), response.id);
+        ui.weak("Used for audio generation. Kept in memory until you close Storycraft.");
+    }
+
+    pub(super) fn scene_audio_generation(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        ui.strong(&scene.title);
+        let scope = ui.make_persistent_id(("audio_concept", &self.p().id, &scene.id));
+        let choices = mentions::matching_concept_tags(self.p(), "");
+        let mut selected = ui.data_mut(|data| data.get_temp::<String>(scope))
+            .filter(|id| choices.iter().any(|(candidate, _, _)| candidate == id));
+        if let Some((_, title, handle)) = choices.iter().find(|(id, _, _)| Some(id) == selected.as_ref()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("@{handle}")).color(interface::BLUE))
+                    .on_hover_text(title);
+                if interface::icon_button(ui, interface::Icon::Close, "Remove concept tag", false).clicked() {
+                    selected = None;
+                }
+            });
+        } else {
+            let search_id = scope.with("query");
+            let mut query = ui.data_mut(|data| data.get_temp::<String>(search_id)).unwrap_or_default();
+            let response = ui.add(interface::line_edit(&mut query)
+                .hint_text("@ Tag a concept…").desired_width(f32::INFINITY));
+            let matches = mentions::matching_concept_tags(self.p(), &query);
+            if response.has_focus() || !query.trim().is_empty() {
+                egui::ScrollArea::vertical().id_salt(scope.with("suggestions")).max_height(130.).show(ui, |ui| {
+                    for (id, title, handle) in &matches {
+                        if ui.add(egui::Button::new(format!("{title} · @{handle}")).truncate()).clicked() {
+                            selected = Some(id.clone());
+                        }
+                    }
+                    if matches.is_empty() {
+                        ui.weak("No concepts match.");
+                    }
+                });
+            }
+            if matches.len() == 1 && (response.has_focus() || response.lost_focus())
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                selected = Some(matches[0].0.clone());
+            }
+            if selected.is_some() {
+                query.clear();
+            }
+            ui.data_mut(|data| data.insert_temp(search_id, query));
+            if selected.is_none() && interface::control_button(ui, "New scene audio concept").clicked() {
+                self.checkpoint();
+                let id = self.pm().add_concept(ConceptKind::Prop);
+                if let Some(node) = self.pm().nodes.iter_mut().find(|node| node.id == id) {
+                    node.title = format!("{} audio", scene.title);
+                }
+                self.save();
+                selected = Some(id);
+            }
+        }
+        if let Some(concept) = selected {
+            ui.data_mut(|data| data.insert_temp(scope, concept.clone()));
+            self.concept_audio_form_inner(ui, &concept, None, Some(scene));
+        } else {
+            ui.data_mut(|data| data.remove::<String>(scope));
+        }
+    }
+
     pub(super) fn concept_audio_tools(&mut self, ui: &mut egui::Ui, concept: &str) {
         self.concept_audio_form(ui, concept, None);
     }
 
     pub(super) fn concept_audio_form(&mut self, ui: &mut egui::Ui, concept: &str, source: Option<(&str, &board_library::BoardCard)>) {
+        self.concept_audio_form_inner(ui, concept, source, None);
+    }
+
+    fn concept_audio_form_inner(&mut self, ui: &mut egui::Ui, concept: &str,
+        source: Option<(&str, &board_library::BoardCard)>, scene: Option<&Scene>,
+    ) {
         let project = self.p().id.clone();
         let session = self
             .p()
@@ -131,9 +212,76 @@ impl App {
         }
 
         ui.separator();
-        ui.strong("Concept audio");
+        if scene.is_none() {
+            ui.strong("Concept audio");
+        }
         if source.is_some() && ui.add_enabled(self.concept_audio.pending.is_none(), egui::Button::new("Import audio take…")).clicked() {
             self.import_concept_audio(target.clone(), session.clone());
+        }
+        let render_form = |ui: &mut egui::Ui| {
+            if self.concept_audio.key.trim().is_empty()
+                && interface::control_button(ui, "Set ElevenLabs key in Settings").clicked()
+            {
+                self.ui.settings_open = true;
+                self.ui.settings_tab = interface::SettingsTab::General;
+                self.ui.focus_audio_settings = true;
+            }
+            let state = &mut self.concept_audio;
+            let draft = &mut state.draft;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut draft.mode, elevenlabs::Mode::Voice, "Voice");
+                ui.selectable_value(&mut draft.mode, elevenlabs::Mode::Effect, "Sound effect");
+            });
+            ui.label("Take name");
+            ui.add(interface::form_input(&mut draft.name).char_limit(100));
+            if draft.mode == elevenlabs::Mode::Voice {
+                ui.label("Voice ID for narration");
+                ui.add(interface::form_input(&mut draft.voice).char_limit(64));
+                ui.label("Script");
+                ui.weak("For dialogue, leave the Voice ID above blank and start each line with its own voice ID followed by a colon.");
+            } else {
+                ui.label("Duration in seconds (optional)");
+                ui.add(interface::form_input(&mut draft.duration).char_limit(10));
+                ui.label("Describe the sound");
+            }
+            ui.add(interface::text_area(&mut draft.text).char_limit(5000).desired_rows(4).desired_width(f32::INFINITY));
+            if ui.add_enabled(state.pending.is_none() && !state.key.trim().is_empty(), interface::primary_button("Generate audio take")).clicked() {
+                match draft.prepare(take_number) {
+                    Ok(request) => {
+                        state.pending = Some(target.clone());
+                        state.result = None;
+                        let key = state.key.trim().to_owned();
+                        let root = self.root.clone();
+                        let tx = self.tx.clone();
+                        self.runtime.spawn(async move {
+                            let result = request.generate(key, root, session).await;
+                            let _ = tx.send(Event::ConceptAudioFinished(result));
+                        });
+                    }
+                    Err(error) => state.result = Some((target.0.clone(), target.1.clone(), error)),
+                }
+            }
+            if state.pending.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Preparing audio take…");
+                });
+            }
+            if let Some((_, _, result)) = state.result.as_ref().filter(|(p, n, _)| p == &target.0 && n == &target.1) {
+                ui.label(result);
+            }
+        };
+        if scene.is_some() {
+            render_form(ui);
+            if !audio.is_empty() {
+                ui.separator();
+                ui.strong("Saved takes");
+            }
+        } else {
+            egui::CollapsingHeader::new("Generate audio")
+                .id_salt(("concept-audio", concept, source.map(|(_, card)| &card.id)))
+                .default_open(source.is_some())
+                .show(ui, render_form);
         }
         for asset in &audio {
             ui.push_id(&asset.id, |ui| {
@@ -169,6 +317,19 @@ impl App {
                     {
                         ui.ctx().copy_text(format!("@{alias}"));
                     }
+                    if let Some(scene) = scene {
+                        ui.menu_button("Place cue", |ui| {
+                            use crate::sequence::AudioRole;
+                            for (role, label) in [(AudioRole::Voice, "Voice"), (AudioRole::Effect, "Sound effect")] {
+                                if interface::control_button(ui, label).clicked()
+                                    && self.add_scene_audio(&scene.id, asset, role)
+                                {
+                                    self.notice = "Placed at scene start. Move or trim it in Sequencer.".into();
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
                     if source.is_some() && ui.small_button("Export original…").clicked() {
                         self.export_original(asset);
                     }
@@ -178,61 +339,6 @@ impl App {
                 }
             });
         }
-        egui::CollapsingHeader::new("Generate audio")
-            .id_salt(("concept-audio", concept, source.map(|(_, card)| &card.id)))
-            .default_open(source.is_some())
-            .show(ui, |ui| {
-                let state = &mut self.concept_audio;
-                let draft = &mut state.draft;
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut draft.mode, elevenlabs::Mode::Voice, "Voice");
-                    ui.selectable_value(&mut draft.mode, elevenlabs::Mode::Effect, "Sound effect");
-                });
-                ui.label("ElevenLabs API key for this session");
-                let key_edit = egui::TextEdit::singleline(&mut state.key)
-                    .password(true).char_limit(256).show(ui);
-                let mut edit_state = key_edit.state;
-                edit_state.clear_undoer();
-                edit_state.store(ui.ctx(), key_edit.response.id);
-                ui.label("Take name");
-                ui.add(egui::TextEdit::singleline(&mut draft.name).char_limit(100));
-                if draft.mode == elevenlabs::Mode::Voice {
-                    ui.label("Voice ID for narration");
-                    ui.add(egui::TextEdit::singleline(&mut draft.voice).char_limit(64));
-                    ui.label("Script");
-                    ui.weak("For dialogue, leave the Voice ID above blank and start each line with its own voice ID followed by a colon.");
-                } else {
-                    ui.label("Duration in seconds (optional)");
-                    ui.add(egui::TextEdit::singleline(&mut draft.duration).char_limit(10));
-                    ui.label("Describe the sound");
-                }
-                ui.add(egui::TextEdit::multiline(&mut draft.text).char_limit(5000).desired_rows(4).desired_width(f32::INFINITY));
-                if ui.add_enabled(state.pending.is_none() && !state.key.trim().is_empty(), egui::Button::new("Generate one take")).clicked() {
-                    match draft.prepare(take_number) {
-                        Ok(request) => {
-                            state.pending = Some(target.clone());
-                            state.result = None;
-                            let key = state.key.trim().to_owned();
-                            let root = self.root.clone();
-                            let tx = self.tx.clone();
-                            self.runtime.spawn(async move {
-                                let result = request.generate(key, root, session).await;
-                                let _ = tx.send(Event::ConceptAudioFinished(result));
-                            });
-                        }
-                        Err(error) => state.result = Some((target.0.clone(), target.1.clone(), error)),
-                    }
-                }
-                if state.pending.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Preparing audio take…");
-                    });
-                }
-                if let Some((_, _, result)) = state.result.as_ref().filter(|(p, n, _)| p == &target.0 && n == &target.1) {
-                    ui.label(result);
-                }
-            });
     }
 
     fn import_concept_audio(&mut self, target: (String, String), session: String) {
@@ -298,5 +404,25 @@ impl App {
         };
         self.notice = message.clone();
         self.concept_audio.result = Some((project_id, concept_id, message));
+    }
+}
+
+
+#[cfg(test)]
+mod audio_tag_tests {
+    use super::*;
+
+    #[test]
+    fn concept_tags_match_title_or_handle_and_sort_alphabetically() {
+        let mut p = Project::new("Test");
+        for (title, handle) in [("Zebra", "gray-coat"), ("alpha", "gray-hat"), ("Barge", "river-barge")] {
+            let effect = p.add_concept(ConceptKind::Prop);
+            let node = p.nodes.iter_mut().find(|node| node.id == effect).unwrap();
+            node.title = title.into();
+            node.reference_name = handle.into();
+        }
+        assert_eq!(mentions::matching_concept_tags(&p, "@GRAY").iter()
+            .map(|(_, title, _)| title.as_str()).collect::<Vec<_>>(), ["alpha", "Zebra"]);
+        assert_eq!(mentions::matching_concept_tags(&p, "barge").len(), 1);
     }
 }

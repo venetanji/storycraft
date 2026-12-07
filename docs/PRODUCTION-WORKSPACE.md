@@ -12,8 +12,9 @@ session-based Generator is unchanged.
   edit the prompt or **Media details** to inspect takes and anchors.
   **Open generations** opens the same shot. Use **Browse shots** or the adjacent
   arrows to navigate, and **Open sequencer** to preview the scene.
-- At smaller widths use the existing Outline and Inspector buttons; the inspector
-  remains a full-width view below 900 points. Breadcrumbs lose detail as width
+- Collapse or reopen the shot or canvas list from the left rail. The right rail’s
+  **Agent** and **Inspector** icons switch the same panel; selecting the active
+  icon closes it. At smaller widths the right panel overlays the workspace. Breadcrumbs lose detail as width
   shrinks rather than pushing the controls out of view.
 
 ## Review in the native app
@@ -46,8 +47,10 @@ with explicit file limits and replay behavior, instead of only raising that cap.
 
 The same icon rail leads to Production, Sequencer, Concepts and Library.
 On narrow windows, the icons retain their tooltips and keyboard focus.
-Settings keeps the current workspace open behind it; **Back** or **Escape**
-returns to it. Agent drawer links open the Agent settings page, not Generation. Forms follow
+Settings keeps the current workspace open behind it. **General** holds project,
+generation, and local preferences; **Agent** holds the chat controller and
+connections. A chat setup shortcut opens the Agent tab. Close Settings or press
+**Escape** to return to the workspace. Forms follow
 the FigCraft layout: aligned labels and fields, a 12-point text inset, and
 42-point single-line controls. At narrow widths, the columns stack.
 **Settings → Local data → Reduce motion** disables the drawer reveal and uses a
@@ -78,7 +81,7 @@ viewer away pauses it. The **Asset actions** menu holds **Add to storyboard**,
 
 Storyboard cards put the selected video take first, using the anchor as a poster
 if no video thumbnail exists. Click the frame to preview the take in its card
-without entering Generations or changing the cut. Click the shot title to open
+and open Inspector without entering Generations or changing the cut. Click the shot title to open
 the shot. Shots without a selected video show the anchor or an empty frame.
 Scenes are numbered within their collection; shots are lettered within each
 scene, excluding intentional black gaps. Searching only hides rows, so the
@@ -88,10 +91,13 @@ visible letters do not change. Names in the outline and shot cards align left.
 ## Scene picture, audio, and references
 
 Use **Add to scene** to add a numbered scene’s lettered picture shot, place or
-generate an audio cue, or attach an untimed reference. Generate audio uses the
-existing Concept audio editor. Choose a concept (or create a scene audio
-concept), generate and audition a take, then explicitly place it as Voice or
-SFX at scene start. Move, trim or overlap it in Sequencer. Attaching a scene
+generate an audio cue, or attach an untimed reference. **Generate audio** opens
+**Audio** alongside **Image** and **Video** in the shot/scene Inspector. Set
+the session-only ElevenLabs key in **Settings → General → Generation**.
+Type a title or `@handle` to tag a concept (or create a scene audio concept),
+then generate and audition a take. **Place cue** explicitly adds it as Voice or
+SFX at scene start. Takes remain in the Concept/Library for reuse, including
+as typed audio references. Move, trim or overlap cues in Sequencer. Attaching a scene
 reference never changes the cut or automatically sends the asset to a provider.
 
 The left shot list’s **Shot actions** menu removes a named shot from its scene.

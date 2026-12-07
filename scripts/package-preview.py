@@ -21,6 +21,9 @@ with tempfile.TemporaryDirectory() as tmp:
     for src in ("scripts/storycraft-mcp.mjs", "scripts/runtime-paths.mjs", "scripts/canvas-plan.mjs",
                 "scripts/story-graph-canvas.mjs", "scripts/story-graph-sync.mjs",
                 "scripts/desktop-generation.mjs", "scripts/canvas-output-media.mjs", "scripts/studio-node.mjs", "scripts/studio-batch.mjs", "scripts/studio-workflow.mjs", "scripts/load-studio-board.mjs", "scripts/studio-canvas-client.mjs", "scripts/sync-story-canvas.mjs",
+                ".agents/skills/storycraft/SKILL.md", ".agents/skills/storycraft/references/production.md",
+                "docs/AGENT_MCP.md", "docs/OPERATIONS.md", "docs/STUDIO-MCP.md",
+                "docs/MCP-WORKFLOW.md", "docs/BATCH-GENERATION.md",
                 "package.json", "package-lock.json", "scripts/storycraft-export.py", "vendor/creative-skills/storyboard/lib/assemble.py","vendor/creative-skills/LICENSE","vendor/creative-skills/PIN.json"):
         dst = root / "resources" / src
         dst.parent.mkdir(parents=True, exist_ok=True)

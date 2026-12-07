@@ -10,7 +10,26 @@ export function studioConfigOverride(server, allowed) {
 
 export const studioClientCwd=(env=process.env,cwd=process.cwd())=>env.STORYCRAFT_STUDIO_CWD || cwd;
 
-export async function withStudioCanvas(server, work, {readOnly=false,tools}={}) {
+const origin='https://bfl-studio.preview.bfl.ai';
+const studioScopes=[
+  'models:read','library:read','media:preview','media:download','generations:read',
+  'generations:prepare','generations:submit','generations:run','canvas:read','canvas:write','canvas:run'
+];
+
+export function studioAuthorizationUrl(raw) {
+  const url=new URL(raw);
+  const redirect=new URL(url.searchParams.get('redirect_uri'));
+  const scopes=new Set((url.searchParams.get('scope') ?? '').split(' '));
+  if(url.origin!==origin || url.pathname!=='/oauth/authorize' || url.username || url.password ||
+     redirect.protocol!=='http:' || !['127.0.0.1','localhost','[::1]'].includes(redirect.hostname) ||
+     url.searchParams.get('code_challenge_method')!=='S256' ||
+     scopes.size!==studioScopes.length || !studioScopes.every(scope=>scopes.has(scope))) {
+    throw Error('Studio returned an unexpected authorization link or scope.');
+  }
+  return url.href;
+}
+
+export async function withStudioCanvas(server, work, {readOnly=false,tools,authorize}={}) {
   if (!/^[a-zA-Z0-9_-]+$/.test(server)) throw Error('Invalid Studio connection name');
   const allowed=tools ?? (readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas']);
   const supported=['read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','get_canvas_run','generate','recover_generation','get_generation','get_asset','confirm_download'];
@@ -21,6 +40,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools}={}) 
   const pending=new Map();
   const lines=createInterface({input:proc.stdout});
   let seq=0;
+  let notifyLogin;
   function rejectAll(error) {
     for(const [,p] of pending) p.reject(error);
     pending.clear();
@@ -31,6 +51,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools}={}) 
   lines.on('line',line=>{
     let msg;
     try {msg=JSON.parse(line);} catch {return;}
+    if(msg.method==='mcpServer/oauthLogin/completed') notifyLogin?.(msg.params);
     if(msg.method && msg.id!=null) {
       proc.stdin.write(JSON.stringify({id:msg.id,error:{code:-32601,message:'Use the external Studio sign-in first.'}})+'\n');
       return;
@@ -52,10 +73,24 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools}={}) 
   try {
     await rpc('initialize',{clientInfo:{name:'storycraft_canvas_sync',version:'1'},capabilities:{experimentalApi:true}});
     proc.stdin.write(JSON.stringify({method:'initialized'})+'\n');
+    if(authorize) {
+      const completions=new Map();
+      notifyLogin=(p)=>{if(p?.name===server && p.loginId) completions.set(p.loginId,p.success===true);};
+      const login=await rpc('mcpServer/oauth/login',{name:server,scopes:studioScopes,timeoutSecs:150});
+      if(!login.loginId) throw Error('Studio did not return a sign-in attempt.');
+      authorize(studioAuthorizationUrl(login.authorizationUrl));
+      const deadline=Date.now()+155000;
+      while(!completions.has(login.loginId) && proc.exitCode===null && Date.now()<deadline) {
+        await new Promise(resolve=>setTimeout(resolve,250));
+      }
+      if(!completions.get(login.loginId)) throw Error('Studio sign-in did not complete.');
+      notifyLogin=undefined;
+    }
     const session=await rpc('thread/start',{cwd,sandbox:'read-only',ephemeral:true,approvalPolicy:'on-request',environments:[],runtimeWorkspaceRoots:[]});
     const threadId=session.thread.id;
     const status=await rpc('mcpServerStatus/list',{threadId,serverName:server,detail:'toolsAndAuthOnly',limit:100});
     const info=status.data.find(s=>s.name===server);
+    if(info?.authStatus==='notLoggedIn') throw Error('Studio sign-in required.');
     if(!info || !allowed.every(n=>info.tools?.[n])) throw Error('The configured BFL Studio MCP connection must expose '+allowed.join(', ')+'.');
     return await work(async (name,args,{raw=false}={})=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);

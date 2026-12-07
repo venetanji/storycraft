@@ -3,6 +3,7 @@ use super::*;
 pub(super) enum Target {
     Media {
         project: String,
+        image_node: Option<String>,
     },
     Project {
         active: String,
@@ -94,16 +95,30 @@ impl App {
             }
         };
         match (task.target, output) {
-            (Target::Media { project }, file_tasks::Output::Media(asset)) => {
+            (Target::Media { project, image_node }, file_tasks::Output::Media(asset)) => {
+                let touches_active_node = image_node.is_some() && self.p().id == project;
+                if touches_active_node {
+                    self.checkpoint();
+                }
                 let Some(target) = self.w.projects.iter_mut().find(|p| p.id == project) else {
                     self.notice = "The original import project is no longer open. The copied media was not attached to another project.".into();
                     return;
                 };
                 let name = asset.name.clone();
                 let project_name = target.name.clone();
+                let node = image_node.as_ref().filter(|_| asset.kind == Kind::Image)
+                    .and_then(|id| target.nodes.iter_mut().find(|node| &node.id == id));
+                let destination = if let Some(node) = node {
+                    crate::concepts::append_reference_image(node, asset.id.clone());
+                    node.title.clone()
+                } else if image_node.is_some() {
+                    format!("the {project_name} Library because the original image target is unavailable")
+                } else {
+                    project_name
+                };
                 target.assets.push(*asset);
                 if self.save() {
-                    self.notice = format!("Imported {name} into {project_name}");
+                    self.notice = format!("Imported {name} into {destination}");
                 }
             }
             (Target::Project { active }, file_tasks::Output::Project(project)) => {
@@ -305,6 +320,36 @@ mod tests {
     }
 
     #[test]
+    fn imported_variant_attaches_to_original_node_after_switching_concepts() {
+        let (_directory, mut app) = fixture();
+        let project = app.p().id.clone();
+        let cog = app.pm().add_concept(ConceptKind::Prop);
+        let crew = app.pm().add_concept(ConceptKind::Character);
+        crate::concepts::append_reference_image(&mut app.pm().nodes[0], "primary".into());
+        pending(
+            &mut app,
+            Target::Media {
+                project,
+                image_node: Some(cog.clone()),
+            },
+        );
+        app.selected = Some(crew.clone());
+        app.finish_file_task(
+            "file-test",
+            Ok(Some(file_tasks::Output::Media(Box::new(Asset {
+                id: "cog-variant".into(),
+                name: "Cog variation".into(),
+                kind: Kind::Image,
+                ..Default::default()
+            })))),
+        );
+        let node = app.p().nodes.iter().find(|n| n.id == cog).unwrap();
+        assert_eq!(node.reference_asset_ids(), ["primary", "cog-variant"]);
+        assert_eq!(node.selected_image_id(), Some("primary"));
+        assert_eq!(app.selected, Some(crew));
+    }
+
+    #[test]
     fn media_result_belongs_to_original_project_after_user_switches() {
         let (_directory, mut app) = fixture();
         let original = app.p().id.clone();
@@ -312,6 +357,7 @@ mod tests {
             &mut app,
             Target::Media {
                 project: original.clone(),
+                image_node: None,
             },
         );
         app.w.projects.push(Project::new("Other"));

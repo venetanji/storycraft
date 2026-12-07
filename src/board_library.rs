@@ -197,6 +197,10 @@ struct CachedOutput {
 }
 
 impl BoardUi {
+    pub(super) fn invalidate_media(&mut self, asset: &str) {
+        self.cached_outputs.remove(asset);
+    }
+
     fn card_image(
         &mut self,
         root: &std::path::Path,
@@ -204,7 +208,7 @@ impl BoardUi {
         asset: Option<&Asset>,
     ) -> Option<PathBuf> {
         asset.and_then(Asset::preview_path).or_else(|| {
-            if card.kind != "sheet" {
+            if !matches!(card.kind.as_str(), "image" | "sheet") {
                 return None;
             }
             let cached = self.cached_output(root, card.selected_asset.as_deref()?);
@@ -709,11 +713,20 @@ impl App {
         }
     }
 
+    fn show_graph_card_details(&mut self) {
+        if self.page == Page::Storyboard {
+            self.open_production_details();
+        } else {
+            self.show_inspector = Some(true);
+        }
+    }
+
     pub(super) fn draw_imported_board(&mut self, ui: &mut egui::Ui, id: &str) {
         let project = &self.w.projects[self.w.active];
         let Some(board) = project.board_library.boards.iter().find(|b| b.id == id) else {
             return;
         };
+        let mut show_details = false;
         let view = &mut self.ui.boards;
         let new_board = view.view_key != id;
         if new_board {
@@ -773,7 +786,7 @@ impl App {
             if let Some((rect, _)) = geometry.get(node.as_str()) {
                 view.selected = Some(node);
                 focus = Some(rect.expand(100.));
-                self.show_inspector = Some(true);
+                show_details = true;
             }
         }
         if let Some(shot) = view.focus_shot.take() {
@@ -784,7 +797,7 @@ impl App {
             {
                 view.selected = Some(c.id.clone());
                 focus = Some(geometry[c.id.as_str()].0.expand(100.));
-                self.show_inspector = Some(true);
+                show_details = true;
                 self.ui.shot_media = if c.kind == "image" {
                     interface::ShotMedia::Image
                 } else {
@@ -872,13 +885,23 @@ impl App {
             interface::paint_canvas_card(&painter, frame, zoom, selected, interface::CARD);
             let clipped = painter.with_clip_rect(screen.intersect(frame));
             let font = |size: f32| egui::FontId::proportional(size * zoom);
+            let remote = c.selected_asset.as_deref();
+            let cache = remote.map(|asset| view.cached_output(&self.root, asset));
+            let download = remote.filter(|id| {
+                matches!(c.kind.as_str(), "image" | "sheet" | "audio" | "video")
+                    && uuid::Uuid::parse_str(id).is_ok()
+                    && asset.is_none_or(|a| !std::path::Path::new(&a.path).is_file())
+                    && cache.is_none_or(|out| out.original.is_none())
+                    && 34. * zoom >= 20.
+            });
+            let title_clip = frame.with_max_x(frame.max.x - if download.is_some() { 34. * zoom } else { 0. });
             crate::canvas_media::paint_kind(
                 &clipped,
                 frame.min + Vec2::new(16., 17.) * zoom,
                 &c.kind,
                 zoom,
             );
-            clipped.text(
+            clipped.with_clip_rect(screen.intersect(title_clip)).text(
                 frame.min + Vec2::new(32., 8.) * zoom,
                 egui::Align2::LEFT_TOP,
                 &c.name,
@@ -891,10 +914,8 @@ impl App {
             let mut clicked_play = false;
             if (is_video || is_audio) && media.intersects(screen.intersect(ui.clip_rect())) {
                 let kind = if is_audio { Kind::Audio } else { Kind::Video };
-                let remote = c.selected_asset.as_deref();
                 let local =
                     asset.filter(|a| a.kind == kind && std::path::Path::new(&a.path).is_file());
-                let cache = remote.map(|id| view.cached_output(&self.root, id));
                 let original = local.map(|a| PathBuf::from(&a.path)).or_else(|| {
                     let (cached_kind, path) = cache?.original.as_ref()?;
                     (*cached_kind == kind).then(|| path.clone())
@@ -948,7 +969,7 @@ impl App {
                         clipped.text(
                             media.center(),
                             egui::Align2::CENTER_CENTER,
-                            "Media unavailable locally",
+                            if remote.is_some() { "Original in Studio" } else { "Media unavailable locally" },
                             font(12.),
                             interface::MUTED,
                         );
@@ -1003,16 +1024,49 @@ impl App {
                     interface::MUTED,
                 );
             }
-            if !pinch && (click.clicked() || clicked_play) {
+            let mut clicked_download = false;
+            if let Some(asset_id) = download {
+                let area = Rect::from_min_size(
+                    frame.right_top() - Vec2::new(34. * zoom, 0.),
+                    Vec2::splat(34. * zoom),
+                );
+                if screen.intersects(area) {
+                    let transfer = &mut self.ui.canvas_media;
+                    let running = transfer.downloading(asset_id);
+                    let reconnect = transfer.needs_download_scope(asset_id);
+                    let label = if running {
+                        "Waiting for Studio media"
+                    } else if transfer.busy() {
+                        "Another Studio download is in progress"
+                    } else {
+                        "Download original"
+                    };
+                    let button = ui.interact(area.intersect(screen), click.id.with("download"), egui::Sense::click());
+                    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !transfer.busy(), label));
+                    let color = if running || reconnect { interface::BLUE }
+                        else if button.hovered() || button.has_focus() { interface::TEXT }
+                        else { interface::MUTED };
+                    if button.hovered() || button.has_focus() {
+                        clipped.rect_filled(area.shrink(3. * zoom), 4, interface::ACTIVE);
+                    }
+                    interface::paint_icon(&clipped, area.center(), interface::Icon::Import, color, zoom);
+                    if !pinch && button.on_hover_text(label).clicked() {
+                        clicked_download = transfer.download(ui.ctx(), &self.root, asset_id);
+                        if clicked_download {
+                            self.notice = "Downloading the selected Studio output…".into();
+                        }
+                    }
+                }
+            }
+            if !pinch && (click.clicked() || clicked_play || clicked_download) {
                 if !clicked_play && self.ui.card_video.as_ref().is_some_and(|video|
                     matches!(&video.surface, interface::CardSurface::Graph { node, .. } if node != &c.id)) {
                     self.ui.card_video = None;
                     self.preview.dismiss_inline();
                 }
                 view.selected = Some(c.id.clone());
-                self.show_inspector = Some(true);
+                show_details = true;
                 if self.page == Page::Storyboard {
-                    self.show_inspector = Some(true);
                     if c.local_shot.is_some() {
                         self.ui.shot_media = if c.kind == "image" {
                             interface::ShotMedia::Image
@@ -1026,6 +1080,9 @@ impl App {
                 }
             }
             click.on_hover_text(format!("{} · {}", c.kind, c.name));
+        }
+        if show_details {
+            self.show_graph_card_details();
         }
         if !playback_visible
             && self
@@ -1113,6 +1170,9 @@ mod tests {
         let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
         let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
         let id = "test-board";
+        app.page = Page::Storyboard;
+        app.ui.storyboard_view = interface::StoryboardView::ProductionCanvas;
+        app.ui.shot_dock = Some(interface::ShotDockTab::Chat);
         let mut board = board(id);
         board.cards[0].kind = "video".into();
         app.pm().assets.push(Asset {
@@ -1154,7 +1214,8 @@ mod tests {
             );
         }
         assert_eq!(app.ui.boards.selected.as_deref(), Some("a"));
-        assert_eq!(app.show_inspector, Some(true));
+        assert!(app.ui.shot_dock == Some(interface::ShotDockTab::Regenerate));
+        assert_ne!(app.show_inspector, Some(true));
         assert!(
             app.ui.card_video.is_some(),
             "a click on the graph poster starts inline playback"

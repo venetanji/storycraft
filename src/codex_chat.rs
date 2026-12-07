@@ -762,7 +762,7 @@ impl Worker {
                 self.rpc("thread/start",json!({
                     "cwd":cwd,"modelProvider":"openai","sandbox":"read-only","approvalPolicy":"never","ephemeral":true,
                     "environments":[],"runtimeWorkspaceRoots":[],"selectedCapabilityRoots":[],"dynamicTools":[],
-                    "baseInstructions":INSTRUCTIONS,
+                    "baseInstructions":format!("{INSTRUCTIONS}\n\n{}", super::shot_chat::PRODUCTION_GUIDE),
                 }),Pending::Start)?;
             }
             Pending::Start => {

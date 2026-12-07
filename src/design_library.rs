@@ -38,27 +38,35 @@ impl Default for DesignState {
 
 impl App {
     pub(super) fn design_library(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        let categories = self.p().concept_categories();
+        if !categories.iter().any(|c| c.id == self.design.category) {
+            self.design.category = "characters".into();
+        }
+        interface::graph_header(ui, self.is_graph_workspace(), |ui| {
             ui.heading("Concepts");
             ui.add_space(8.);
             if interface::list_graph_switch(ui, &mut self.ui.story.graph) && self.ui.story.graph {
                 self.ui.story.canvas.recenter = true;
             }
+            if let Some(category) = categories.iter().find(|category| category.id == self.design.category) {
+                self.new_concept_menu(ui, category);
+            }
         });
         if self.ui.story.graph {
-            if let Some(id) = self.active_board(false) {
-                self.draw_imported_board(ui, &id);
-            } else {
-                self.story_graph(ui);
-            }
+            ui.add_space(8.);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    if let Some(id) = self.active_board(false) {
+                        self.draw_imported_board(ui, &id);
+                    } else {
+                        self.story_graph(ui);
+                    }
+                });
             return;
         }
         ui.separator();
         ui.add_space(8.);
-        let categories = self.p().concept_categories();
-        if !categories.iter().any(|c| c.id == self.design.category) {
-            self.design.category = "characters".into();
-        }
         ui.horizontal_wrapped(|ui| {
             for category in &categories {
                 let count = self
@@ -87,99 +95,6 @@ impl App {
             .cloned()
             .unwrap();
         ui.horizontal_wrapped(|ui| {
-            ui.menu_button("New concept", |ui| {
-                for (workflow, label) in [
-                    (ConceptWorkflow::Blank, "Blank canvas"),
-                    (ConceptWorkflow::Simple, "Simple generator"),
-                    (ConceptWorkflow::CharacterSheet, "Character sheet"),
-                    (ConceptWorkflow::CategoryDefault, "Saved category workflow"),
-                ] {
-                    if ui
-                        .add_enabled(
-                            workflow != ConceptWorkflow::CharacterSheet
-                                || category.kind == ConceptKind::Character,
-                            egui::Button::new(label),
-                        )
-                        .clicked()
-                    {
-                        self.checkpoint();
-                        match self.pm().add_concept_in_category(&category.id) {
-                            Ok(id) => match self.pm().create_concept_graph(&id, workflow) {
-                                Ok(()) => self.open_concept_editor(&id),
-                                Err(error) => self.notice = error,
-                            },
-                            Err(error) => self.notice = error,
-                        }
-                        ui.close_menu();
-                    }
-                }
-                ui.separator();
-                ui.menu_button("From saved prompt", |ui| {
-                    let prompts = self
-                        .p()
-                        .prompts
-                        .iter()
-                        .filter(|p| crate::concept_import::eligible(self.p(), p))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if prompts.is_empty() {
-                        ui.label("No saved prompts in this project.");
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(280.)
-                        .show(ui, |ui| {
-                            for prompt in prompts {
-                                if ui
-                                    .add(
-                                        egui::Button::new(format!(
-                                            "{} / {}",
-                                            prompt.title, prompt.category
-                                        ))
-                                        .wrap(),
-                                    )
-                                    .clicked()
-                                {
-                                    self.checkpoint();
-                                    if let Ok(id) = self.pm().add_concept_in_category(&category.id)
-                                    {
-                                        if let Some(node) =
-                                            self.pm().nodes.iter_mut().find(|n| n.id == id)
-                                        {
-                                            node.title = prompt.title.clone();
-                                            node.source_prompt_ids = vec![prompt.id.clone()];
-                                        }
-                                        if let Err(error) = self
-                                            .pm()
-                                            .create_concept_graph(&id, ConceptWorkflow::Simple)
-                                        {
-                                            self.notice = error;
-                                        }
-                                        self.open_concept_editor(&id);
-                                        let generator = self
-                                            .p()
-                                            .nodes
-                                            .iter()
-                                            .find(|n| {
-                                                n.graph_scope.as_deref() == Some(id.as_str())
-                                                    && n.design_role == Some(DesignRole::Generator)
-                                            })
-                                            .map(|n| n.id.clone());
-                                        if let Some(key) = generator {
-                                            self.pm()
-                                                .nodes
-                                                .iter_mut()
-                                                .find(|n| n.id == key)
-                                                .unwrap()
-                                                .prompt = prompt.text;
-                                            self.selected = Some(key);
-                                        }
-                                    }
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                });
-            });
             ui.menu_button("Manage", |ui| {
                 if ui
                     .button("Import saved concepts")
@@ -384,6 +299,105 @@ impl App {
                     });
                 }
             });
+    }
+    fn new_concept_menu(&mut self, ui: &mut egui::Ui, category: &DesignCategory) {
+        ui.menu_button("New concept", |ui| {
+            for (workflow, label) in [
+                (ConceptWorkflow::Blank, "Blank canvas"),
+                (ConceptWorkflow::Simple, "Simple generator"),
+                (ConceptWorkflow::CharacterSheet, "Character sheet"),
+                (ConceptWorkflow::CategoryDefault, "Saved category workflow"),
+            ] {
+                if ui
+                    .add_enabled(
+                        workflow != ConceptWorkflow::CharacterSheet
+                            || category.kind == ConceptKind::Character,
+                        egui::Button::new(label),
+                    )
+                    .clicked()
+                {
+                    self.checkpoint();
+                    match self.pm().add_concept_in_category(&category.id) {
+                        Ok(id) => match self.pm().create_concept_graph(&id, workflow) {
+                            Ok(()) => {
+                                self.ui.story.graph = false;
+                                self.design.search.clear();
+                                self.open_concept_editor(&id);
+                            }
+                            Err(error) => self.notice = error,
+                        },
+                        Err(error) => self.notice = error,
+                    }
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            ui.menu_button("From saved prompt", |ui| {
+                let prompts = self
+                    .p()
+                    .prompts
+                    .iter()
+                    .filter(|p| crate::concept_import::eligible(self.p(), p))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if prompts.is_empty() {
+                    ui.label("No saved prompts in this project.");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(280.)
+                    .show(ui, |ui| {
+                        for prompt in prompts {
+                            if ui
+                                .add(
+                                    egui::Button::new(format!(
+                                        "{} / {}",
+                                        prompt.title, prompt.category
+                                    ))
+                                    .wrap(),
+                                )
+                                .clicked()
+                            {
+                                self.checkpoint();
+                                if let Ok(id) = self.pm().add_concept_in_category(&category.id) {
+                                    if let Some(node) =
+                                        self.pm().nodes.iter_mut().find(|n| n.id == id)
+                                    {
+                                        node.title = prompt.title.clone();
+                                        node.source_prompt_ids = vec![prompt.id.clone()];
+                                    }
+                                    if let Err(error) =
+                                        self.pm().create_concept_graph(&id, ConceptWorkflow::Simple)
+                                    {
+                                        self.notice = error;
+                                    }
+                                    self.ui.story.graph = false;
+                                    self.design.search.clear();
+                                    self.open_concept_editor(&id);
+                                    let generator = self
+                                        .p()
+                                        .nodes
+                                        .iter()
+                                        .find(|n| {
+                                            n.graph_scope.as_deref() == Some(id.as_str())
+                                                && n.design_role == Some(DesignRole::Generator)
+                                        })
+                                        .map(|n| n.id.clone());
+                                    if let Some(key) = generator {
+                                        self.pm()
+                                            .nodes
+                                            .iter_mut()
+                                            .find(|n| n.id == key)
+                                            .unwrap()
+                                            .prompt = prompt.text;
+                                        self.selected = Some(key);
+                                    }
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    });
+            });
+        });
     }
     pub(super) fn open_concept_editor(&mut self, concept_id: &str) {
         let Some(node) = self
