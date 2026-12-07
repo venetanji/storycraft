@@ -12,8 +12,9 @@ session-based Generator is unchanged.
   edit the prompt or **Media details** to inspect takes and anchors.
   **Open generations** opens the same shot. Use **Browse shots** or the adjacent
   arrows to navigate, and **Open sequencer** to preview the scene.
-- At smaller widths use the existing Outline and Inspector buttons; the inspector
-  remains a full-width view below 900 points. Breadcrumbs lose detail as width
+- Collapse or reopen the shot or canvas list from the left rail. The right rail’s
+  **Agent** and **Inspector** icons switch the same panel; selecting the active
+  icon closes it. At smaller widths the right panel overlays the workspace. Breadcrumbs lose detail as width
   shrinks rather than pushing the controls out of view.
 
 ## Review in the native app
@@ -78,7 +79,7 @@ viewer away pauses it. The **Asset actions** menu holds **Add to storyboard**,
 
 Storyboard cards put the selected video take first, using the anchor as a poster
 if no video thumbnail exists. Click the frame to preview the take in its card
-without entering Generations or changing the cut. Click the shot title to open
+and open Inspector without entering Generations or changing the cut. Click the shot title to open
 the shot. Shots without a selected video show the anchor or an empty frame.
 Scenes are numbered within their collection; shots are lettered within each
 scene, excluding intentional black gaps. Searching only hides rows, so the
