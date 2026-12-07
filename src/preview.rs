@@ -87,7 +87,7 @@ impl Actions {
 pub struct ControlledPreview {
     pub snapshot: Snapshot,
     pub actions: Actions,
-    rect: egui::Rect,
+    pub picture_rect: egui::Rect,
 }
 /// Per-shot key: two cuts of the same file can start on different frames.
 #[derive(Clone, PartialEq)]
@@ -158,7 +158,7 @@ impl VideoPreview {
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
         self.prepared.clear();
-        self.show_inner(ui, path, bounds, None, None, true).rect
+        self.show_inner(ui, path, bounds, None, None, true).picture_rect
     }
 
     pub fn dismiss_inline(&mut self) {
@@ -458,7 +458,7 @@ impl VideoPreview {
         ControlledPreview {
             snapshot: self.snapshot.clone(),
             actions,
-            rect,
+            picture_rect: rect,
         }
     }
     fn apply_mute(&mut self, muted: Option<bool>) {

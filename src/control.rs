@@ -1429,6 +1429,7 @@ fn mutate_document(
                     .map(strings)
                     .transpose()?
                     .unwrap_or_default(),
+                locator: None,
             };
             let result = json!({"scene_id":scene.id,"scene":scene});
             p.scenes.push(scene);

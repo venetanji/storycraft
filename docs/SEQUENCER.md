@@ -74,3 +74,25 @@ Offline validation:
 cargo test --locked sequencer_ui::tests
 python3 -m unittest discover -s tests -v
 ```
+
+## Scene locators: place and date
+
+Select a shot and turn on **Scene locator** above the clip tools. Give the scene
+a **Place** (e.g. *Åsle*) and optionally a **Date** (e.g. *1389* or *Winter
+1393–94*). Every shot in the scene shares these settings. Old projects start
+with locators off; a blank place hides the card. Flashbacks can use their own
+scene IDs and date text, independent of the order they appear in the cut.
+
+The lower-left card uses ivory text, an oxblood rule and a dark backing. It
+appears for the first three seconds of each consecutive scene run in the
+current cut, carrying across short shots without restarting. Re-entering the
+scene after another scene shows the card again. Trims, reordering and scene
+filters recompute when it appears. Scrub to the scene entry to check it.
+
+**Export MP4** composites the card into the new movie with FFmpeg's `drawtext`
+filter; existing media and dialogue-audition renders are untouched. Preview
+and export share placement, timing and colors; exact typefaces depend on the
+native viewer and FFmpeg's installed fonts. The export's `.timeline.json`
+sidecar carries the per-clip `scene_locator` text, entry offset and shown
+frame count for recreating a card in Filmcraft or Effectcraft. The
+full-screen Broken Seal wordmark remains a separate title asset.

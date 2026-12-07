@@ -29,6 +29,7 @@ mod output;
 mod preview;
 mod project_io;
 mod regenerate;
+mod scene_locator;
 mod sequence;
 mod sequencer_ui;
 mod shot_chat;
