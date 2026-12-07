@@ -479,6 +479,65 @@ impl App {
         });
     }
 
+    fn prepare_concept_image_variation(&mut self, concept_id: &str, source_id: &str) -> Result<(), String> {
+        let concept = self.p().nodes.iter().find(|node| node.id == concept_id && node.concept_kind.is_some())
+            .ok_or("That concept no longer exists.")?;
+        if !concept.reference_asset_ids().contains(&source_id) ||
+            !self.p().assets.iter().any(|asset| asset.id == source_id
+                && asset.kind == Kind::Image && std::path::Path::new(&asset.path).is_file())
+        {
+            return Err("Select an available image variant before making a new one.".into());
+        }
+        let handle = mentions::concept_handle(concept);
+        if !mentions::valid_handle(&handle) || mentions::referenced(self.p(), &format!("@{handle}")).is_err() {
+            return Err("Give this concept a unique reference handle first.".into());
+        }
+        let prompt = format!("Create a similar image using @{handle} as the reference. Preserve its recognizable identity and defining details. Make a distinct variation in framing and light.");
+        let generation = Generation {
+            model: self.w.backend.default_model(&Kind::Image).into(),
+            resolution: "2k".into(),
+            ..Default::default()
+        };
+        // The existing compiler resolves this exact take. Unbound output lands in
+        // the Library, so neither the concept's active image nor its graph changes.
+        self.prepare_generation(prompt, Kind::Image, generation, None, None);
+        self.generation_variants.insert(concept_id.into(), source_id.into());
+        self.notice = "Variation draft. Edit the change, then review the exact reference before generating.".into();
+        Ok(())
+    }
+
+    fn concept_image_actions(&mut self, ui: &mut egui::Ui, concept: &Node) {
+        let Some(asset) = concept.selected_image_id().and_then(|id|
+            self.p().assets.iter().find(|asset| asset.id == id && asset.kind == Kind::Image))
+            .cloned() else { return };
+        let width = ui.available_width().min(340.);
+        interface::reference_preview(ui, &asset.path, Vec2::new(width, (width * 0.56).min(172.)));
+        ui.horizontal_wrapped(|ui| {
+            if interface::control_button(ui, "Generate similar…").clicked() {
+                if let Err(error) = self.prepare_concept_image_variation(&concept.id, &asset.id) {
+                    self.notice = error;
+                }
+            }
+            if interface::control_button(ui, "Copy rewrite brief").clicked() {
+                let handle = mentions::concept_handle(concept);
+                let authored = asset.generation_operation_id.as_ref().and_then(|operation|
+                    self.p().jobs.iter().find(|job| &job.submission_id == operation))
+                    .and_then(|job| job.input_snapshot.as_ref()).map(|i| i.authored_prompt.as_str())
+                    .filter(|text| !text.trim().is_empty()).unwrap_or("");
+                ui.ctx().copy_text(format!(
+                    "Rewrite an editable FLUX image prompt using the selected image for @{handle} as reference. Preserve recognizable identity and any details I have not asked to change. Describe the visible change clearly. Return only a proposed prompt with @{handle} intact. Do not generate or modify the project.
+
+Requested change: [describe the change]
+
+Original authored prompt (if available):
+{authored}"
+                ));
+                self.notice = "Copied a rewrite brief. Paste it into your agent, add the change you want, then review the proposed prompt.".into();
+            }
+        });
+        ui.add_space(8.);
+    }
+
     pub(super) fn concept_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
         let Some(node) = self.p().nodes.get(index).cloned() else {
             return;
@@ -493,6 +552,7 @@ impl App {
                 self.design_stage_inspector(ui,index);
             } else if node.concept_kind.is_some() {
                 ui.heading(&node.title);
+                self.concept_image_actions(ui, &node);
                 self.concept_fields(ui, index);
                 ui.collapsing("Reference images", |ui| self.concept_images(ui,index));
                 ui.collapsing("Generation workflow", |ui| self.concept_workflow(ui,&node));
@@ -1086,5 +1146,40 @@ mod tests {
         assert!(!move_binding(
             &mut edges, "missing", "shot-a", false, &concepts
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod variation_tests {
+    use super::*;
+
+    #[test]
+    fn variation_draft_uses_the_exact_image_without_changing_the_concept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        app.w.backend = Backend::BflStudio;
+        let concept = app.pm().add_concept(ConceptKind::Character);
+        for id in ["original", "other"] {
+            let file = dir.path().join(id);
+            std::fs::write(&file, b"image fixture").unwrap();
+            app.pm().assets.push(Asset {
+                id: id.into(), path: file.to_string_lossy().into_owned(),
+                kind: Kind::Image, ..Default::default()
+            });
+        }
+        let node = app.pm().nodes.iter_mut().find(|node| node.id == concept).unwrap();
+        node.asset = Some("original".into());
+        node.reference_assets = vec!["other".into()];
+        node.selected_variant = Some("original".into());
+        app.prepare_concept_image_variation(&concept, "other").unwrap();
+        let input = inputs::compile_with_options(app.p(), None, None, &app.kind, &app.model,
+            &app.prompt, inputs::CompileOptions { variants: &app.generation_variants, camera: None }).unwrap();
+        assert_eq!(input.references[0].asset_id, "other");
+        assert_eq!(app.p().nodes.iter().find(|node| node.id == concept).unwrap().selected_image_id(), Some("original"));
+        assert!(app.generation_node.is_none());
+        assert!(app.p().jobs.is_empty());
     }
 }
