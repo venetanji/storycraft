@@ -1,5 +1,8 @@
 # Storycraft
 
+Prompt authors and compiler contributors must read the
+[prompt authoring guide](docs/PROMPT-AUTHORING.md) before preparing new shots.
+
 Storycraft is a native Linux workspace for developing a film shot by shot. Authors connect characters and locations to shots, prepare FLUX requests, compare takes and trim a picture sequence. An external agent runs generation through the authenticated BFL Studio MCP.
 
 [Discuss shots with Codex or an external agent](docs/AGENT_CHAT.md). Chat is separate from generation.

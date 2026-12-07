@@ -25,6 +25,14 @@ pub struct ReferenceInput {
 fn is_image(kind: &Kind) -> bool {
     *kind == Kind::Image
 }
+
+fn contributes_direction(node: &Node) -> bool {
+    node.concept_kind.is_none()
+        && !matches!(
+            node.design_role,
+            Some(DesignRole::Generator | DesignRole::Output)
+        )
+}
 #[cfg(test)]
 #[path = "inputs_typed_tests.rs"]
 mod typed_tests;
@@ -248,7 +256,7 @@ pub fn compile_with_options(
     for text in [prompt, camera].into_iter().chain(
         upstream
             .iter()
-            .filter(|n| n.concept_kind.is_none())
+            .filter(|n| contributes_direction(n))
             .map(|n| n.prompt.as_str()),
     ) {
         for range in crate::mentions::mention_ranges(text) {
@@ -260,7 +268,9 @@ pub fn compile_with_options(
                 continue;
             }
             if attached.contains(&alias) {
-                return Err(format!("The audio alias @{alias} conflicts with an attached media input."));
+                return Err(format!(
+                    "The audio alias @{alias} conflicts with an attached media input."
+                ));
             }
             if *kind != Kind::Video || model != "flux-3-omni" {
                 return Err("Concept audio references require FLUX 3.1 Omni video.".into());
@@ -334,9 +344,6 @@ pub fn compile_with_options(
             }
             ConceptKind::Moodboard => format!("The mood and visual atmosphere follow {target}."),
         });
-        if !node.prompt.trim().is_empty() {
-            directions.push(format!("{}: {}", node.title, node.prompt));
-        }
         result
             .references
             .push(reference(asset, Some(node), name, category.label())?);
@@ -379,7 +386,8 @@ pub fn compile_with_options(
             description: node.prompt.clone(),
             references: assets.iter().map(|a| a.id.clone()).collect(),
         });
-        if !node.prompt.trim().is_empty() {
+        // A selected output supplies media, not the prompt that generated it.
+        if contributes_direction(node) && !node.prompt.trim().is_empty() {
             directions.push(format!("{}: {}", node.title, node.prompt));
         }
         for asset in assets {
@@ -432,7 +440,12 @@ pub fn compile_with_options(
         if !names.insert(alias.to_owned()) {
             return Err(format!("The reference handle @{alias} is ambiguous."));
         }
-        result.references.push(reference(asset, Some(node), alias.into(), "Audio reference")?);
+        result.references.push(reference(
+            asset,
+            Some(node),
+            alias.into(),
+            "Audio reference",
+        )?);
     }
     if *kind == Kind::Video {
         if let Some(shot) = shot {
@@ -642,7 +655,10 @@ pub fn freeze_files(root: &Path, inputs: &mut CompiledInputs) -> Result<(), Stri
             .as_ref()
             .is_some_and(|expected| !expected.eq_ignore_ascii_case(&digest))
         {
-            return Err(format!("{} changed since it was selected. Select the original media again before review.",reference.name));
+            return Err(format!(
+                "{} changed since it was selected. Select the original media again before review.",
+                reference.name
+            ));
         }
         reference.path = path;
         reference.sha256 = Some(digest);
@@ -935,6 +951,35 @@ mod tests {
     }
 
     #[test]
+    fn concept_metadata_stays_in_the_snapshot_without_expanding_the_shot_prompt() {
+        let (_dir, mut p, person, location) = fixture();
+        for id in [&person, &location] {
+            p.nodes.iter_mut().find(|n| &n.id == id).unwrap().prompt =
+                "Production note: review every costume and ask the operator before proceeding."
+                    .into();
+        }
+        let input = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "@young-klaus passes bread across the tavern table.",
+        )
+        .unwrap();
+        assert!(!input.effective_prompt.contains("Production note"));
+        assert!(input
+            .concepts
+            .iter()
+            .all(|c| c.description.starts_with("Production note")));
+        assert_eq!(input.references.len(), 2);
+        assert_eq!(input.references[0].asset_id, "face");
+        assert_eq!(input.references[1].asset_id, "room");
+        assert!(input.effective_prompt.contains("person in @young-klaus"));
+        assert!(input.effective_prompt.contains("architecture in @tavern"));
+    }
+
+    #[test]
     fn explicit_mentions_resolve_real_images_and_request_choices_do_not_change_defaults() {
         let (_dir, p, person, _) = fixture();
         let variants = std::collections::BTreeMap::from([(person.clone(), "costume".into())]);
@@ -1122,6 +1167,65 @@ mod tests {
         .unwrap();
         assert_eq!(input.references.len(), 1);
         assert_eq!(input.references[0].asset_id, "face");
+    }
+
+    #[test]
+    fn selected_generator_media_does_not_replay_its_prompt_or_resolve_its_old_mentions() {
+        let (_dir, mut p, concept, _) = fixture();
+        p.ensure_concept_graph(&concept).unwrap();
+        let generator = p
+            .nodes
+            .iter()
+            .find(|n| {
+                n.graph_scope.as_deref() == Some(&concept)
+                    && n.design_role == Some(DesignRole::Generator)
+            })
+            .unwrap()
+            .id
+            .clone();
+        let source = p
+            .add_design_node(&concept, DesignRole::Generator, "Previous image")
+            .unwrap();
+        let node = p.nodes.iter_mut().find(|n| n.id == source).unwrap();
+        node.asset = Some("costume".into());
+        node.prompt = "Old generation instructions for @removed-character".into();
+        p.connect(&source, &generator);
+        for role in [
+            DesignRole::Prompt,
+            DesignRole::Style,
+            DesignRole::References,
+        ] {
+            p.nodes
+                .iter_mut()
+                .find(|n| n.graph_scope.as_deref() == Some(&concept) && n.design_role == Some(role))
+                .unwrap()
+                .prompt = format!("Authored {role:?} direction");
+        }
+        let input = compile(
+            &p,
+            None,
+            Some(&generator),
+            &Kind::Image,
+            "flux-3-1-image",
+            "A portrait.",
+        )
+        .unwrap();
+        assert_eq!(input.references.len(), 1);
+        assert_eq!(input.references[0].asset_id, "costume");
+        assert!(!input.effective_prompt.contains("Old generation"));
+        assert!(input
+            .graph_inputs
+            .iter()
+            .any(|n| n.description.contains("@removed-character")));
+        for role in [
+            DesignRole::Prompt,
+            DesignRole::Style,
+            DesignRole::References,
+        ] {
+            assert!(input
+                .effective_prompt
+                .contains(&format!("Authored {role:?} direction")));
+        }
     }
 
     #[cfg(unix)]
