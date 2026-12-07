@@ -379,8 +379,7 @@ function runMode(mode='node') {
   check(['node','downstream','all'].includes(mode),'Unknown Studio run scope.');
   return mode;
 }
-async function getRun(call,r) {
-  const detail=await call('get_canvas_run',{projectId:r.projectId,runId:r.runId});
+function describeRun(detail,r) {
   check(detail.projectId===r.projectId && detail.run?.id===r.runId,'Studio returned another run.');
   const mode=runMode(r.mode);
   const steps=(detail.run.steps??[]).map(step=>{
@@ -394,6 +393,9 @@ async function getRun(call,r) {
   const nodeStatus=matching[0]?.status??null;
   return {projectId:r.projectId,nodeId:r.nodeId,runId:r.runId,mode,runStatus,nodeStatus,
     status:mode==='node'?nodeStatus:runStatus,outputs:matching.flatMap(step=>step.outputs),steps,detail};
+}
+async function getRun(call,r) {
+  return describeRun(await call('get_canvas_run',{projectId:r.projectId,runId:r.runId}),r);
 }
 
 async function read(call,r,withRun=false) {
@@ -432,7 +434,7 @@ function mergeSettings(node,patch) {
   }
   return card;
 }
-export async function operate(call,r) {
+export async function operate(call,r,{beforeSubmit}={}) {
   check(scope[r.action] && typeof r.projectId==='string' && typeof r.nodeId==='string','Expected an action, projectId and nodeId.');
   if (r.action==='status') {check(r.runId,'A durable runId is required.');return getRun(call,r);}
   const state=await read(call,r,['read','select'].includes(r.action));
@@ -460,9 +462,11 @@ export async function operate(call,r) {
   if (r.action==='run') {
     const q=r.approvedQuote;
     check(q && q.projectId===projectId && q.nodeId===nodeId && q.revision===revision && (q.mode??'node')===mode && q.target===target && q.quote===q.detail?.quote && q.maxCredits===q.detail?.credits && typeof q.quote==='string' && typeof q.fresh==='boolean' && Number.isFinite(q.maxCredits),'Approved quote does not match this node and revision.');
+    if(beforeSubmit) await beforeSubmit();
     const detail=await call('run_canvas',{projectId,...providerScope,fresh:q.fresh,quote:q.quote,maxCredits:q.maxCredits,operationId:r.operationId});
     const runId=detail.runId??detail.run?.id;
     check(runId,'Studio returned no run ID; reconcile the operation before submitting again.');
+    if(Array.isArray(detail.run?.steps)) return {...describeRun(detail,{...r,mode,runId}),target};
     return {projectId,nodeId,mode,target,runId,status:detail.run?.state??detail.state,detail};
   }
   check(revision===r.expectedRevision,'The canvas revision changed. Refresh before saving.');

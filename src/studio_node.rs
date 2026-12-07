@@ -13,6 +13,8 @@ use std::{
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct NodeRun {
     pub(super) operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) batch: Option<crate::canvas_batch::BatchEntry>,
     #[serde(default)]
     pub(super) run_id: String,
     #[serde(default)]
@@ -40,6 +42,8 @@ struct Editor {
     error: String,
     pending: Option<(String, mpsc::Receiver<Result<Value, String>>)>,
     next_poll: Option<Instant>,
+    last_progress: Option<Value>,
+    unchanged_polls: u32,
     preview: Option<String>,
     library_id: String,
     recovery_id: String,
@@ -114,6 +118,18 @@ fn active(status: &str) -> bool {
             | "in_progress"
             | "active"
             | "starting"
+    )
+}
+
+fn poll_backoff(previous: Option<&Value>, progress: &Value, unchanged: u32) -> (u32, Duration) {
+    let unchanged = if previous == Some(progress) {
+        unchanged.saturating_add(1)
+    } else {
+        0
+    };
+    (
+        unchanged,
+        Duration::from_secs(30 * (1_u64 << unchanged.min(2))),
     )
 }
 fn field_name(name: &str) -> String {
@@ -358,8 +374,19 @@ impl App {
                                     if let Some(outputs) = r["outputs"].as_array() {
                                         run.outputs = outputs.clone();
                                     }
-                                    editor.next_poll = (action == "run" || active(&run.status))
-                                        .then(|| Instant::now() + Duration::from_secs(4));
+                                    if let Some(batch) = &mut run.batch {
+                                        batch.error.clear();
+                                    }
+                                    let progress = json!({"status":run.status,"outputs":run.outputs,"steps":run.steps});
+                                    let (unchanged, delay) = poll_backoff(
+                                        editor.last_progress.as_ref(),
+                                        &progress,
+                                        editor.unchanged_polls,
+                                    );
+                                    editor.unchanged_polls = unchanged;
+                                    editor.last_progress = Some(progress);
+                                    editor.next_poll =
+                                        active(&run.status).then(|| Instant::now() + delay);
                                 }
                             }
                             _ => {
@@ -759,6 +786,27 @@ fn target_last_error(app: &mut App, key: &Target) {
 #[cfg(test)]
 mod alias_compatibility_tests {
     use super::*;
+
+    #[test]
+    fn unchanged_studio_progress_uses_bounded_backoff_and_progress_resets_it() {
+        let progress = json!({"status":"submitted","outputs":[]});
+        assert_eq!(poll_backoff(None, &progress, 0).1.as_secs(), 30);
+        let (count, delay) = poll_backoff(Some(&progress), &progress, 0);
+        assert_eq!((count, delay.as_secs()), (1, 60));
+        assert_eq!(
+            poll_backoff(Some(&progress), &progress, count).1.as_secs(),
+            120
+        );
+        assert_eq!(
+            poll_backoff(Some(&progress), &progress, u32::MAX)
+                .1
+                .as_secs(),
+            120
+        );
+        let changed = json!({"status":"ready","outputs":["take"]});
+        assert_eq!(poll_backoff(Some(&progress), &changed, 99).1.as_secs(), 30);
+        assert!(!active("ready"));
+    }
 
     #[test]
     fn old_saved_board_gains_only_missing_aliases() {

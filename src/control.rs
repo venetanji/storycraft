@@ -892,6 +892,7 @@ impl App {
             self.reset_selection();
         }
         if result.is_ok()
+            && !method.starts_with("canvas.batch_")
             && old_workspace != serde_json::to_value(&self.w).map_err(|e| e.to_string())?
             && self.p().id == before.id
             && serde_json::to_value(self.p()).map_err(|e| e.to_string())?
@@ -1002,6 +1003,7 @@ fn query(workspace: &Workspace, method: &str, params: &Value) -> Option<Result<V
             json!({"projects":workspace.projects.iter().map(|p|json!({"project_id":p.id,"name":p.name,"scenes":p.scenes.len(),"shots":p.shots.len(),"concepts":p.nodes.iter().filter(|n|n.concept_kind.is_some()).count(),"assets":p.assets.len(),"jobs":p.jobs.len()})).collect::<Vec<_>>()}),
         ),
         "projects.get" => project(workspace, params).and_then(|p| encode(json!({"project":p}))),
+        "canvas.batch_get" => crate::canvas_batch::get(workspace, params),
         "categories.list" => project(workspace, params)
             .and_then(|p| encode(json!({"categories":p.concept_categories()}))),
         "concepts.list" => project(workspace, params).and_then(|p| {
@@ -1233,6 +1235,9 @@ fn mutate_document(
             workspace.active = workspace.projects.len() - 1;
         }
         return Ok(result);
+    }
+    if method.starts_with("canvas.batch_") {
+        return crate::canvas_batch::mutate(workspace, method, params);
     }
     let p = project_mut(workspace, params)?;
     match method {

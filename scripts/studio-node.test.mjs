@@ -52,6 +52,18 @@ test('quote and explicit run remain scoped to exactly one approved node',async()
   assert.deepEqual(calls.at(-1)[1],{projectId:'board',target:'node:video',mode:'node',fresh:true,quote:'quote-token',maxCredits:7,operationId:'op'});
   await assert.rejects(operate(call,{...args,approvedQuote:{...q,nodeId:'different'}}),/does not match/);
 });
+
+test('an immediately completed run returns its exact outputs without a status round trip',async()=>{
+  const f=fixture();
+  const call=async(name,args)=>name==='run_canvas'?{projectId:'board',run:{id:'run',state:'ready',steps:[
+    {key:'node:video',state:'ready',requestId:'req',outputIds:['new-take']}
+  ]}}:f.call(name,args);
+  const approvedQuote=await operate(call,{...base,action:'quote',fresh:true});
+  const r=await operate(call,{...base,action:'run',approvedQuote,operationId:'op'});
+  assert.equal(r.status,'ready');assert.equal(r.outputs[0].assetId,'new-take');
+  assert.equal(r.outputs[0].nodeId,'node');assert.equal(r.outputs[0].requestId,'req');
+  assert.equal(f.calls.filter(([tool])=>tool==='get_canvas_run').length,0);
+});
 test('select verifies output provenance and supports a supplied Library asset',async()=>{
   const {call}=fixture();const req={...base,action:'select',operationId:'op',expectedRevision:7,runId:'run'};
   await assert.rejects(operate(call,{...req,assetId:'wrong'}),/verified output/);

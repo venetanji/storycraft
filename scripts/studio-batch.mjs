@@ -1,0 +1,160 @@
+import {randomUUID} from 'node:crypto';
+import {operate} from './studio-node.mjs';
+
+const check=(ok,message)=>{if(!ok) throw Error(message);};
+const terminal=status=>['ready','completed','failed','cancelled','canceled','rejected'].includes(status);
+class NoDispatchSlot extends Error {}
+export async function concurrent(items,limit,work) {
+  const results=new Array(items.length);
+  let next=0;
+  await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{
+    for (;;) {
+      const index=next++;
+      if(index>=items.length) return;
+      try {results[index]={ok:true,value:await work(items[index])};}
+      catch(error) {results[index]={ok:false,error:error.message};}
+    }
+  }));
+  return results;
+}
+function validateTargets(project,targets) {
+  check(Array.isArray(targets)&&targets.length>0&&targets.length<=8,'Choose 1-8 independent canvas nodes.');
+  const seen=new Set();
+  for(const t of targets) {
+    check(typeof t.canvas_id==='string'&&typeof t.node_id==='string','Canvas and node IDs are required.');
+    check(!seen.has(t.canvas_id+':'+t.node_id),'Duplicate batch target.');
+    seen.add(t.canvas_id+':'+t.node_id);
+    check(project.board_library?.boards.some(b=>b.id===t.canvas_id&&b.cards.some(c=>c.id===t.node_id)),'Batch node is not on this project canvas.');
+  }
+}
+function limit(n=4) {check(Number.isInteger(n)&&n>=1&&n<=8,'Concurrency must be 1-8.');return n;}
+function summary(state) {
+  const counts={};
+  const entries=state.entries.map(e=>{
+    const r=e.run;counts[r.status]=(counts[r.status]??0)+1;
+    return {canvas_id:e.canvas_id,node_id:e.node_id,operation_id:r.operation,run_id:r.run_id||null,
+      status:r.status,outputs:r.outputs,error:r.batch.error||null};
+  });
+  const checks=state.entries.filter(e=>e.run.run_id&&!terminal(e.run.status)).map(e=>e.run.batch.next_check_ms);
+  return {project_id:state.project_id,batch_id:state.batch_id,total:entries.length,counts,entries,
+    next_check_after_ms:checks.length?Math.max(0,Math.min(...checks)-state.now_ms):null,
+    recovery_required:entries.some(e=>e.status==='submission_unknown')};
+}
+function context(params,batchId=params.batch_id) {
+  return {project_id:params.project_id,batch_id:batchId};
+}
+function mutation(base,entry) {
+  return {...base,provider_operation_id:entry.run.operation,operation_id:randomUUID()};
+}
+async function record(local,base,entry,result) {
+  await local('canvas.batch_record',{...mutation(base,entry),run_id:result.runId,
+    status:result.status??'submitted',outputs:result.outputs??[]});
+}
+async function unavailable(local,base,entry) {
+  // Never retry a paid call, even when Studio may have accepted before timing out.
+  await local('canvas.batch_record',{...mutation(base,entry),unavailable:true});
+}
+
+export async function batchCommand(method,params,{local,withStudio}) {
+  if(method==='canvas.quote_batch') {
+    const {project}=await local('projects.get',{project_id:params.project_id});
+    validateTargets(project,params.targets);
+    const concurrency=limit(params.concurrency);
+    return withStudio(async call=>{
+      const results=await concurrent(params.targets,concurrency,async t=>({
+        ...t,provider_operation_id:randomUUID(),approved_quote:await operate(call,{
+          projectId:t.canvas_id,nodeId:t.node_id,action:'quote',mode:'node',fresh:true})
+      }));
+      const failures=results.filter(r=>!r.ok);
+      check(!failures.length,'Batch quote incomplete: '+failures.map(r=>r.error).join('; '));
+      const entries=results.map(r=>r.value);
+      check(entries.every(e=>e.approved_quote.waiting===0&&e.approved_quote.steps.length===1),'Resolve upstream selections before quoting an independent batch.');
+      return {project_id:params.project_id,concurrency,entries,
+        maxCredits:entries.reduce((total,e)=>total+e.approved_quote.maxCredits,0)};
+    },['read_canvas','quote_canvas']);
+  }
+  if(method==='canvas.run_batch') {
+    check(params.confirm===true&&typeof params.operation_id==='string'&&params.operation_id,'Explicit confirmation and a stable batch operation ID are required.');
+    const approved=params.approved_batch;
+    check(approved?.project_id===params.project_id,'Approved batch belongs to another project.');
+    const concurrency=limit(approved.concurrency);
+    check(Array.isArray(approved.entries)&&approved.entries.length>0&&approved.entries.length<=8,'Choose 1-8 approved nodes.');
+    check(approved.entries.every(e=>Number.isFinite(e.approved_quote?.maxCredits)&&e.approved_quote.maxCredits>=0)&&
+      approved.maxCredits===approved.entries.reduce((sum,e)=>sum+e.approved_quote.maxCredits,0),'Batch credit ceiling does not match the approved node quotes.');
+    await local('canvas.batch_prepare',{project_id:params.project_id,operation_id:params.operation_id,concurrency,entries:approved.entries});
+    const base=context(params,params.operation_id);
+    // Re-read the live journal: an idempotent prepare reply can be an old snapshot.
+    let state=await local('canvas.batch_get',base);
+    let pending=state.entries.filter(e=>e.run.status==='pending'&&!e.run.run_id);
+    if(pending.length) await withStudio(async call=>{
+      for(let wave=0;pending.length&&wave<8;wave++) {
+        let claimed=0;
+        await concurrent(pending,concurrency,async e=>{
+          let dispatching=false;
+          try {
+            const result=await operate(call,{projectId:e.canvas_id,nodeId:e.node_id,action:'run',
+              operationId:e.run.operation,approvedQuote:e.run.batch.approved_quote},{beforeSubmit:async()=>{
+                const claim=await local('canvas.batch_claim',mutation(base,e));
+                if(!claim.claimed) throw new NoDispatchSlot();
+                claimed++;dispatching=true;
+              }});
+            await record(local,base,e,result);
+          } catch(error) {
+            if(dispatching) await unavailable(local,base,e);
+            else if(!(error instanceof NoDispatchSlot)) await local('canvas.batch_reject',mutation(base,e));
+          }
+        });
+        if(!claimed) break;
+        const current=await local('canvas.batch_get',base);
+        pending=current.entries.filter(e=>e.run.status==='pending'&&!e.run.run_id);
+      }
+    },['read_canvas','run_canvas']);
+    state=await local('canvas.batch_get',base);
+    return summary(state);
+  }
+  if(method==='canvas.batch_status') {
+    const base=context(params);
+    let state=await local('canvas.batch_get',base);
+    const recoveries=params.recoveries??[];
+    check(Array.isArray(recoveries)&&recoveries.length<=8,'At most eight recovery run IDs are allowed.');
+    const supplied=new Map();
+    for(const r of recoveries) {
+      const entry=state.entries.find(e=>e.run.operation===r.provider_operation_id);
+      check(entry&&typeof r.run_id==='string'&&r.run_id&&!supplied.has(r.provider_operation_id),'Recovery must identify one existing batch operation.');
+      check(!entry.run.run_id||entry.run.run_id===r.run_id,'Recovery cannot replace a saved run identity.');
+      supplied.set(r.provider_operation_id,r.run_id);
+    }
+    const due=state.entries.filter(e=>supplied.has(e.run.operation)||
+      (e.run.run_id&&!terminal(e.run.status)&&e.run.batch.next_check_ms<=state.now_ms));
+    if(!due.length) return summary(state);
+    const concurrency=limit(state.entries[0].run.batch.concurrency);
+    const groups=new Map();
+    for(const e of due) {
+      if(!supplied.has(e.run.operation)) {
+        const lease=await local('canvas.batch_check',mutation(base,e));
+        if(!lease.due) continue;
+      }
+      const runId=supplied.get(e.run.operation)??e.run.run_id;
+      const key=e.canvas_id+':'+runId;
+      if(!groups.has(key)) groups.set(key,{canvasId:e.canvas_id,runId,entries:[]});
+      groups.get(key).entries.push(e);
+    }
+    if(groups.size) await withStudio(async call=>{
+      await concurrent([...groups.values()],concurrency,async group=>{
+        let detail;
+        try {detail=await call('get_canvas_run',{projectId:group.canvasId,runId:group.runId});}
+        catch {for(const e of group.entries) await unavailable(local,base,e);return;}
+        for(const e of group.entries) {
+          try {
+            const result=await operate(async()=>detail,{projectId:e.canvas_id,nodeId:e.node_id,
+              action:'status',runId:group.runId,mode:'node'});
+            await record(local,base,e,result);
+          } catch {await unavailable(local,base,e);}
+        }
+      });
+    },['get_canvas_run']);
+    state=await local('canvas.batch_get',base);
+    return summary(state);
+  }
+  throw Error('Unknown Studio batch method.');
+}
