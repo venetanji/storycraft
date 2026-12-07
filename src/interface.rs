@@ -1550,25 +1550,28 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                let counts = format!("{} assets  /  {} jobs", self.p().assets.len(), self.p().jobs.len());
+                let counts_width = ui.fonts(|fonts| fonts.layout_no_wrap(
+                    counts.clone(), egui::FontId::proportional(12.), MUTED,
+                ).size().x);
+                ui.allocate_ui_with_layout(
+                    ui.available_size(),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
                     ui.label(RichText::new("STORYCRAFT").size(12.).strong());
                     ui.separator();
                     if self.file_task.is_some() {
                         ui.add(egui::Spinner::new().size(12.));
                     }
                     ui.add_sized(
-                        [(ui.available_width() - 135.).max(0.), 18.],
+                        [(ui.available_width() - counts_width - 12.).max(0.), 18.],
                         egui::Label::new(RichText::new(&self.notice).size(12.).color(MUTED))
                             .truncate(),
                     )
                     .on_hover_text(&self.notice);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "{} assets  /  {} jobs",
-                                self.p().assets.len(),
-                                self.p().jobs.len()
-                            ))
+                            RichText::new(counts)
                             .size(12.)
                             .color(MUTED),
                         );
@@ -3131,20 +3134,25 @@ impl App {
                                 });
                                 let color = library_job_indicator(ui, *state, reduce_motion);
                                 ui.label(RichText::new(label).color(color));
-                                if wide && *state == Attention && !job.download_error.is_empty() {
+                                if wide && !open && *state == Attention && !job.download_error.is_empty() {
                                     let reason = job.download_error.split(". ").next().unwrap_or_default();
-                                    let width = (ui.available_width() - 90.).clamp(0., 280.);
+                                    let width = (ui.available_width() - 98.).clamp(0., 280.);
                                     if width > 100. {
                                         ui.add_sized([width, 24.], egui::Label::new(RichText::new(reason).color(MUTED)).truncate())
                                             .on_hover_text(&job.download_error);
                                     }
                                 }
-                                if control_chip(ui, "Details", open).clicked() {
+                                if control_button(ui, if open { "Hide details" } else { "Details" }).clicked() {
                                     open = !open;
                                 }
                             });
                             if open {
-                                self.job_list(ui, vec![job.clone()]);
+                                ui.add_space(4.);
+                                ui.indent("inline_details", |ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.;
+                                    self.job_details(ui, job);
+                                });
+                                ui.add_space(8.);
                             }
                         });
                         ui.data_mut(|data| data.insert_temp(details, open));
@@ -4930,8 +4938,65 @@ mod production_tests {
             let frame = draw(true);
             assert!(contains(&frame, "Studio request blocked"));
             assert!(contains(&frame, "Completed history"));
-            assert!(!contains(&frame, "Request / receipt"));
+            assert!(!contains(&frame, "Request and receipt"));
         }
+    }
+
+    #[test]
+    fn footer_margin_keeps_both_labels_vertically_centered() {
+        let (_dir, ctx, mut app) = fixture();
+        let frame = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 620.))),
+            ..Default::default()
+        }, |ctx| app.header(ctx));
+        let footer = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if r.fill == PANEL && r.rect.width() > 890.
+                && r.rect.top() > 550. => Some(r.rect),
+            _ => None,
+        }).expect("footer is painted");
+        for label in ["STORYCRAFT", "0 assets  /  0 jobs"] {
+            let center = frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label =>
+                    Some(t.pos.y + t.galley.size().y * 0.5),
+                _ => None,
+            }).expect("footer label visible");
+            assert!((center - footer.center().y).abs() <= 1.5,
+                "label {label} y={center}, footer={footer:?}");
+        }
+    }
+
+    #[test]
+    fn expanded_library_job_explains_the_error_once_and_keeps_recovery_first() {
+        let (_dir, ctx, mut app) = fixture();
+        app.pm().jobs.push(Job {
+            id: "failed-take".into(), kind: Kind::Video, status: "completed".into(),
+            download_error: "Studio permission is missing for this step. Check the connected account.".into(),
+            ..Default::default()
+        });
+        let mut last = Vec::new();
+        for _ in 0..14 {
+            let frame = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(910., 620.))),
+                ..Default::default()
+            }, |ctx| egui::CentralPanel::default().show(ctx, |ui| {
+                let id = ui.make_persistent_id(("library_activity", &app.p().id));
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true);
+                state.set_open(true);
+                state.store(ctx);
+                ui.data_mut(|data| data.insert_temp(id.with(("job_details", "failed-take", "")), true));
+                app.library_generation_activity(ui);
+            }).inner);
+            last = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
+                _ => None,
+            }).collect();
+        }
+        let get = |label: &str| last.iter().find(|(text, _)| text == label).map(|(_, y)| *y);
+        assert_eq!(last.iter().filter(|(text, _)| text.contains("Studio permission is missing")).count(), 1);
+        assert!(get("Download failed").is_some());
+        assert!(get("VIDEO / Download failed").is_none());
+        assert!(get("Retry download").unwrap() < get("Request and receipt").unwrap());
+        assert!(get("Hide details").is_some());
     }
 
     #[test]
