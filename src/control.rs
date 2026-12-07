@@ -1,13 +1,15 @@
 use super::*;
+use crate::platform::PrivateOptions;
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    net::{UnixListener, UnixStream},
+};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -39,6 +41,18 @@ pub struct ControlCall {
     deadline: Instant,
 }
 
+// There is deliberately no unauthenticated fallback listener.
+#[cfg(windows)]
+pub struct Controller {
+    journal: Journal,
+}
+#[cfg(windows)]
+impl Controller {
+    pub fn start(_: &Path, _: ui_channel::Sender<Event>) -> Result<Self, String> {
+        Err("This Windows preview supports local editing; Studio requires the private Unix MCP bridge.".into())
+    }
+}
+#[cfg(unix)]
 pub struct Controller {
     path: PathBuf,
     identity: (u64, u64),
@@ -47,6 +61,7 @@ pub struct Controller {
     _owner: File,
     journal: Journal,
 }
+#[cfg(unix)]
 impl Controller {
     pub fn start(root: &Path, tx: ui_channel::Sender<Event>) -> Result<Self, String> {
         fs::create_dir_all(root).map_err(|e| e.to_string())?;
@@ -74,7 +89,7 @@ impl Controller {
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
+                .private_file()
                 .open(&owner_path)
                 .map_err(|e| e.to_string())?,
             Err(e) => return Err(e.to_string()),
@@ -198,6 +213,7 @@ impl Controller {
         })
     }
 }
+#[cfg(unix)]
 impl Drop for Controller {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -209,6 +225,7 @@ impl Drop for Controller {
         }
     }
 }
+#[cfg(unix)]
 fn socket_identity(path: &Path) -> Option<(u64, u64)> {
     let m = fs::symlink_metadata(path).ok()?;
     m.file_type().is_socket().then_some((m.dev(), m.ino()))
@@ -216,6 +233,7 @@ fn socket_identity(path: &Path) -> Option<(u64, u64)> {
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"id":id,"error":{"code":code,"message":message}})
 }
+#[cfg(unix)]
 fn write_frame(stream: &mut UnixStream, value: &Value) -> Result<(), String> {
     stream
         .set_write_timeout(Some(REQUEST_TIMEOUT))
@@ -232,6 +250,7 @@ fn write_frame(stream: &mut UnixStream, value: &Value) -> Result<(), String> {
     bytes.push(b'\n');
     stream.write_all(&bytes).map_err(|e| e.to_string())
 }
+#[cfg(unix)]
 fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut bytes = Vec::new();
@@ -273,6 +292,7 @@ fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
     }
     Ok(request)
 }
+#[cfg(unix)]
 fn serve_client(mut stream: UnixStream, tx: ui_channel::Sender<Event>, stop: &AtomicBool) {
     let request = match read_request(&mut stream) {
         Ok(request) => request,
@@ -403,7 +423,7 @@ impl Journal {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
+                .private_file()
                 .open(&temp)
                 .map_err(|e| e.to_string())?;
             file.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -571,6 +591,7 @@ fn clone_project(
         shot.anchor_asset = None;
         shot.video_asset = None;
         shot.output_assets.clear();
+        shot.take_edits.clear();
         shot.use_anchor = false;
         shot.edit = None;
         shot.continuity = None;
@@ -1554,7 +1575,7 @@ fn import_asset(project: &mut Project, params: &Value, root: &Path) -> Result<Va
         let mut to = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .private_file()
             .open(&temp)
             .map_err(|e| e.to_string())?;
         let copied = std::io::copy(&mut from, &mut to).map_err(|e| e.to_string())?;
@@ -1599,7 +1620,7 @@ fn import_asset(project: &mut Project, params: &Value, root: &Path) -> Result<Va
     Ok(result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

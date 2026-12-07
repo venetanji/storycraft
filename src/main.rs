@@ -1,3 +1,5 @@
+mod platform;
+use platform::PrivateOptions;
 mod api;
 mod app_runtime;
 mod bfl;
@@ -24,6 +26,7 @@ mod model;
 mod output;
 mod preview;
 mod project_io;
+mod regenerate;
 mod sequence;
 mod sequencer_ui;
 mod store;
@@ -385,7 +388,12 @@ impl App {
             }
         }
         self.page = Page::Storyboard;
-        self.review_generation();
+        self.show_inspector = Some(true);
+        self.ui.regen = self
+            .generation_shot
+            .clone()
+            .map(|s| (self.p().id.clone(), s));
+        self.notice.clear();
     }
     fn import_project(&mut self) {
         let active = self.p().id.clone();
@@ -409,6 +417,7 @@ impl App {
         }
     }
     fn reset_selection(&mut self) {
+        self.close_regen();
         self.ui.shot_search.clear();
         self.design = Default::default();
         self.selected = None;
@@ -658,6 +667,9 @@ impl App {
         }
     }
     fn submit_prepared(&mut self, prepared: PreparedGeneration) -> Result<String, String> {
+        if cfg!(windows) && prepared.backend == Backend::BflStudio {
+            return Err(platform::WINDOWS_STUDIO.into());
+        }
         if prepared.backend != self.w.backend
             || (prepared.backend == Backend::Easel && prepared.base != self.w.easel)
         {
@@ -869,6 +881,13 @@ impl App {
                             self.notice=prepared.inputs.library_bindings.iter().find(|binding|binding.status!="synced").and_then(|binding|binding.message.clone()).unwrap_or_else(||"BFL library sync is not confirmed. Resolve it before generating.".into());
                         }
                         Ok(prepared) if prepared.project==self.p().id && prepared.backend==self.w.backend && prepared.shot==self.generation_shot && prepared.node==self.generation_node && prepared.inputs.authored_prompt==self.prompt => {
+                            if self.ui.regen.is_some() && self.ui.submit_draft.as_deref()==Some(&token) {
+                                self.ui.submit_draft=None;
+                                if self.regen_matches() {
+                                    match self.submit_prepared(prepared) { Ok(_)=>self.close_regen(),Err(e)=>self.notice=e }
+                                } else {self.close_regen();}
+                                continue;
+                            }
                             self.prepared=Some(prepared);self.confirm=true;
                             self.notice="Reference images checked. Review the frozen request before submitting.".into();
                         }
@@ -1197,7 +1216,16 @@ impl App {
                 return;
             }
         }
-        match std::process::Command::new("xdg-open").arg(path).spawn() {
+        match std::process::Command::new(if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        })
+        .arg(path)
+        .spawn()
+        {
             Ok(_) => self.notice = "Opened generated output in your media viewer".into(),
             Err(e) => self.notice = format!("Could not open output: {e}"),
         }
@@ -1343,6 +1371,9 @@ impl App {
         ui.separator();
         let previous = self.w.backend;
         ui.label("Generation backend");
+        if cfg!(windows) {
+            ui.label(platform::WINDOWS_STUDIO);
+        }
         egui::ComboBox::from_id_salt("backend")
             .width(ui.available_width())
             .selected_text(self.w.backend.label())
@@ -1391,6 +1422,9 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.ui.regen.is_some() && !self.regen_matches() {
+            self.close_regen();
+        }
         self.events();
         self.poll();
         self.control_tick();
@@ -1400,40 +1434,46 @@ impl eframe::App for App {
         if !matches!(self.page, Page::Sequencer) {
             self.play = false;
         }
-        if matches!(self.page, Page::Generate | Page::Storyboard)
-            || (self.page == Page::Canvas
-                && self.design.view != design_library::DesignView::Library)
+        if self.ui.regen.is_some() && !self.regen_matches() {
+            self.close_regen();
+        }
+        if !self.ui.settings_open
+            && (matches!(self.page, Page::Generate | Page::Storyboard)
+                || (self.page == Page::Canvas
+                    && self.design.view != design_library::DesignView::Library))
         {
             self.inspector(ctx);
         }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(16, 16, 16))
-                    .inner_margin(egui::Margin::same(20)),
-            )
-            .show(ctx, |ui| {
-                if self.ui.settings_open {
-                    ui.disable();
-                }
-                if ctx.screen_rect().width() < 900.
-                    && self.show_inspector == Some(true)
-                    && matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard)
-                {
-                    return;
-                }
-                match self.page {
-                    Page::Canvas => self.canvas(ui),
-                    Page::Generate => self.library(ui, true),
-                    Page::Library => self.library(ui, false),
-                    Page::Storyboard => self.storyboard(ui),
-                    Page::Sequencer => self.sequencer(ui, dt),
-                    Page::Settings => {
-                        egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+        if !self.ui.settings_open {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(16, 16, 16))
+                        .inner_margin(egui::Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    if self.ui.settings_open {
+                        ui.disable();
                     }
-                    Page::Prompts => self.prompt_library(ui),
-                }
-            });
+                    if ctx.screen_rect().width() < 900.
+                        && self.show_inspector == Some(true)
+                        && matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard)
+                    {
+                        return;
+                    }
+                    match self.page {
+                        Page::Canvas => self.canvas(ui),
+                        Page::Generate => self.library(ui, true),
+                        Page::Library => self.library(ui, false),
+                        Page::Storyboard => self.storyboard(ui),
+                        Page::Sequencer => self.sequencer(ui, dt),
+                        Page::Settings => {
+                            egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+                        }
+                        Page::Prompts => self.prompt_library(ui),
+                    }
+                });
+        }
         self.generation_review(ctx);
         self.settings_drawer(ctx);
         if self.last_save.elapsed() > Duration::from_secs(1) {
@@ -1491,13 +1531,12 @@ fn main() -> anyhow::Result<()> {
         }
     }
     std::fs::create_dir_all(root.join("assets"))?;
-    use std::os::unix::fs::OpenOptionsExt;
     let document_owner = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
+        .private_file()
         .open(root.join("workspace-owner.lock"))?;
     document_owner.try_lock().map_err(|_|anyhow::anyhow!("This Storycraft workspace already has a document owner. Connect through its MCP socket."))?;
     let store = store::Store::open(&root.join("workspace.sqlite"))?;

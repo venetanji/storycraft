@@ -127,7 +127,10 @@ impl Project {
             }
             Kind::Video => {
                 if !same_video {
-                    shot.edit = None;
+                    if let Some(old) = shot.edit.take() {
+                        shot.take_edits.insert(old.asset_id.clone(), old);
+                    }
+                    shot.edit = shot.take_edits.remove(asset_id);
                 }
                 shot.video_asset = Some(asset_id.into());
                 if shot.anchor_asset.is_none() {
@@ -234,6 +237,17 @@ impl Project {
         {
             self.remember_shot_outputs(shot_id);
         }
+        let has_video = self
+            .shots
+            .iter()
+            .find(|s| Some(&s.id) == job.shot.as_ref())
+            .is_some_and(|s| {
+                s.video_asset.is_some()
+                    || self
+                        .assets
+                        .iter()
+                        .any(|a| Some(&a.id) == s.asset.as_ref() && a.kind == Kind::Video)
+            });
         if let Some(shot) = self
             .shots
             .iter_mut()
@@ -246,12 +260,15 @@ impl Project {
                     shot.use_anchor = true;
                 }
                 Kind::Video => {
-                    if shot.edit.as_ref().is_some_and(|edit| edit.asset_id != key) {
-                        shot.edit = None;
+                    if !shot.output_assets.contains(&key) {
+                        shot.output_assets.push(key.clone());
                     }
-                    shot.video_asset = Some(key.clone());
-                    if shot.anchor_asset.is_none() {
-                        shot.asset = Some(key.clone());
+                    // Importing a job is not an editorial choice. Only fill an empty cut.
+                    if !has_video {
+                        shot.video_asset = Some(key.clone());
+                        if shot.anchor_asset.is_none() {
+                            shot.asset = Some(key.clone());
+                        }
                     }
                 }
                 _ => {}
@@ -632,7 +649,12 @@ mod tests {
         project.select_shot_output("shot", "earlier").unwrap();
         let mut expected = before;
         expected["shots"][0]["video_asset"] = serde_json::json!("earlier");
-        expected["shots"][0].as_object_mut().unwrap().remove("edit");
+        let saved_edit = expected["shots"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("edit")
+            .unwrap();
+        expected["shots"][0]["take_edits"] = serde_json::json!({"current":saved_edit});
         expected["shots"][0]["output_assets"] = serde_json::json!(["anchor", "current", "earlier"]);
         assert_eq!(serde_json::to_value(&project).unwrap(), expected);
     }
@@ -777,7 +799,22 @@ mod tests {
             saved["shots"][0]["output_assets"],
             serde_json::json!(["imported-anchor", "current", chosen])
         );
-        let loaded: Project = serde_json::from_value(saved).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite");
+        let store = crate::store::Store::open(&path).unwrap();
+        store
+            .save(&Workspace {
+                projects: vec![serde_json::from_value(saved).unwrap()],
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        let mut loaded = crate::store::Store::open(&path)
+            .unwrap()
+            .load()
+            .unwrap()
+            .projects
+            .remove(0);
         assert_eq!(
             loaded
                 .shot_outputs("shot")
@@ -786,11 +823,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["current", "imported-anchor", chosen.as_str()]
         );
-        assert_eq!(
-            loaded.shots[0].video_asset.as_deref(),
-            Some(chosen.as_str())
-        );
+        assert_eq!(loaded.shots[0].video_asset.as_deref(), Some("current"));
+        let trim = serde_json::to_value(&loaded.shots[0].edit).unwrap();
+        assert!(!trim.is_null());
+        loaded.select_shot_output("shot", &chosen).unwrap();
         assert!(loaded.shots[0].edit.is_none());
+        loaded.select_shot_output("shot", "current").unwrap();
+        assert_eq!(serde_json::to_value(&loaded.shots[0].edit).unwrap(), trim);
     }
 
     #[test]

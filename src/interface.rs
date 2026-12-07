@@ -19,8 +19,8 @@ pub(super) enum ShotMedia {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum StoryboardView {
-    Board,
     #[default]
+    Board,
     Generations,
 }
 
@@ -34,6 +34,8 @@ pub(super) enum OutputFilter {
 
 #[derive(Default)]
 pub(super) struct UiState {
+    pub regen: Option<(String, String)>,
+    pub submit_draft: Option<String>,
     pub shot_media: ShotMedia,
     pub storyboard_view: StoryboardView,
     pub output_filter: OutputFilter,
@@ -430,16 +432,6 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(
-                            ui,
-                            Icon::Settings,
-                            "Project settings",
-                            self.ui.settings_open,
-                        )
-                        .clicked()
-                        {
-                            self.ui.settings_open = !self.ui.settings_open;
-                        }
                         if matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard) {
                             let inspector = self.show_inspector.unwrap_or(width >= 900.);
                             if icon_button(
@@ -510,7 +502,7 @@ impl App {
                 });
             });
         egui::SidePanel::left("navigation_rail")
-            .exact_width(46.)
+            .exact_width(if width >= 1020. { 132. } else { 46. })
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -518,24 +510,53 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(6, 10)),
             )
             .show(ctx, |ui| {
-                if self.ui.settings_open {
-                    ui.disable();
-                }
                 for (page, icon, label) in [
-                    (Page::Canvas, Icon::Canvas, "Design canvas"),
                     (Page::Storyboard, Icon::Board, "Production"),
-                    (Page::Sequencer, Icon::Sequence, "Sequencer"),
-                    (Page::Generate, Icon::Generate, "Generator"),
-                    (Page::Prompts, Icon::Outline, "Prompt library"),
-                    (Page::Library, Icon::Library, "Asset library"),
+                    (Page::Canvas, Icon::Canvas, "Concepts"),
+                    (Page::Library, Icon::Library, "Library"),
                 ] {
-                    if icon_button(ui, icon, label, self.page == page).clicked() {
+                    let selected = self.page == page && !self.ui.settings_open;
+                    let click = if width >= 1020. {
+                        ui.add_sized(
+                            [ui.available_width(), 34.],
+                            egui::Button::new(label).selected(selected),
+                        )
+                        .clicked()
+                    } else {
+                        icon_button(ui, icon, label, selected).clicked()
+                    };
+                    if click {
+                        self.close_regen();
+                        self.ui.settings_open = false;
                         self.page = page;
                     }
-                    ui.add_space(6.);
+                    ui.add_space(4.);
                 }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if ui
+                        .selectable_label(
+                            self.ui.settings_open,
+                            if width >= 1020. { "Settings" } else { "⚙" },
+                        )
+                        .on_hover_text("Project settings")
+                        .clicked()
+                    {
+                        self.close_regen();
+                        self.ui.settings_open = !self.ui.settings_open;
+                    }
+                    if ui
+                        .button(if width >= 1020. { "Sequencer" } else { "▶" })
+                        .on_hover_text("Open sequencer")
+                        .clicked()
+                    {
+                        self.close_regen();
+                        self.ui.settings_open = false;
+                        self.page = Page::Sequencer;
+                    }
+                });
             });
-        if self.outline_open(width)
+        if !self.ui.settings_open
+            && self.outline_open(width)
             && !(width < 900. && self.show_inspector == Some(true))
             && matches!(self.page, Page::Storyboard | Page::Generate)
         {
@@ -656,7 +677,9 @@ impl App {
                                                 {
                                                     self.selected_shot = Some(shot.id.clone());
                                                     self.selected_scene = Some(scene.id.clone());
-                                                    self.show_inspector = Some(true);
+                                                    self.ui.storyboard_view =
+                                                        StoryboardView::Generations;
+                                                    self.show_inspector = Some(false);
                                                 }
                                             }
                                         });
@@ -973,10 +996,17 @@ impl App {
     }
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
+        if self.ui.regen.is_some() {
+            self.regeneration_drawer(ctx);
+            return;
+        }
         if !self
             .show_inspector
             .unwrap_or(ctx.screen_rect().width() >= 900.)
         {
+            return;
+        }
+        if self.page == Page::Storyboard && self.show_inspector != Some(true) {
             return;
         }
         let compact = ctx.screen_rect().width() < 900.;
@@ -1325,42 +1355,20 @@ impl App {
         if !self.ui.settings_open {
             return;
         }
-        let screen = ctx.screen_rect();
-        let width = (screen.width() - 48.).clamp(240., 420.);
-        let height = (screen.height() - 120.).max(180.);
-        let id = egui::Id::new("project_settings_drawer");
-        let area =
-            egui::Modal::default_area(id).anchor(egui::Align2::RIGHT_TOP, Vec2::new(-8., 56.));
-        let response = egui::Modal::new(id)
-            .area(area)
-            .backdrop_color(Color32::from_black_alpha(120))
-            .frame(panel_frame().inner_margin(16))
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                ui.set_min_height(height);
-                let mut close = false;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Project settings").size(18.).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close =
-                            icon_button(ui, Icon::Close, "Close settings (Esc)", false).clicked();
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("project_settings_content")
-                    .max_height(height - 70.)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.settings(ui));
-                ui.separator();
-                ui.label(
-                    RichText::new("Changes save automatically.")
-                        .size(12.)
-                        .color(MUTED),
-                );
-                close
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Settings");
+                if ui.button("Back to workspace").clicked() {
+                    self.ui.settings_open = false;
+                }
             });
-        if response.inner || response.should_close() {
+            ui.separator();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.set_max_width(760.);
+                self.settings(ui);
+            });
+        });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.ui.settings_open = false;
         }
     }
@@ -1995,16 +2003,13 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Production").size(15.).strong());
             ui.add_space(4.);
-            ui.selectable_value(
-                &mut self.ui.storyboard_view,
-                StoryboardView::Generations,
-                "Generate",
-            );
-            ui.selectable_value(
-                &mut self.ui.storyboard_view,
-                StoryboardView::Board,
-                "Storyboard",
-            );
+            if self.ui.storyboard_view == StoryboardView::Generations
+                && ui.button("‹ Scene").clicked()
+            {
+                self.close_regen();
+                self.ui.storyboard_view = StoryboardView::Board;
+                self.show_inspector = Some(false);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Add shot").clicked() {
                     self.add_shot();
@@ -2118,35 +2123,37 @@ impl App {
             .cloned()
             .collect();
         ui.horizontal(|ui| {
-            for (filter, label, count) in [
-                (OutputFilter::All, "All", outputs.len()),
-                (
-                    OutputFilter::Images,
-                    "Images",
-                    outputs.iter().filter(|a| a.kind == Kind::Image).count(),
-                ),
-                (
-                    OutputFilter::Videos,
-                    "Videos",
-                    outputs.iter().filter(|a| a.kind == Kind::Video).count(),
-                ),
-            ] {
-                ui.selectable_value(
-                    &mut self.ui.output_filter,
-                    filter,
-                    format!("{label}  {count}"),
-                );
-            }
+            ui.strong("Takes");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(if shot.video_asset.is_some() {
+                        "Regenerate"
+                    } else {
+                        "Generate take"
+                    })
+                    .clicked()
+                {
+                    if let Some(index) = self.p().shots.iter().position(|s| s.id == shot.id) {
+                        self.stage_shot_generation(index, Kind::Video);
+                    }
+                }
+            });
         });
-        ui.separator();
-        let filtered: Vec<_> = outputs
+        if let Some(job) = self
+            .p()
+            .jobs
             .iter()
-            .filter(|a| match self.ui.output_filter {
-                OutputFilter::Images => a.kind == Kind::Image,
-                OutputFilter::Videos => a.kind == Kind::Video,
-                OutputFilter::All => true,
-            })
-            .collect();
+            .rev()
+            .find(|j| j.shot.as_ref() == Some(&shot.id))
+        {
+            ui.small(if job.status == "awaiting_agent" {
+                "Waiting for external Studio agent".into()
+            } else {
+                format!("Latest request: {}", job.status_label())
+            });
+        }
+        ui.separator();
+        let filtered: Vec<_> = outputs.iter().collect();
         let mut preview_id = self
             .ui
             .preview_output
@@ -2187,10 +2194,10 @@ impl App {
                         shot.anchor_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
                     };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if selected { "Selected for shot" } else { "Previewing take" }).size(12.).color(MUTED))
+                        ui.label(RichText::new(if selected { "In cut" } else { "Previewing take" }).size(12.).color(MUTED))
                             .on_hover_text(&asset.name);
                         if !selected {
-                            let label = if asset.kind == Kind::Video { "Use as shot video" } else { "Use as anchor" };
+                            let label = if asset.kind == Kind::Video { "Use in cut" } else { "Use as anchor" };
                             if ui.button(label).clicked() {
                                 self.notice = match self.pm().select_shot_output(&shot.id, &asset.id) {
                                     Ok(()) => {
@@ -2232,20 +2239,10 @@ impl App {
                 ),
                 OutputFilter::All => (
                     "No outputs generated yet",
-                    "Use Image or Video in the inspector to create this shot's first output.",
+                    "Generate the first take for this shot.",
                 ),
             };
             empty_state(ui, title, body, Icon::Image);
-            if !self
-                .show_inspector
-                .unwrap_or(ui.ctx().screen_rect().width() >= 900.)
-            {
-                ui.vertical_centered(|ui| {
-                    if ui.button("Show generation settings").clicked() {
-                        self.show_inspector = Some(true);
-                    }
-                });
-            }
         }
     }
 
@@ -2327,7 +2324,12 @@ impl App {
                 self.add_scene();
             }
             ui.menu_button("More", |ui| {
-                if ui.button("Locations & concepts").clicked() {
+                if ui.button("Standalone generator").clicked() {
+                    self.page = Page::Generate;
+                    self.show_inspector = Some(true);
+                    ui.close_menu();
+                }
+                if ui.button("Prompt library").clicked() {
                     self.prompt_category = "Locations".into();
                     self.search.clear();
                     self.page = Page::Prompts;
@@ -2502,7 +2504,8 @@ impl App {
                                     .clicked()
                                 {
                                     self.selected_shot = Some(shot.id.clone());
-                                    self.show_inspector = Some(true);
+                                    self.ui.storyboard_view = StoryboardView::Generations;
+                                    self.show_inspector = Some(false);
                                 }
                                 if (index + 1) % columns == 0 {
                                     ui.end_row();

@@ -221,6 +221,8 @@ pub struct Shot {
     pub use_anchor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<crate::continuity::ShotEdit>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub take_edits: std::collections::BTreeMap<String, crate::continuity::ShotEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuity: Option<crate::continuity::BoundaryReference>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

@@ -3660,6 +3660,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "image",
+ "libc",
  "libmpv2",
  "libmpv2-sys",
  "reqwest",

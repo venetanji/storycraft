@@ -1,8 +1,8 @@
+use crate::platform::PrivateOptions;
 use crate::{continuity::VideoInfo, model::Kind};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
@@ -83,12 +83,17 @@ fn import_from_roots(
     {
         return Err("Only canonical local project media files can be imported".into());
     }
-    // These Linux flags prevent a replaced symlink or FIFO from changing the opened source.
+    // Use the target's values, not Linux constants on Darwin.
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(unix)]
     let mut from = OpenOptions::new()
         .read(true)
-        .custom_flags(0o400000 | 0o4000)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&source)
         .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let mut from: File = return Err("Studio import requires the private Unix MCP bridge.".into());
     check_size(
         &from.metadata().map_err(|error| error.to_string())?,
         expected_bytes,
@@ -97,7 +102,7 @@ fn import_from_roots(
     let mut to = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .private_file()
         .open(&temporary_path)
         .map_err(|error| error.to_string())?;
     let temporary = Temporary(temporary_path);
@@ -394,7 +399,7 @@ fn create_preview(destination: &Path) {
     let Ok(file) = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .private_file()
         .open(&temporary_path)
     else {
         return;
@@ -431,7 +436,7 @@ fn create_preview(destination: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
