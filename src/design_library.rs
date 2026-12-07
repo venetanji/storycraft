@@ -46,11 +46,16 @@ impl App {
             }
         });
         if self.ui.story.graph {
-            if let Some(id) = self.active_board(false) {
-                self.draw_imported_board(ui, &id);
-            } else {
-                self.story_graph(ui);
-            }
+            ui.add_space(8.);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    if let Some(id) = self.active_board(false) {
+                        self.draw_imported_board(ui, &id);
+                    } else {
+                        self.story_graph(ui);
+                    }
+                });
             return;
         }
         ui.separator();
