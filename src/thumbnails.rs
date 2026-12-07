@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex, OnceLock},
 };
 
@@ -12,6 +13,46 @@ const MAX_EDGE: u32 = 640;
 
 pub(super) fn image(path: &str) -> egui::Image<'static> {
     egui::Image::from_uri(format!("{PREFIX}{path}"))
+}
+
+// Geometry needs only image headers, including on zoomed-out boards with no textures.
+#[derive(Clone)]
+struct Dimensions {
+    cache: Arc<Mutex<HashMap<PathBuf, Option<(u32, u32)>>>>,
+    jobs: mpsc::Sender<(PathBuf, egui::Context)>,
+}
+
+impl Default for Dimensions {
+    fn default() -> Self {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let results = Arc::clone(&cache);
+        let (jobs, requests) = mpsc::channel::<(PathBuf, egui::Context)>();
+        std::thread::spawn(move || {
+            for (path, ctx) in requests {
+                let size = image::ImageReader::open(&path)
+                    .ok()
+                    .and_then(|r| r.with_guessed_format().ok())
+                    .and_then(|r| r.into_dimensions().ok());
+                results.lock().unwrap().insert(path, size);
+                ctx.request_repaint();
+            }
+        });
+        Self { cache, jobs }
+    }
+}
+
+pub(super) fn dimensions(ctx: &egui::Context, path: &Path) -> Option<(u32, u32)> {
+    let lookup = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Dimensions>(egui::Id::new("canvas image dimensions"))
+            .clone()
+    });
+    let mut cache = lookup.cache.lock().unwrap();
+    if let Some(size) = cache.get(path) {
+        return *size;
+    }
+    cache.insert(path.to_path_buf(), None);
+    let _ = lookup.jobs.send((path.to_path_buf(), ctx.clone()));
+    None
 }
 
 type Decoded = Result<Arc<egui::ColorImage>, LoadError>;

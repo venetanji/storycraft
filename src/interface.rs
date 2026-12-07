@@ -138,14 +138,35 @@ pub(super) fn reference_preview(ui: &mut egui::Ui, path: &str, size: Vec2) -> eg
 }
 
 pub(super) fn paint_reference(ui: &egui::Ui, path: &str, frame: Rect) {
-    paint_thumbnail(ui, path, frame, false);
+    paint_thumbnail(ui, path, frame);
+}
+
+pub(super) fn paint_canvas_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    zoom: f32,
+    selected: bool,
+    fill: Color32,
+) {
+    painter.rect_filled(rect, 12. * zoom, fill);
+    painter.rect_stroke(
+        rect,
+        12. * zoom,
+        Stroke::new(1.0_f32, if selected { BLUE } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
 }
 
 pub(super) fn paint_canvas_image(ui: &egui::Ui, path: &str, frame: Rect) {
-    paint_thumbnail(ui, path, frame, true);
+    paint_thumbnail(ui, path, frame);
 }
 
-fn paint_thumbnail(ui: &egui::Ui, path: &str, frame: Rect, cover: bool) {
+pub(super) fn canvas_image_size(ctx: &egui::Context, path: &std::path::Path, width: f32) -> Vec2 {
+    let (w, h) = crate::thumbnails::dimensions(ctx, path).unwrap_or((16, 9));
+    Vec2::new(width, width * h.max(1) as f32 / w.max(1) as f32)
+}
+
+fn paint_thumbnail(ui: &egui::Ui, path: &str, frame: Rect) {
     if !ui.is_rect_visible(frame) || !frame.is_positive() {
         return;
     }
@@ -155,16 +176,6 @@ fn paint_thumbnail(ui: &egui::Ui, path: &str, frame: Rect, cover: bool) {
         .corner_radius(4);
     match image.load_for_size(ui.ctx(), frame.size()) {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
-            if cover {
-                let scale = (frame.width() / texture.size.x).max(frame.height() / texture.size.y);
-                let uv = Rect::from_center_size(
-                    Pos2::new(0.5, 0.5),
-                    frame.size() / (texture.size * scale),
-                );
-                let image = image.uv(uv);
-                egui::paint_texture_at(ui.painter(), frame, image.image_options(), &texture);
-                return;
-            }
             let size = image.calc_size(frame.size(), Some(texture.size));
             let fitted = Rect::from_center_size(frame.center(), size).intersect(frame);
             egui::paint_texture_at(ui.painter(), fitted, image.image_options(), &texture);

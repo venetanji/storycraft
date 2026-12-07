@@ -106,6 +106,7 @@ struct Card {
     image: Option<String>,
     pos: Pos2,
     content: Content,
+    geometry: Rect,
 }
 const ROW_SCALE: f32 = 1.8;
 fn display_pos(p: Pos2) -> Pos2 {
@@ -116,14 +117,39 @@ fn production_pos(p: Pos2) -> Pos2 {
 }
 impl Card {
     fn size(&self) -> Vec2 {
-        if self.image.is_some() {
-            Vec2::new(294., 210.)
-        } else {
-            Vec2::new(244., 168.)
-        }
+        self.geometry.size()
     }
     fn bounds(&self) -> Rect {
-        Rect::from_min_size(display_pos(self.pos), self.size())
+        self.geometry
+    }
+}
+
+// A tall image can extend into the following row. Move the affected downstream
+// cards in display space, preserving each node's editable production coordinates.
+fn space_image_rows(cards: &mut [Card]) {
+    let mut order: Vec<_> = (0..cards.len()).collect();
+    order.sort_by(|&a, &b| cards[a].pos.y.total_cmp(&cards[b].pos.y));
+    for (row, &index) in order.iter().enumerate() {
+        let card = &cards[index];
+        let base = card.bounds();
+        let mut top = base.top();
+        for &previous in &order[..row] {
+            let prior = &cards[previous];
+            let prior_base = display_pos(prior.pos).y;
+            if base.top() <= prior_base
+                || prior.bounds().right() <= base.left()
+                || prior.bounds().left() >= base.right()
+            {
+                continue;
+            }
+            let baseline_height = if prior.image.is_some() { 210. } else { 168. };
+            let growth = prior.bounds().bottom() - (prior_base + baseline_height);
+            if growth > 0. {
+                let original_gap = (base.top() - prior_base - baseline_height).clamp(0., 12.);
+                top = top.max(prior.bounds().bottom() + original_gap);
+            }
+        }
+        cards[index].geometry = base.translate(Vec2::new(0., top - base.top()));
     }
 }
 
@@ -147,6 +173,7 @@ fn story_cards(project: &Project) -> Vec<Card> {
             );
         }
         cards.push(Card {
+            geometry: Rect::NOTHING,
             id: node.id.clone(),
             title: node.title.clone(),
             detail: concept.map_or_else(|| node.prompt.clone(), |k| k.label().into()),
@@ -164,6 +191,7 @@ fn story_cards(project: &Project) -> Vec<Card> {
     }
     for note in &project.story_canvas.notes {
         cards.push(Card {
+            geometry: Rect::NOTHING,
             id: note.id.clone(),
             title: note.title.clone(),
             detail: note.text.clone(),
@@ -186,6 +214,7 @@ fn story_cards(project: &Project) -> Vec<Card> {
         .unwrap_or(0.);
     let mut write = |id: String, title: String, detail: String, at: Pos2, content| {
         cards.push(Card {
+            geometry: Rect::NOTHING,
             id,
             title,
             detail,
@@ -253,6 +282,14 @@ fn story_cards(project: &Project) -> Vec<Card> {
             pos,
             Content::Relationship(index),
         );
+    }
+    for card in &mut cards {
+        let size = if card.image.is_some() {
+            Vec2::new(294., 210.)
+        } else {
+            Vec2::new(244., 168.)
+        };
+        card.geometry = Rect::from_min_size(display_pos(card.pos), size);
     }
     cards
 }
@@ -339,7 +376,22 @@ impl App {
                 ..Default::default()
             };
         }
-        let cards = story_cards(self.p());
+        let mut cards = story_cards(self.p());
+        let needed: HashSet<_> = cards.iter().filter_map(|c| c.image.as_deref()).collect();
+        let paths: BTreeMap<_, _> = self
+            .p()
+            .assets
+            .iter()
+            .filter(|a| needed.contains(a.id.as_str()))
+            .filter_map(|a| a.preview_path().map(|p| (a.id.clone(), p)))
+            .collect();
+        for c in &mut cards {
+            if let Some(path) = c.image.as_ref().and_then(|id| paths.get(id)) {
+                let media = interface::canvas_image_size(ui.ctx(), path, 294.);
+                c.geometry = Rect::from_min_size(c.geometry.min, media + Vec2::new(0., 34.));
+            }
+        }
+        space_image_rows(&mut cards);
         let mut fit = false;
         let mut add = false;
         ui.horizontal_wrapped(|ui| {
@@ -457,10 +509,8 @@ impl App {
             }
         }
         for c in &cards {
-            let card = Rect::from_min_size(
-                origin + display_pos(c.pos).to_vec2() * zoom,
-                c.size() * zoom,
-            );
+            let card =
+                Rect::from_min_size(origin + c.bounds().min.to_vec2() * zoom, c.size() * zoom);
             if !rect.intersects(card) {
                 continue;
             }
@@ -481,37 +531,16 @@ impl App {
                     egui::Sense::click()
                 },
             );
-            painter.rect_filled(
-                card,
-                12. * zoom,
-                if c.content != Content::Concept {
-                    Color32::from_rgb(67, 56, 36)
-                } else if selected {
-                    interface::ACTIVE
-                } else {
-                    interface::CARD
-                },
-            );
-            painter.rect_stroke(
-                card,
-                12. * zoom,
-                Stroke::new(
-                    1.0_f32,
-                    if selected {
-                        interface::BLUE
-                    } else {
-                        interface::BORDER
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            );
+            let fill = if c.content != Content::Concept {
+                Color32::from_rgb(67, 56, 36)
+            } else if selected {
+                interface::ACTIVE
+            } else {
+                interface::CARD
+            };
+            interface::paint_canvas_card(&painter, card, zoom, selected, fill);
             if card.width() >= 20. {
-                if let Some(path) = c
-                    .image
-                    .as_ref()
-                    .and_then(|id| self.p().assets.iter().find(|a| &a.id == id))
-                    .and_then(Asset::preview_path)
-                {
+                if let Some(path) = c.image.as_ref().and_then(|id| paths.get(id)) {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card));
                     child.set_clip_rect(rect.intersect(card));
                     let frame = Rect::from_min_max(card.min + Vec2::new(0., 34.) * zoom, card.max);
@@ -704,6 +733,40 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portrait_cards_use_the_entire_image_width_and_clear_neighboring_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portrait.png");
+        image::RgbaImage::new(100, 200).save(&path).unwrap();
+        let ctx = egui::Context::default();
+        let expected = Vec2::new(294., 588.);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while interface::canvas_image_size(&ctx, &path, 294.) != expected {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let mut p = Project::new("Rows");
+        let mut ids = Vec::new();
+        for (x, y) in [(0., 0.), (0., 130.), (0., 260.), (320., 130.)] {
+            let id = p.add_concept(ConceptKind::Character);
+            let n = p.nodes.iter_mut().find(|n| n.id == id).unwrap();
+            n.x = x;
+            n.y = y;
+            ids.push(id);
+        }
+        let mut cards = story_cards(&p);
+        let portrait = cards.iter_mut().find(|c| c.id == ids[0]).unwrap();
+        portrait.image = Some("portrait".into());
+        portrait.geometry =
+            Rect::from_min_size(portrait.bounds().min, expected + Vec2::new(0., 34.));
+        space_image_rows(&mut cards);
+        let at = |index: usize| cards.iter().find(|c| c.id == ids[index]).unwrap().bounds();
+        assert!(at(1).top() > at(0).bottom());
+        assert!(at(2).top() > at(1).bottom());
+        assert_eq!(at(3).top(), display_pos(Pos2::new(320., 130.)).y);
+    }
+
     #[test]
     fn canvas_uses_the_remaining_window_and_production_card_coordinates() {
         let dir = tempfile::tempdir().unwrap();
