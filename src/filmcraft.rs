@@ -2,7 +2,7 @@
 use crate::{
     inputs,
     model::{id, Asset, Kind},
-    sequence::{self, Timeline},
+    sequence::{self, AudioPlacement, AudioRole, Timeline},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -13,25 +13,11 @@ use std::{
     process::Command,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Voice,
-    Effect,
-}
-
-#[derive(Clone)]
-pub struct Placement {
-    pub asset_id: String,
-    pub shot_id: String,
-    pub offset: f64,
-    pub role: Role,
-}
-
 pub struct Export {
     pub root: PathBuf,
     pub name: String,
     pub cut: Timeline,
-    pub audio: Vec<(Placement, Asset)>,
+    pub audio: Vec<(AudioPlacement, Asset)>,
 }
 
 #[derive(Clone)]
@@ -100,7 +86,7 @@ impl Package {
         let probe = if asset.kind == Kind::Image {
             Value::Null
         } else {
-            probe(&dest)?
+            probe(&dest, asset.kind == Kind::Audio)?
         };
         let row = (url, probe);
         self.copied.insert(asset.id.clone(), row.clone());
@@ -178,32 +164,34 @@ pub fn write(spec: Export, parent: &Path) -> Result<PathBuf> {
 
     let mut voice = Vec::new();
     let mut effects = Vec::new();
-    for (placement, asset) in spec.audio {
-        let anchor = spec.cut.clips.iter().find(|c| c.shot_id == placement.shot_id)
-            .ok_or_else(|| anyhow!("An audio placement belongs to a shot outside this cut. Remove that placement and try again."))?;
+    let mut verified_audio = HashMap::<String, String>::new();
+    for (placement, mut asset) in spec.audio {
+        let end = sequence::cut_frames(&spec.cut).min(placement.end());
+        if end <= placement.start {
+            continue;
+        }
         if placement.asset_id != asset.id || asset.kind != Kind::Audio {
             bail!("Choose a valid audio take for the FilmCraft edit.");
         }
-        if !placement.offset.is_finite()
-            || placement.offset < 0.
-            || placement.offset >= anchor.timeline_duration()
-        {
-            bail!(
-                "The placement for {} must start inside {}.",
-                asset.name,
-                anchor.title
-            );
+        if let Some(previous) = verified_audio.insert(asset.id.clone(), placement.sha256.clone()) {
+            if previous != placement.sha256 {
+                bail!("{} has conflicting saved take revisions.", asset.name);
+            }
         }
+        asset.sha256 = Some(placement.sha256);
         let (url, probe) = package.media(&asset)?;
-        let at = anchor.start + placement.offset;
+        let at = placement.start as f64 / sequence::FPS;
+        let duration = (end - placement.start) as f64 / sequence::FPS;
         let total = stream_duration(&probe, "audio")
             .ok_or_else(|| anyhow!("{} has no readable audio duration.", asset.name))?;
-        let duration = total.min(spec.cut.duration - at);
+        if duration > total + 0.000_01 {
+            bail!("The saved range no longer fits {}.", asset.name);
+        }
         let item = clip(&asset.name, &url, 0., duration, total);
         let row = AudioClip { at, duration, item };
         match placement.role {
-            Role::Voice => voice.push(row),
-            Role::Effect => effects.push(row),
+            AudioRole::Voice => voice.push(row),
+            AudioRole::Effect => effects.push(row),
         }
     }
 
@@ -304,8 +292,49 @@ pub fn write(spec: Export, parent: &Path) -> Result<PathBuf> {
     Ok(exported.join("Storycraft.otio"))
 }
 
-fn probe(path: &Path) -> Result<Value> {
-    let output = Command::new("ffprobe")
+pub fn managed_audio(root: &Path, asset: &Asset) -> Result<PathBuf> {
+    let root = root.canonicalize().context("Workspace is unavailable")?;
+    let source = Path::new(&asset.path)
+        .canonicalize()
+        .with_context(|| format!("Media unavailable: {}", asset.name))?;
+    let supported = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp3" | "wav" | "flac"));
+    if asset.kind != Kind::Audio
+        || !source.is_file()
+        || !source.starts_with(root.join("assets"))
+        || !supported
+    {
+        bail!("Choose a managed WAV, MP3 or FLAC take in the workspace assets folder.");
+    }
+    Ok(source)
+}
+
+pub fn verify_audio(path: &Path, asset: &Asset, expected: Option<&str>) -> Result<String> {
+    let actual = inputs::sha256_file(path, &asset.name).map_err(anyhow::Error::msg)?;
+    if expected.is_some_and(|expected| !expected.eq_ignore_ascii_case(&actual)) {
+        bail!("{} changed since it was saved.", asset.name);
+    }
+    Ok(actual)
+}
+
+pub fn audio_frames(path: &Path, asset: &Asset) -> Result<u64> {
+    let duration = stream_duration(&probe(path, true)?, "audio")
+        .ok_or_else(|| anyhow!("{} has no readable audio duration.", asset.name))?;
+    let frames = (duration * sequence::FPS + 0.000_01).floor() as u64;
+    if !(1..=sequence::MAX_EDIT_FRAME).contains(&frames) {
+        bail!("Audio takes need at least one frame and must be at most 24 hours long.");
+    }
+    Ok(frames)
+}
+
+fn probe(path: &Path, audio_only: bool) -> Result<Value> {
+    let mut command = Command::new("ffprobe");
+    if audio_only {
+        command.args(["-format_whitelist", "wav,mp3,flac"]);
+    }
+    let output = command
         .args([
             "-v",
             "error",
@@ -520,12 +549,16 @@ mod tests {
             shot("Third", 0, 24),
             black("trailing"),
         ];
-        let place = |asset: &Asset, shot: &str, offset, role| {
+        let place = |asset: &Asset, start, role| {
             (
-                Placement {
+                AudioPlacement {
+                    id: id(),
+                    scope: sequence::AudioScope::Collection("Fixture".into()),
                     asset_id: asset.id.clone(),
-                    shot_id: shot.into(),
-                    offset,
+                    sha256: asset.sha256.clone().unwrap(),
+                    source_frames: audio_frames(Path::new(&asset.path), asset).unwrap(),
+                    frames: audio_frames(Path::new(&asset.path), asset).unwrap(),
+                    start,
                     role,
                 },
                 asset.clone(),
@@ -536,10 +569,10 @@ mod tests {
             name: "Fixture cut".into(),
             cut: Timeline::new(&shots, &[video]),
             audio: vec![
-                place(&voice, "First", 0.25, Role::Voice),
-                place(&effect, "Second", 0.0, Role::Effect),
-                place(&effect, "Third", 0.1, Role::Effect),
-                place(&effect, "Third", 0.2, Role::Effect),
+                place(&voice, 18, AudioRole::Voice),
+                place(&effect, 36, AudioRole::Effect),
+                place(&effect, 74, AudioRole::Effect),
+                place(&effect, 77, AudioRole::Effect),
             ],
         }
     }

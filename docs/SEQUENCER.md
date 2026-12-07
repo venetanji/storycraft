@@ -1,25 +1,45 @@
-# Sequencer: local picture cut and dialogue audition
+# Editing in Sequencer
 
-Open **Sequencer** from the rail or from a scene. Playback stays in the viewer with
-transport and frame stepping. The strip selects a clip separately from the playhead:
-scrubbing or playing into another shot does not silently change the editing target.
+Open **Sequencer** from the rail or from a scene. **V1 Picture**, **Voice** and
+**SFX** share a 24 fps ruler. Click or drag the ruler to seek. Selecting a clip
+opens its controls and leaves the playhead where it is. Scroll horizontally to
+reach later clips.
 
-- Drag a picture clip onto another slot, or use **Move earlier / Move later**.
-- For a video clip, set source-frame In and exclusive Out, then **Apply trim**.
-  **Split at playhead** makes two retained ranges on the original video, with no
-  change to the media file. Without source probe metadata, trimming is limited to
-  the known range rather than letting you extend into unknown frames.
-- Cut **Undo / Redo** restores edits without removing later generation receipts or
-  media. Undo refuses to delete a split tail that has since acquired edits or
-  provider work. Structural cut changes clear older Canvas Undo/Redo snapshots
-  because those snapshots contain the entire graph; current canvas content stays
-  intact. Nonstructural trims, reordering and take changes retain canvas history.
-- **Export MP4** runs the existing local assembler. Watch the resulting movie in
-  the same viewer or save a copy. **Export edit list (JSON)** remains available.
-  A shot without either a selected video or a still blocks movie export. A
-  **Black gap** is intentional: it has a duration but no media file. It plays as
-  black picture with silence and is shown only in the Sequencer. Black gaps
-  survive edit-list and project export without changing neighboring trims.
+- Drag a picture clip to an insertion line, or use **Move earlier / Move later**.
+  Picture ripples within the visible cut and audio stays at its saved frame.
+- **Add black gap** inserts one second at the picture boundary nearest the
+  playhead. If two boundaries are equally close, the earlier one wins. Drag
+  the gap to move it, drag its right handle to resize it, or enter its exact
+  frame count. A gap has no source file and appears only in the Sequencer.
+- For video, set source-frame In and exclusive Out, then **Apply trim**.
+  **Split at playhead** creates two retained ranges on the original video.
+  Without source probe metadata, trim controls use the known source range.
+- **Add Voice** and **Add SFX** pick a managed WAV, MP3 or FLAC take and place it
+  at the playhead, or drag a take from either menu onto a lane. Drag a placed
+  clip horizontally to a frame or nearby picture cut.
+  For precise edits, enter its start frame and length in the clip controls.
+  Overlapping clips get separate rows within their lane. If picture is shortened,
+  placements keep their positions and playback stops at picture end.
+- **Cut history** undoes and redoes picture, gap, trim and audio edits. Structural
+  cut changes clear older Canvas undo snapshots. Undo also checks for later
+  edits and generation receipts before removing a split tail.
+
+Voice and SFX placements save with the project. A scene and the **All scenes**
+view of a collection have separate audio edits, each counted from frame zero.
+Use **All scenes** to place audio for the full collection edit. Creating a take in
+Concepts or referencing it for generation leaves the timeline unchanged.
+
+Playback uses the saved Voice and SFX clips, including across black gaps.
+Paused scrubbing is silent. The preview plays up to eight overlapping
+placements at a time. A Voice placement suppresses the embedded source sound on
+each overlapping picture clip, following the FilmCraft export convention. An
+SFX placement leaves source sound active. The viewer mute applies to the full
+preview.
+
+**Export MP4** uses the local assembler and the audio embedded in the selected
+picture takes. Use FilmCraft export for the Voice and SFX lane placements.
+**Export edit list (JSON)** remains available for the picture edit. A shot
+without either a selected video or a still blocks movie export.
 
 ## Imported picture gaps
 
@@ -37,22 +57,17 @@ exports without gaps keep their AAC audio.
 
 ## Editable FilmCraft export
 
-In **Sequencer → FilmCraft export**, select a shot then choose **Add an audio
-take at the selected shot**. Place the approved Concept take from the library
-as **Approved voice** or **Sound effect**. Set its offset relative to the
-selected shot. A take can continue across cuts and is trimmed to the end of the
-exported cut. Multiple overlapping placements use separate tracks. Placements
-are staged for the current Sequencer scope until you leave that scope or close
-Storycraft.
+In **Sequencer → FilmCraft export**, choose **Export to FilmCraft…** and select
+a parent folder. Open the new `Storycraft.otio` in FilmCraft and keep its
+`media/` folder beside it. The package includes the visible picture edit,
+source trims, black gaps and saved Voice and SFX placements for the current
+scope. Audio can span cuts. The handoff trims it at picture end and uses
+separate editable tracks for overlaps. It checks the revision of each
+managed take it copies.
 
-Choose **Export to FilmCraft…** and select the parent folder. Open the new
-`Storycraft.otio` in FilmCraft, keeping its `media/` folder beside it when
-moving the edit. The export carries selected picture, source trims, intentional
-black gaps and the exact chosen audio files. Shots overlapped by explicitly
-placed approved voice have their first embedded soundtrack copied to a muted
-track you can unmute. That soundtrack plays on the ordinary source audio
-track elsewhere. Sound effects and generation references alone preserve
-the ordinary source audio.
+For shots overlapped by an explicitly placed Voice clip, the export copies the
+first embedded soundtrack to a muted, editable track. Elsewhere that soundtrack
+plays on the ordinary source audio track.
 
 The export uses a 24 fps cut and requires FFmpeg and ffprobe. A short picture
 source is followed by black for the remainder of its slot. The original video

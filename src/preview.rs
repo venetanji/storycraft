@@ -30,6 +30,7 @@ pub struct Snapshot {
 enum Command {
     Load(PathBuf, u64),
     LoadAudio(PathBuf, u64, bool),
+    LoadAudioAt(PathBuf, u64, f64),
     LoadAt {
         path: PathBuf,
         token: u64,
@@ -128,6 +129,8 @@ pub struct VideoPreview {
     snapshot: Snapshot,
     last_shown: Instant,
     hidden_paused: bool,
+    user_muted: bool,
+    source_suppressed: bool,
     overlay: controls::Overlay,
 }
 impl Default for VideoPreview {
@@ -148,6 +151,8 @@ impl Default for VideoPreview {
             snapshot: Snapshot::default(),
             last_shown: Instant::now(),
             hidden_paused: false,
+            user_muted: false,
+            source_suppressed: false,
             overlay: controls::Overlay::default(),
         }
     }
@@ -283,7 +288,7 @@ impl VideoPreview {
             controls::Status {
                 loading: false,
                 error: None,
-                muted: self.snapshot.muted,
+                muted: self.user_muted,
                 audio_available: self.worker.is_some(),
                 timeline: true,
             },
@@ -306,6 +311,9 @@ impl VideoPreview {
         transport: Option<Transport>,
         presentation: Presentation<'_>,
     ) -> ControlledPreview {
+        if transport.is_none() {
+            self.suppress_source_audio(false);
+        }
         let inline = matches!(presentation, Presentation::Inline(_));
         let sequencer = matches!(presentation, Presentation::Sequencer);
         self.last_shown = Instant::now();
@@ -313,6 +321,7 @@ impl VideoPreview {
         let path = PathBuf::from(path);
         if self.worker.is_none() {
             self.worker = Some(Worker::spawn(ui.ctx().clone(), None));
+            self.update_worker_mute();
         }
         let source_start = control.as_ref().map_or(0., |c| c.source_start);
         let mut seek_already_routed = false;
@@ -320,7 +329,7 @@ impl VideoPreview {
             || self.segment.as_deref() != control.as_ref().map(|c| c.segment)
             || self.source_start != source_start
         {
-            let muted = self.snapshot.muted;
+            let muted = self.user_muted || self.source_suppressed;
             let prepared = control
                 .as_ref()
                 .and_then(|c| {
@@ -505,7 +514,7 @@ impl VideoPreview {
         let status = controls::Status {
             loading: self.snapshot.loading,
             error: self.snapshot.error.as_deref(),
-            muted: self.snapshot.muted,
+            muted: self.user_muted,
             audio_available: true,
             timeline: transport.is_some(),
         };
@@ -531,9 +540,26 @@ impl VideoPreview {
         }
     }
     fn apply_mute(&mut self, muted: Option<bool>) {
-        if let (Some(muted), Some(worker)) = (muted, &self.worker) {
-            let _ = worker.tx.send(Command::Mute(muted));
-            self.snapshot.muted = muted;
+        if let Some(muted) = muted {
+            self.user_muted = muted;
+            self.update_worker_mute();
+        }
+    }
+
+    pub fn user_muted(&self) -> bool {
+        self.user_muted
+    }
+
+    pub fn suppress_source_audio(&mut self, suppressed: bool) {
+        if self.source_suppressed != suppressed {
+            self.source_suppressed = suppressed;
+            self.update_worker_mute();
+        }
+    }
+
+    fn update_worker_mute(&self) {
+        if let Some(worker) = &self.worker {
+            let _ = worker.tx.send(Command::Mute(self.user_muted || self.source_suppressed));
         }
     }
     fn route_actions(&mut self, mut actions: Actions, timeline: bool) -> Actions {
@@ -565,6 +591,7 @@ impl VideoPreview {
             }
             self.timeline_playing = None;
             self.hidden_paused = true;
+            self.suppress_source_audio(false);
         }
     }
 }
@@ -590,19 +617,27 @@ fn clock(value: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+#[path = "timeline_audio.rs"]
+mod timeline_audio;
+pub use timeline_audio::TimelineAudio;
+
 struct Worker {
     tx: mpsc::Sender<Command>,
     shared: Arc<Mutex<Snapshot>>,
 }
 impl Worker {
     fn spawn(ctx: egui::Context, audio: Option<String>) -> Self {
+        Self::spawn_mode(ctx, audio, false)
+    }
+
+    fn spawn_mode(ctx: egui::Context, audio: Option<String>, audio_only: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let output = shared.clone();
         std::thread::Builder::new()
             .name("storycraft-preview".into())
             .spawn(move || {
-                if let Err(error) = run(rx, &output, &ctx, audio) {
+                if let Err(error) = run(rx, &output, &ctx, audio, audio_only) {
                     if let Ok(mut state) = output.lock() {
                         state.error = Some(error.to_string());
                         state.loading = false;
@@ -625,6 +660,7 @@ fn run(
     shared: &Arc<Mutex<Snapshot>>,
     ctx: &egui::Context,
     audio: Option<String>,
+    audio_only: bool,
 ) -> anyhow::Result<()> {
     use libmpv2::{
         events::{Event, PropertyData},
@@ -632,7 +668,7 @@ fn run(
     };
     let mpv = Mpv::with_initializer(|options| {
         for (name, value) in [
-            ("vo", "libmpv"),
+            ("vo", if audio_only { "null" } else { "libmpv" }),
             ("hwdec", "no"),
             ("vd-lavc-threads", "2"),
             ("pause", "yes"),
@@ -642,6 +678,17 @@ fn run(
             ("sub-visibility", "no"),
         ] {
             options.set_option(name, value)?;
+        }
+        if audio_only {
+            for (name, value) in [
+                ("vid", "no"),
+                ("config", "no"),
+                ("load-scripts", "no"),
+                ("ytdl", "no"),
+                ("autoload-files", "no"),
+            ] {
+                options.set_option(name, value)?;
+            }
         }
         if let Some(audio) = &audio {
             options.set_option("ao", audio.as_str())?;
@@ -662,7 +709,7 @@ fn run(
     {
         mpv.observe_property(name, *format, index as u64)?;
     }
-    let render = SoftwareRenderer::new(&mpv)?;
+    let render = (!audio_only).then(|| SoftwareRenderer::new(&mpv)).transpose()?;
     let mut state = Snapshot {
         paused: true,
         ..Default::default()
@@ -681,11 +728,12 @@ fn run(
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 Err(mpsc::TryRecvError::Empty) => break,
-                Ok(load @ (Command::Load(..) | Command::LoadAudio(..) | Command::LoadAt { .. })) => {
-                    needs_video_frame = !matches!(load, Command::LoadAudio(..));
+                Ok(load @ (Command::Load(..) | Command::LoadAudio(..) | Command::LoadAudioAt(..) | Command::LoadAt { .. })) => {
+                    needs_video_frame = !matches!(load, Command::LoadAudio(..) | Command::LoadAudioAt(..));
                     let (path, token, position, playing) = match load {
                         Command::Load(path, token) => (path, token, 0., false),
                         Command::LoadAudio(path, token, playing) => (path, token, 0., playing),
+                        Command::LoadAudioAt(path, token, position) => (path, token, position, false),
                         Command::LoadAt {
                             path,
                             token,
@@ -801,7 +849,7 @@ fn run(
                 _ => {}
             }
         }
-        if loaded && needs_video_frame && render.changed() {
+        if let Some(render) = render.as_ref().filter(|r| loaded && needs_video_frame && r.changed()) {
             let target = fit_size(source_size);
             if size != target {
                 size = target;

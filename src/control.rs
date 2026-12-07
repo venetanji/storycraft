@@ -578,6 +578,16 @@ fn clone_project(
     } else {
         BTreeMap::new()
     };
+    copy.edit_audio.retain_mut(|clip| {
+        let Some(asset) = assets_map.get(&clip.asset_id) else { return false; };
+        if let crate::sequence::AudioScope::Scene(scene) = &mut clip.scope {
+            let Some(key) = scenes.get(scene) else { return false; };
+            *scene = key.clone();
+        }
+        clip.id = id();
+        clip.asset_id = asset.clone();
+        true
+    });
     copy.scene_revisions = source
         .scene_revisions
         .iter()
@@ -1197,6 +1207,10 @@ fn mutate_document(
             source
                 .shots
                 .retain(|s| source.scenes.iter().any(|scene| scene.id == s.scene));
+            source.edit_audio.retain(|clip| match &clip.scope {
+                crate::sequence::AudioScope::Scene(id) => source.scenes.iter().any(|scene| &scene.id == id),
+                crate::sequence::AudioScope::Collection(name) => name == collection,
+            });
             source.nodes.retain(|n| {
                 n.shot_id
                     .as_ref()
