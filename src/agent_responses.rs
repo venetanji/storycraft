@@ -25,12 +25,15 @@ const LIMIT: &str = "The endpoint exceeded the response size limit. Nothing was 
 pub(super) struct Profile {
     pub endpoint: String,
     pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key_env: String,
 }
 impl Default for Profile {
     fn default() -> Self {
         Self {
             endpoint: "https://api.openai.com/v1/responses".into(),
             model: String::new(),
+            key_env: String::new(),
         }
     }
 }
@@ -44,9 +47,18 @@ impl Profile {
         {
             return Err("Enter the provider’s model ID, without spaces.");
         }
+        let key_env = self.key_env.trim();
+        if key_env.len() > 128
+            || !key_env.bytes().enumerate().all(|(i, b)| {
+                b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit())
+            })
+        {
+            return Err("Enter an environment variable name, such as LITELLM_API_KEY.");
+        }
         Ok(Self {
             endpoint: url.to_string(),
             model: model.into(),
+            key_env: key_env.into(),
         })
     }
     pub fn accepts_key(&self, key: &str) -> Result<(), &'static str> {
@@ -55,6 +67,14 @@ impl Profile {
             return Err("Enter an API key for this non-local endpoint.");
         }
         Ok(())
+    }
+    pub(super) fn environment_key(&self) -> Result<String, &'static str> {
+        let key = std::env::var(&self.key_env)
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or("The saved API key variable is missing from Storycraft's environment.")?;
+        self.accepts_key(&key)?;
+        Ok(key)
     }
     pub fn route(&self) -> String {
         json!(["responses", self.endpoint, self.model]).to_string()
@@ -543,6 +563,22 @@ pub(super) mod tests {
         assert!(validate_key("key\r\nX-Another: 1").is_err());
     }
     #[test]
+    fn response_profile_accepts_a_variable_name_and_rejects_a_value_assignment() {
+        let mut profile = Profile {
+            endpoint: "https://proxy.example/v1/responses".into(),
+            model: "model".into(),
+            key_env: " TEST_PROVIDER_KEY_2 ".into(),
+        };
+        assert_eq!(
+            profile.verified().unwrap().key_env,
+            "TEST_PROVIDER_KEY_2"
+        );
+        for invalid in ["$LITELLM_API_KEY", "KEY=VALUE", "2KEY", "KEY NAME"] {
+            profile.key_env = invalid.into();
+            assert!(profile.verified().is_err());
+        }
+    }
+    #[test]
     fn text_contract_accepts_only_assistant_text_and_refusal() {
         let (answer, complete) = read_result(&final_message("Plain text")).unwrap();
         assert_eq!((answer, complete), ("Plain text".into(), true));
@@ -598,6 +634,7 @@ pub(super) mod tests {
         Profile {
             endpoint: format!("http://localhost:{port}/v1/responses"),
             model: "fixture-model".into(),
+            ..Default::default()
         }
     }
     pub(crate) fn read_request(stream: &mut TcpStream) -> (String, Value) {

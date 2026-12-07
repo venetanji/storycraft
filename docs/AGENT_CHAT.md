@@ -18,7 +18,11 @@ Choose **External MCP** in **Settings → Agent** to continue in your separately
 
 ## Custom Responses API
 
-Choose **Responses API** in **Settings → Agent**. Enter the full endpoint (for example, `https://api.openai.com/v1/responses`, or a trusted local service at `http://localhost:1234/v1/responses`), and the provider’s model ID. Save those settings, then enter its bearer key. A key is optional only on loopback. The endpoint and model stay in workspace SQLite; the key stays in memory and is cleared on quitting or saving a different endpoint. Storycraft does not use your Codex login, read API keys from the environment, follow redirects, use a system proxy, or transmit anything when you save settings.
+Choose **Responses API** in **Settings → Agent**. Enter the full endpoint (for example, `https://api.openai.com/v1/responses`, or a trusted local service at `http://localhost:1234/v1/responses`) and the provider’s model ID.
+
+To reuse a key from the environment, enter its variable name in **API key environment variable** and save the connection settings. Storycraft stores the name with the endpoint and reads its value from the desktop process environment. The value never enters workspace SQLite. On Linux, a variable exported only in a terminal or Codex session may be missing from the desktop launcher. Export it in the environment that starts Storycraft before opening the app.
+
+Leave the variable field blank to enter a session key after saving. A session key is optional on loopback and clears when you quit or change the endpoint or key source. Saving settings makes no provider call. Responses requests use your selected credential and keep redirects and system proxies disabled.
 
 Open **Context** in the shot’s Agent drawer to preview the scoped text. **Send** submits it and shows the request status above the conversation. The composer stays in view as replies scroll. The request uses [OpenAI’s Responses format](https://developers.openai.com/api/reference/resources/responses/methods/create), with no tools, `store: false` and a streamed reply; complete JSON responses also work. History replay is limited to five completed exchanges from the same conversation, endpoint and model. Old conversations stay visible locally when you switch providers, but their content is not automatically sent to the new provider. A non-OpenAI provider may handle retention differently; send private material only to a provider you trust.
 
