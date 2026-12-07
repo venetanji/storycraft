@@ -49,17 +49,10 @@ struct Editor {
     recovery_id: String,
     scope: String,
 }
-#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
-enum InspectorTab {
-    #[default]
-    Generation,
-    Canvas,
-}
 #[derive(Default)]
 pub(super) struct NodeControls {
     editors: BTreeMap<Target, Editor>,
     inspected: Option<Target>,
-    tab: InspectorTab,
 }
 
 fn remote(action: &Value) -> Result<Value, String> {
@@ -437,6 +430,14 @@ impl App {
         if changed { self.save(); }
     }
 
+    pub(super) fn review_canvas_rerun(&mut self, board: &str, node: &str) {
+        let target = Target { project: self.p().id.clone(), board: board.into(), node: node.into() };
+        let editor = self.ui.studio_nodes.editors.entry(target).or_default();
+        editor.scope = "all".into();
+        editor.quote = None;
+        self.ui.shot_dock = Some(interface::ShotDockTab::Regenerate);
+    }
+
     pub(super) fn studio_node_inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -451,7 +452,6 @@ impl App {
         let state = &mut self.ui.studio_nodes;
         if state.inspected.as_ref() != Some(&key) {
             state.inspected = Some(key.clone());
-            state.tab = InspectorTab::Generation;
             match card.kind.as_str() {
                 "image" | "sheet" => self.ui.shot_media = interface::ShotMedia::Image,
                 "video" => self.ui.shot_media = interface::ShotMedia::Video,
@@ -461,29 +461,21 @@ impl App {
         ui.horizontal(|ui| {
             let width = ui.available_width();
             ui.add_sized([width - 40., 30.], egui::Label::new(RichText::new(&card.name).size(17.).strong()).halign(egui::Align::Min).truncate()).on_hover_text(&card.name);
-            if interface::icon_button(ui, interface::Icon::Close, "Close panel", false).clicked() {
+            if self.page != Page::Storyboard
+                && interface::icon_button(ui, interface::Icon::Close, "Close panel", false).clicked() {
                 self.show_inspector = Some(false);
             }
         });
-        ui.horizontal(|ui| {
-            for (tab, label) in [(InspectorTab::Generation, "Generation"), (InspectorTab::Canvas, "Canvas")] {
-                let selected = state.tab == tab;
-                let response = ui.selectable_label(selected, label);
-                if response.clicked() {
-                    state.tab = tab;
-                }
-                if selected {
-                    ui.painter().line_segment([response.rect.left_bottom(), response.rect.right_bottom()],
-                        Stroke::new(2_f32, interface::BLUE));
-                }
-            }
-        });
         ui.separator();
-        let tab = state.tab;
-        self.studio_node_tab(ui, board, card, key, tab);
+        if card.kind == "audio" {
+            egui::ScrollArea::vertical().id_salt(("studio_audio", board, &card.id))
+                .show(ui, |ui| self.canvas_audio_editor(ui, board, card));
+        } else {
+            self.studio_node_editor(ui, board, card, key);
+        }
     }
 
-    fn studio_node_tab(&mut self, ui: &mut egui::Ui, board: &str, card: &BoardCard, key: Target, tab: InspectorTab) {
+    fn studio_node_editor(&mut self, ui: &mut egui::Ui, board: &str, card: &BoardCard, key: Target) {
         let inputs = self
             .p()
             .board_library
@@ -512,19 +504,6 @@ impl App {
                     .map(|a| &a.id)
             })
         });
-        let shot = card
-            .local_shot
-            .as_ref()
-            .and_then(|id| self.p().shots.iter().position(|s| &s.id == id))
-            .or_else(|| {
-                asset.and_then(|id| {
-                    self.p().shots.iter().position(|s| {
-                        [&s.anchor_asset, &s.video_asset, &s.asset]
-                            .iter()
-                            .any(|v| v.as_ref() == Some(id))
-                    })
-                })
-            });
         let concept = card
             .local_concept
             .as_ref()
@@ -542,23 +521,27 @@ impl App {
                         .position(|n| n.concept_kind.is_some() && n.asset.as_ref() == Some(id))
                 })
             });
-        let scroll = egui::ScrollArea::vertical().id_salt(("studio-node", board, &card.id, tab));
-        if tab == InspectorTab::Generation {
-            if card.kind == "audio" {
-                scroll.show(ui, |ui| self.canvas_audio_editor(ui, board, card));
-                return;
-            }
-            if let Some(index) = shot {
-                self.shot_inspector(ui, index);
-                return;
-            }
-        }
+        let scroll = egui::ScrollArea::vertical().id_salt(("studio-node", board, &card.id));
+        let preview = self.ui.studio_nodes.editors.get(&key)
+            .and_then(|editor| editor.preview.clone())
+            .or_else(|| card.selected_asset.clone());
         let key_id = (&key.project, board, &card.id);
         let mut request = None;
-        let mut media = None;
         scroll.show(ui, |ui| {
+        if let Some(asset_id) = preview.as_deref() {
+            let local = (card.selected_asset.as_deref() == Some(asset_id))
+                .then_some(card.local_asset.as_deref()).flatten();
+            let kind = self.ui.studio_nodes.editors.get(&key)
+                .and_then(|editor| editor.read.as_ref())
+                .and_then(|read| read["outputs"].as_array())
+                .and_then(|outputs| outputs.iter().find(|o| o["assetId"].as_str() == Some(asset_id)))
+                .and_then(|o| o["kind"].as_str())
+                .unwrap_or(&card.kind).to_owned();
+            self.canvas_output_media(ui, board, &card.id, asset_id, &kind, local);
+            ui.add_space(8.);
+        }
         let editor = self.ui.studio_nodes.editors.entry(key.clone()).or_default();
-        if editor.scope.is_empty() || (tab == InspectorTab::Generation && editor.scope != "node") {
+        if editor.scope.is_empty() {
             editor.scope = "node".into();
             editor.quote = None;
         }
@@ -582,10 +565,16 @@ impl App {
             let version = read.and_then(|r| r["revision"].as_u64());
             let dirty = read.is_some_and(|r| r["settings"] != editor.draft);
             ui.add_enabled_ui(!busy,|ui|{
-                if (tab == InspectorTab::Canvas || !editor.error.is_empty()) && ui.button(if dirty {"Discard edits and reload"}else{"Refresh node"}).clicked(){request=Some(json!({"action":"read","includeAliases":missing_aliases}));}
+                if !editor.error.is_empty() && ui.button("Retry loading node").clicked() {
+                    request=Some(json!({"action":"read","includeAliases":missing_aliases}));
+                }
                 if let Some(read)=read{
                     if let Some(schema) = read["schema"]["properties"].as_object() {
-                        for field in ["prompt", "text", "sheetInstruction"].into_iter().filter(|field| schema.contains_key(*field)) {
+                        let editable = read["generatable"] == true || card.kind == "text";
+                        if !editable {
+                            ui.weak("Supplied media. Enable regeneration under Advanced to create a new take.");
+                        }
+                        for field in ["prompt", "text", "sheetInstruction"].into_iter().filter(|field| editable && schema.contains_key(*field)) {
                             if field == "prompt" {
                                 ui.label(if card.kind == "video" { "Video prompt" } else { "Image prompt" });
                                 let mut text = editor.draft[field].as_str().unwrap_or_default().to_owned();
@@ -611,11 +600,28 @@ impl App {
                                 }
                             }
                         }
-                        egui::CollapsingHeader::new(if tab == InspectorTab::Canvas { "Node settings" } else { "Generation settings" })
-                            .id_salt((key_id, tab, "settings")).show(ui, |ui| {
+                        egui::CollapsingHeader::new("Advanced")
+                            .id_salt((key_id, "settings")).show(ui, |ui| {
+                                if ui.button(if dirty {"Discard edits and reload"} else {"Refresh node"}).clicked() {
+                                    request=Some(json!({"action":"read","includeAliases":missing_aliases}));
+                                }
+                                if read["generatable"] != true && matches!(card.kind.as_str(),"image"|"video"|"sheet"|"tool")
+                                    && ui.add_enabled(!dirty,egui::Button::new("Enable regeneration on this node")).clicked()
+                                {
+                                    request=Some(json!({"action":"save","settings":{"supplied":false},"operationId":id(),"expectedRevision":version}));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Run scope");
+                                    egui::ComboBox::from_id_salt((key_id,"scope"))
+                                        .selected_text(match editor.scope.as_str(){"all"=>"Entire canvas","downstream"=>"From this node",_=>"This node"})
+                                        .show_ui(ui, |ui| {
+                                            for (v,label) in [("node","This node"),("downstream","From this node")] {
+                                                if ui.selectable_value(&mut editor.scope,v.into(),label).changed(){editor.quote=None;}
+                                            }
+                                        });
+                                });
                                 for (field, definition) in schema {
                                     if matches!(field.as_str(), "prompt" | "text" | "sheetInstruction") { continue; }
-                                    if tab == InspectorTab::Generation && matches!(field.as_str(), "name" | "alias" | "supplied") { continue; }
                                     let mut value = editor.draft[field].clone();
                                     ui.push_id((key_id, field), |ui| settings_field(ui, field, definition, &mut value, &inputs));
                                     if value != editor.draft[field] {
@@ -632,20 +638,15 @@ impl App {
                         request = Some(json!({"action":"save","expectedRevision":version,"settings":patch,"operationId":id()}));
                     }
                     let changes=editor.draft!=read["settings"];
-                    if tab == InspectorTab::Canvas { ui.horizontal_wrapped(|ui|{
-                        ui.label("Rerun");
-                        egui::ComboBox::from_id_salt((key_id,"scope")).selected_text(match editor.scope.as_str(){"all"=>"Entire canvas","downstream"=>"From this node",_=>"This node"}).show_ui(ui,|ui|{
-                            for (v,label) in [("node","This node"),("downstream","From this node"),("all","Entire canvas")] {
-                                if ui.selectable_value(&mut editor.scope,v.into(),label).changed(){editor.quote=None;}
-                            }
-                        });
-                    }); }
-                    if editor.scope=="node" && read["generatable"]!=true {
-                        if matches!(card.kind.as_str(),"image"|"video"|"sheet"|"tool") {
-                            if ui.add_enabled(!changes,egui::Button::new("Enable regeneration on this node")).on_hover_text("Keep the current take and enable new takes from this node’s settings.").clicked(){
-                                request=Some(json!({"action":"save","settings":{"supplied":false},"operationId":id(),"expectedRevision":version}));
-                            }
+                    if editor.scope == "all" {
+                        ui.weak("Scope: entire canvas");
+                        if interface::control_button(ui, "Return to this node").clicked() {
+                            editor.scope = "node".into();
+                            editor.quote = None;
                         }
+                    }
+                    if editor.scope=="node" && read["generatable"]!=true {
+                        // Supplied media has no paid action until explicitly enabled above.
                     } else if let Some(q)=&editor.quote {
                         let credits=q["maxCredits"].as_f64().unwrap_or(0.);
                         let steps=q["steps"].as_array().map(Vec::len).unwrap_or(0);
@@ -685,37 +686,29 @@ impl App {
                     for (o,run) in outputs {
                         let Some(asset)=o["assetId"].as_str() else{continue};
                         if !seen.insert(asset){continue;}
-                        let kind=o["kind"].as_str().unwrap_or(card.kind.as_str());
                         let chosen=read["selected"]==asset;
                         ui.horizontal_wrapped(|ui|{
-                            let label=o["label"].as_str().unwrap_or(kind);
+                            let label=o["label"].as_str().unwrap_or(&card.kind);
                             if ui.selectable_label(editor.preview.as_deref()==Some(asset),format!("{label} · {}",asset.get(..8).unwrap_or(asset))).on_hover_text(asset).clicked(){editor.preview=Some(asset.into());}
                             if chosen{ui.weak("Selected");}
                             else if ui.add_enabled(!changes,egui::Button::new("Use on node")).clicked(){
                                 request=Some(json!({"action":"select","assetId":asset,"runId":run,"expectedRevision":version,"operationId":id()}));
                             }
                         });
-                        if editor.preview.as_deref()==Some(asset)||(editor.preview.is_none()&&chosen){media=Some((asset.to_owned(),kind.to_owned()));}
                     }
                     if read["node"]["supplied"]==true || card.kind=="audio" {
+                        ui.collapsing("Replace with Library asset", |ui| {
                         ui.add(interface::line_edit(&mut editor.library_id).desired_width(f32::INFINITY).hint_text("Library asset ID"));
                         if ui.add_enabled(!changes&&uuid::Uuid::parse_str(editor.library_id.trim()).is_ok(),egui::Button::new("Use library asset")).clicked(){
                             request=Some(json!({"action":"select","libraryAsset":true,"assetId":editor.library_id.trim(),"operationId":id(),"expectedRevision":version}));
                         }
+                        });
                     }
                 }
             });
-            if media.is_none() && read.is_none() {
-                media = card
-                    .selected_asset
-                    .as_ref()
-                    .map(|id| (id.clone(), card.kind.clone()));
-            }
         }
-        if tab == InspectorTab::Canvas {
-            if let Some(index) = concept {
-                ui.collapsing("Linked concept", |ui| self.concept_inspector(ui, index));
-            }
+        if let Some(index) = concept {
+            ui.collapsing("Linked concept", |ui| self.concept_inspector(ui, index));
         }
         if let Some(shot) = card
             .local_shot
@@ -738,14 +731,6 @@ impl App {
                 self.ui.storyboard_view = interface::StoryboardView::Generations;
                 self.show_inspector = Some(false);
             }
-        }
-        if let Some((asset, kind)) = media {
-            let local = if card.selected_asset.as_ref() == Some(&asset) {
-                card.local_asset.as_deref()
-            } else {
-                None
-            };
-            self.canvas_output_media(ui, board, &card.id, &asset, &kind, local);
         }
         });
         if let Some(args) = request {

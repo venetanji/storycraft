@@ -457,6 +457,15 @@ impl App {
             .generation_shot
             .clone()
             .map(|s| (self.p().id.clone(), s));
+        self.ui.regen_seed = Some(regenerate::ComposerSnapshot::capture(self));
+        if let Some((project, shot)) = &self.ui.regen {
+            let key = Self::parked_regen_key(project, shot, &kind, self.w.backend);
+            if let Some(draft) = self.ui.parked_regen.remove(&key) {
+                draft.restore(self);
+            }
+        }
+        self.ui.shot_dock = Some(interface::ShotDockTab::Regenerate);
+        self.ui.shot_media = if kind == Kind::Image { interface::ShotMedia::Image } else { interface::ShotMedia::Video };
         self.notice.clear();
     }
     fn import_project(&mut self) {
@@ -484,6 +493,8 @@ impl App {
         self.close_card_video();
         self.close_regen();
         self.ui.shot_search.clear();
+        self.ui.shot_dock = None;
+        self.ui.scene_audio = None;
         self.design = Default::default();
         self.selected = None;
         self.selected_edge = None;
@@ -1677,7 +1688,7 @@ impl eframe::App for App {
         }
         self.chat.update(&self.store);
         if self.ui.regen.is_some() && !self.regen_matches() {
-            self.close_regen();
+            self.park_regen();
         }
         if self
             .ui
@@ -1700,7 +1711,7 @@ impl eframe::App for App {
             self.play = false;
         }
         if self.ui.regen.is_some() && !self.regen_matches() {
-            self.close_regen();
+            self.park_regen();
         }
         if !self.ui.settings_open && self.has_inspector() {
             self.inspector(ctx);
@@ -1716,7 +1727,8 @@ impl eframe::App for App {
                     if self.ui.settings_open {
                         ui.disable();
                     }
-                    if ctx.screen_rect().width() < 900.
+                    if self.page != Page::Storyboard
+                        && ctx.screen_rect().width() < 900.
                         && !self.split_inspector(ctx.screen_rect().width())
                         && self.show_inspector == Some(true)
                         && self.has_inspector()

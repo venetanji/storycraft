@@ -90,11 +90,31 @@ impl Project {
             .iter()
             .filter(|asset| {
                 explicit.contains(asset.id.as_str())
-                    || job_owners
-                        .get(asset.id.as_str())
-                        .is_some_and(|shots| shots.len() == 1 && shots.contains(shot_id))
+                    || (!shot.hidden_image_outputs.contains(&asset.id)
+                        && job_owners
+                            .get(asset.id.as_str())
+                            .is_some_and(|shots| shots.len() == 1 && shots.contains(shot_id)))
             })
             .collect()
+    }
+
+    pub fn detach_shot_image(&mut self, shot_id: &str, asset_id: &str) -> Result<(), String> {
+        if !self.shot_outputs(shot_id).iter().any(|a| a.id == asset_id && a.kind == Kind::Image) {
+            return Err("This image is not attached to the shot".into());
+        }
+        let shot = self.shots.iter_mut().find(|s| s.id == shot_id).ok_or("Shot not found")?;
+        shot.output_assets.retain(|id| id != asset_id);
+        if shot.anchor_asset.as_deref() == Some(asset_id) {
+            shot.anchor_asset = None;
+            shot.use_anchor = false;
+        }
+        if shot.asset.as_deref() == Some(asset_id) {
+            shot.asset = shot.video_asset.clone();
+        }
+        if !shot.hidden_image_outputs.iter().any(|id| id == asset_id) {
+            shot.hidden_image_outputs.push(asset_id.to_owned());
+        }
+        Ok(())
     }
 
     pub fn select_shot_output(&mut self, shot_id: &str, asset_id: &str) -> Result<(), String> {
@@ -406,6 +426,20 @@ mod tests {
         current.downloaded = true;
         project.jobs.push(current);
         project
+    }
+
+    #[test]
+    fn detaching_a_shot_image_keeps_the_file_and_prevents_receipt_reattachment() {
+        let mut project = review_project();
+        project.shots[0].anchor_asset = Some("anchor".into());
+        project.shots[0].asset = Some("anchor".into());
+        project.shots[0].use_anchor = true;
+        project.detach_shot_image("shot", "anchor").unwrap();
+        assert!(!project.shots[0].use_anchor);
+        project.normalize_shot_outputs();
+        assert!(project.shot_outputs("shot").iter().all(|a| a.id != "anchor"));
+        assert!(project.assets.iter().any(|a| a.id == "anchor"));
+        assert!(project.jobs.iter().any(|j| j.id == "native-anchor"));
     }
 
     #[test]

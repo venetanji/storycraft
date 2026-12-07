@@ -1,6 +1,6 @@
 # Discuss a shot
 
-Select a shot in **Production → List**, then choose **Open agent** in the top-right toolbar. In **Production → Graph**, this action is available when the selected node is linked to a local shot. The right-hand drawer stays pinned to that shot, even if the production outline or playhead moves. It shares the drawer slot with Regenerate.
+Select a shot in **Production**, then open the right-edge handle and choose **Chat**. In the Graph, Chat is available for a selected node with an explicit local shot link. The same dock also has **Regenerate**; switching tabs or selecting another shot keeps the dock open and preserves each shot's own chat and in-session generation draft. A reply already streaming stays tied to the shot that sent it. The **Regenerate…** action only opens the options; it does not submit a request.
 
 ## Embedded Codex
 
