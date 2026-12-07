@@ -3984,13 +3984,13 @@ mod production_tests {
         });
         draw(&mut app);
         let frame = draw(&mut app);
-        let x = |label:&str| frame.shapes.iter().find_map(|s| match &s.shape {
-            egui::epaint::Shape::Text(t) if t.galley.text()==label => Some(t.pos.x),
+        let position = |label:&str| frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text()==label => Some(t.pos),
             _=>None
         }).unwrap_or_else(||panic!("Missing {label}"));
-        assert!(x("List") < x("Graph"));
-        assert!(x("Graph") < x("Ship at anchor"));
-        assert!(x("Graph") < x("Inspector"));
+        assert!(position("List").x < position("Graph").x);
+        assert!(position("Ship at anchor").y > position("Graph").y);
+        assert!(position("Graph").x < position("Inspector").x);
         assert!(app.agent_shot_target().is_some());
         assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
         assert!(app.p().jobs.is_empty());
