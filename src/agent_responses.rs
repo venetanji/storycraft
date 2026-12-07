@@ -160,7 +160,9 @@ impl Turn {
         input: String,
         bridge: Option<agent_mcp::Bridge>,
     ) -> Result<Self, &'static str> {
-        if std::env::var_os("STORYCRAFT_OFFLINE_QA").is_some() {
+        let local_test_fixture = cfg!(test) && verify_endpoint(&profile.endpoint)
+            .is_ok_and(|url| url.scheme() == "http" && is_loopback(&url));
+        if std::env::var_os("STORYCRAFT_OFFLINE_QA").is_some() && !local_test_fixture {
             return Err("Offline QA does not contact live Responses endpoints.");
         }
         Self::spawn_with_bridge(runtime, profile, key, input, bridge)

@@ -8,9 +8,18 @@ pub(super) struct State {
     draft: elevenlabs::Draft,
     source_card: Option<(String, String)>,
     pending: Option<(String, String)>,
+    pending_generation: bool,
     result: Option<(String, String, String)>,
     audition: Option<String>,
     pub preview: preview::VideoPreview,
+}
+
+impl State {
+    pub(super) fn generating_concept(&self, project: &str) -> Option<&str> {
+        self.pending.as_ref()
+            .filter(|(id, _)| self.pending_generation && id == project)
+            .map(|(_, concept)| concept.as_str())
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -249,6 +258,7 @@ impl App {
                 match draft.prepare(take_number) {
                     Ok(request) => {
                         state.pending = Some(target.clone());
+                        state.pending_generation = true;
                         state.result = None;
                         let key = state.key.trim().to_owned();
                         let root = self.root.clone();
@@ -343,6 +353,7 @@ impl App {
 
     fn import_concept_audio(&mut self, target: (String, String), session: String) {
         self.concept_audio.pending = Some(target);
+        self.concept_audio.pending_generation = false;
         self.concept_audio.result = None;
         let root = self.root.clone();
         let tx = self.tx.clone();
@@ -361,6 +372,7 @@ impl App {
         let Some((project_id, concept_id)) = self.concept_audio.pending.take() else {
             return;
         };
+        self.concept_audio.pending_generation = false;
         let message = match result {
             Ok(asset) => {
                 let target = self.w.projects.iter_mut().find(|p| p.id == project_id);
@@ -411,6 +423,15 @@ impl App {
 #[cfg(test)]
 mod audio_tag_tests {
     use super::*;
+
+    #[test]
+    fn library_activity_includes_only_audio_generation_from_the_current_project() {
+        let mut state = State { pending: Some(("project".into(), "concept".into())), ..Default::default() };
+        assert_eq!(state.generating_concept("project"), None);
+        state.pending_generation = true;
+        assert_eq!(state.generating_concept("other"), None);
+        assert_eq!(state.generating_concept("project"), Some("concept"));
+    }
 
     #[test]
     fn concept_tags_match_title_or_handle_and_sort_alphabetically() {

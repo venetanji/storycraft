@@ -1037,7 +1037,7 @@ impl App {
                 }
             }
         }
-        ui.small("Only Codex chat can include the catalog. The separately reviewed media queue is unchanged.");
+        ui.small("Only Codex chat can include the catalog. For generation access, open the saved job in Library and choose Continue confirmed request.");
         ui.small("To revoke a saved grant, use your BFL account settings.");
     }
     fn agent_connection(&mut self, ui: &mut egui::Ui) {
@@ -1542,13 +1542,14 @@ impl App {
                 for event in &input.events {
                     match event {
                         egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
-                            ime = true;
                             composing = !text.is_empty();
+                            ime |= composing;
                         }
-                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
-                            ime = true;
+                        egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                            ime |= !text.is_empty();
                             composing = false;
                         }
+                        egui::Event::Ime(egui::ImeEvent::Disabled) => composing = false,
                         _ => {}
                     }
                 }
@@ -2207,6 +2208,7 @@ mod tests {
         );
         let _ = frame(&mut app, vec![press(false)]);
         if !reject {
+            let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
             let key = |key, modifiers| egui::Event::Key {
                 key,
                 physical_key: None,
@@ -2218,7 +2220,7 @@ mod tests {
                 &mut app,
                 vec![
                     key(egui::Key::End, egui::Modifiers::NONE),
-                    key(egui::Key::Enter, egui::Modifiers::CTRL),
+                    key(egui::Key::Enter, ctrl),
                 ],
             );
             assert!(app.chat.active.is_none());
@@ -2230,10 +2232,16 @@ mod tests {
                     physical_key: None,
                     pressed: false,
                     repeat: false,
-                    modifiers: egui::Modifiers::CTRL,
+                    modifiers: ctrl,
                 }],
             );
-            let _ = frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            let _ = frame(
+                &mut app,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Disabled),
+                    key(egui::Key::Enter, egui::Modifiers::NONE),
+                ],
+            );
         }
         assert!(app.chat.active.is_some());
         let layout = frame(&mut app, vec![]);

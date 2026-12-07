@@ -1445,8 +1445,12 @@ impl App {
             ui.push_id(("job", &j.id), |ui| {
                 ui.group(|ui| {
                     let downloading = self.busy.contains(&format!("download:{}", j.id));
+                    let studio_working = self.busy.contains(&format!("studio:{}", j.submission_id));
+                    let (state, activity) = interface::library_job_state(&j, downloading, studio_working);
                     let status = if downloading {
                         "Downloading output"
+                    } else if studio_working || state == interface::LibraryJobState::Attention {
+                        activity
                     } else if !j.download_error.is_empty() {
                         "Download failed"
                     } else if j.downloaded {
@@ -1455,7 +1459,9 @@ impl App {
                         j.status_label()
                     };
                     ui.horizontal_wrapped(|ui| {
-                        if !j.terminal() || downloading {
+                        if !self.ui.reduce_motion
+                            && state == interface::LibraryJobState::Running
+                        {
                             ui.spinner();
                         }
                         ui.label(

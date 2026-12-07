@@ -289,6 +289,9 @@ pub(super) enum Icon {
     Trash,
     Plus,
     Check,
+    Clock,
+    Warning,
+    History,
 }
 
 /// One optical grid and stroke weight across the desktop chrome. The icons
@@ -309,6 +312,21 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
     };
     let circle = |x, y, radius| p.circle_stroke(point(x, y), radius * scale, stroke);
     match icon {
+        Icon::Clock => {
+            circle(0., 0., 7.);
+            path(&[(0., -4.), (0., 0.), (3., 2.)]);
+        }
+        Icon::Warning => {
+            path(&[(0., -7.5), (8., 6.5), (-8., 6.5), (0., -7.5)]);
+            path(&[(0., -2.5), (0., 1.)]);
+            p.circle_filled(point(0., 3.5), scale * 0.85, color);
+        }
+        Icon::History => {
+            path(&[(-7., -6.), (-7., -2.), (-3., -2.)]);
+            path(&[(-7., -2.), (-4.5, -6.), (0., -7.), (5., -5.),
+                (7., 0.), (5., 5.), (0., 7.), (-4.5, 5.)]);
+            path(&[(0., -4.), (0., 0.), (3., 2.)]);
+        }
         Icon::Trash => {
             path(&[(-7., -5.), (7., -5.)]);
             path(&[(-3., -5.), (-3., -8.), (3., -8.), (3., -5.)]);
@@ -461,6 +479,78 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
             path(&[(-8., 6.), (-2., 0.), (1., 3.), (4.5, -0.5), (8., 3.)]);
         }
     };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LibraryJobState {
+    Running,
+    Queued,
+    Attention,
+    History,
+}
+
+pub(super) fn library_job_state(job: &Job, downloading: bool, studio_working: bool) -> (LibraryJobState, &str) {
+    use LibraryJobState::*;
+    if job.detached_reason.is_some() || job.downloaded
+        || matches!(job.status.as_str(), "cancelled" | "canceled")
+    {
+        return (History, "");
+    }
+    if downloading || job.mcp.as_ref().is_some_and(|mcp|
+        mcp.imports.iter().any(|record| record.status == "importing"))
+    {
+        return (Running, "Importing media");
+    }
+    if studio_working {
+        return (Running, "Working with Studio");
+    }
+    match job.status.as_str() {
+        "running" | "processing" | "generating" | "in_progress" => (Running, "Generating"),
+        "submitting" => (Running, "Submitting"),
+        "awaiting_agent" if !job.download_error.is_empty() => (Attention, "Studio request blocked"),
+        "awaiting_agent" => (Queued, "Waiting for Studio agent"),
+        "completed" if !job.download_error.is_empty() => (Attention, "Download failed"),
+        "completed" => (Queued, "Waiting for media import"),
+        "failed" => (Attention, "Generation failed"),
+        "submission_unknown" => (Attention, "Submission unconfirmed"),
+        "expired" => (Attention, "Request expired"),
+        "not_found" => (Attention, "Request not found"),
+        _ if !job.download_error.is_empty() => (Attention, "Request needs review"),
+        _ => (Queued, "Queued"),
+    }
+}
+
+fn library_job_indicator(ui: &mut egui::Ui, state: LibraryJobState, reduce_motion: bool) -> Color32 {
+    const AMBER: Color32 = Color32::from_rgb(231, 184, 121);
+    use LibraryJobState::*;
+    let (icon, color) = match state {
+        Running => (Icon::Generate, BLUE),
+        Queued => (Icon::Clock, MUTED),
+        Attention => (Icon::Warning, AMBER),
+        History => (Icon::History, MUTED),
+    };
+    if state == Running && !reduce_motion {
+        ui.add(egui::Spinner::new().size(15.).color(color));
+    } else {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.), egui::Sense::hover());
+        paint_icon(ui.painter(), rect.center(), icon, color, 0.78);
+    }
+    color
+}
+
+fn library_job_counts(ui: &mut egui::Ui, pending: usize, running: bool, attention: usize, reduce_motion: bool) {
+    use LibraryJobState::*;
+    if pending > 0 {
+        let color = library_job_indicator(ui, if running { Running } else { Queued }, reduce_motion);
+        ui.label(RichText::new(format!("{pending} pending")).color(color));
+    }
+    if attention > 0 {
+        if pending > 0 {
+            ui.add_space(8.);
+        }
+        let color = library_job_indicator(ui, Attention, reduce_motion);
+        ui.label(RichText::new(format!("{attention} needs attention")).color(color));
+    }
 }
 
 /// Derive presentation from receipts and local import activity, never elapsed time.
@@ -2959,6 +3049,119 @@ impl App {
         });
     }
 
+    fn library_generation_activity(&mut self, ui: &mut egui::Ui) {
+        use egui::collapsing_header::CollapsingState;
+        use LibraryJobState::*;
+        let project = self.p().id.clone();
+        let rows = self.p().jobs.iter().rev().map(|job| {
+            let downloading = self.busy.contains(&format!("download:{}", job.id));
+            let studio_working = self.busy.contains(&format!("studio:{}", job.submission_id));
+            let (state, label) = library_job_state(job, downloading, studio_working);
+            (job.clone(), state, label.to_owned())
+        }).collect::<Vec<_>>();
+        let audio = self.concept_audio.generating_concept(&project).map(|concept| {
+            self.p().nodes.iter().find(|node| node.id == concept)
+                .map_or("ElevenLabs audio".to_owned(), |node| format!("{} · audio", node.title))
+        });
+        if rows.is_empty() && audio.is_none() {
+            return;
+        }
+        let running = audio.is_some() || rows.iter().any(|(_, state, _)| *state == Running);
+        let pending = usize::from(audio.is_some()) + rows.iter()
+            .filter(|(_, state, _)| matches!(state, Running | Queued)).count();
+        let attention = rows.iter().filter(|(_, state, _)| *state == Attention).count();
+        let history = rows.iter().filter(|(_, state, _)| *state == History)
+            .map(|(job, _, _)| job.clone()).rev().collect::<Vec<_>>();
+        let reduce_motion = self.ui.reduce_motion;
+        let id = ui.make_persistent_id(("library_activity", &project));
+        egui::Frame::new().fill(PANEL).inner_margin(12).corner_radius(7)
+            .stroke(Stroke::new(1_f32, BORDER)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let disclosure = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+                let mut toggle = false;
+                let mut header = disclosure.show_header(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        toggle = control_button(ui, "Generation activity").clicked();
+                        if ui.available_width() > 320. {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.horizontal(|ui| library_job_counts(ui, pending, running, attention, reduce_motion));
+                            });
+                        } else {
+                            library_job_counts(ui, pending, running, attention, reduce_motion);
+                        }
+                    });
+                });
+                if toggle {
+                    header.toggle();
+                }
+                header.body_unindented(|ui| {
+                    if let Some(title) = audio.as_deref() {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), egui::Sense::hover());
+                            paint_icon(ui.painter(), r.center(), Icon::Audio, MUTED, 0.76);
+                            ui.label(title);
+                            let color = library_job_indicator(ui, Running, reduce_motion);
+                            ui.label(RichText::new("Generating").color(color));
+                        });
+                    }
+                    for (job, state, label) in rows.iter().filter(|(_, state, _)| *state != History) {
+                        ui.separator();
+                        let title = job.shot.as_ref().and_then(|id| self.p().shots.iter().find(|s| &s.id == id))
+                            .map(|s| s.title.as_str())
+                            .or_else(|| job.node.as_ref().and_then(|id| self.p().nodes.iter().find(|n| &n.id == id)).map(|n| n.title.as_str()))
+                            .filter(|title| !title.trim().is_empty())
+                            .or_else(|| job.input_snapshot.as_ref().map(|input| input.authored_prompt.trim()).filter(|prompt| !prompt.is_empty()))
+                            .unwrap_or(job.kind.label()).to_owned();
+                        let kind = match job.kind {
+                            Kind::Video => Icon::Sequence,
+                            Kind::Audio => Icon::Audio,
+                            _ => Icon::Image,
+                        };
+                        let details = id.with(("job_details", &job.id, &job.submission_id));
+                        let mut open = ui.data_mut(|data| data.get_temp::<bool>(details)).unwrap_or(false);
+                        let wide = ui.available_width() >= 650.;
+                        ui.push_id(details, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let width = if wide { (ui.available_width() * 0.45).min(440.) } else { 172. };
+                                ui.allocate_ui_with_layout(Vec2::new(width, 24.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), egui::Sense::hover());
+                                    paint_icon(ui.painter(), r.center(), kind, MUTED, 0.76);
+                                    ui.add(egui::Label::new(&title).truncate()).on_hover_text(&title);
+                                });
+                                let color = library_job_indicator(ui, *state, reduce_motion);
+                                ui.label(RichText::new(label).color(color));
+                                if wide && *state == Attention && !job.download_error.is_empty() {
+                                    let reason = job.download_error.split(". ").next().unwrap_or_default();
+                                    let width = (ui.available_width() - 90.).clamp(0., 280.);
+                                    if width > 100. {
+                                        ui.add_sized([width, 24.], egui::Label::new(RichText::new(reason).color(MUTED)).truncate())
+                                            .on_hover_text(&job.download_error);
+                                    }
+                                }
+                                if control_chip(ui, "Details", open).clicked() {
+                                    open = !open;
+                                }
+                            });
+                            if open {
+                                self.job_list(ui, vec![job.clone()]);
+                            }
+                        });
+                        ui.data_mut(|data| data.insert_temp(details, open));
+                    }
+                    if !history.is_empty() {
+                        ui.separator();
+                        CollapsingState::load_with_default_open(ui.ctx(), id.with("history"), false)
+                            .show_header(ui, |ui| {
+                                library_job_indicator(ui, History, reduce_motion);
+                                ui.label("Completed history");
+                            }).body_unindented(|ui| self.job_list(ui, history));
+                    }
+                });
+            });
+        ui.add_space(8.);
+    }
+
     pub(super) fn library(&mut self, ui: &mut egui::Ui, session_only: bool) {
         ui.add_space(12.);
         ui.horizontal_wrapped(|ui| {
@@ -3044,7 +3247,9 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("asset_collection")
             .show(ui, |ui| {
-                if !self.p().jobs.is_empty() {
+                if !session_only {
+                    self.library_generation_activity(ui);
+                } else if !self.p().jobs.is_empty() {
                     let active = self
                         .p()
                         .jobs
@@ -4664,6 +4869,69 @@ mod production_tests {
         app.ui.storyboard_view = StoryboardView::Generations;
         app.close_hidden_card_video(1000.);
         assert!(app.ui.card_video.is_none());
+    }
+
+    #[test]
+    fn library_activity_distinguishes_blocked_queued_running_and_history() {
+        use LibraryJobState::*;
+        let mut job = Job { status: "awaiting_agent".into(), ..Default::default() };
+        assert_eq!(library_job_state(&job, false, false).0, Queued);
+        job.download_error = "Studio connection unavailable".into();
+        assert_eq!(library_job_state(&job, false, false), (Attention, "Studio request blocked"));
+        assert_eq!(library_job_state(&job, false, true).0, Running);
+        assert_eq!(library_job_state(&job, true, false).0, Running);
+        job.status = "completed".into();
+        assert_eq!(library_job_state(&job, false, false), (Attention, "Download failed"));
+        job.download_error.clear();
+        assert_eq!(library_job_state(&job, false, false).0, Queued);
+        job.downloaded = true;
+        assert_eq!(library_job_state(&job, false, false).0, History);
+        job.downloaded = false;
+        job.status = "processing".into();
+        assert_eq!(library_job_state(&job, false, false).0, Running);
+        job.status = "submission_unknown".into();
+        assert_eq!(library_job_state(&job, false, false).0, Attention);
+    }
+
+    #[test]
+    fn library_activity_collapses_history_and_exposes_counts_at_both_widths() {
+        for width in [520., 1000.] {
+            let (_dir, ctx, mut app) = fixture();
+            app.pm().jobs = vec![
+                Job { id: "run".into(), status: "running".into(), ..Default::default() },
+                Job { id: "queue".into(), status: "queued".into(), ..Default::default() },
+                Job { id: "blocked".into(), status: "awaiting_agent".into(), download_error: "Studio connection unavailable".into(), ..Default::default() },
+                Job { id: "done".into(), status: "completed".into(), downloaded: true, ..Default::default() },
+            ];
+            let mut draw = |expanded| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 650.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let id = ui.make_persistent_id(("library_activity", &app.p().id));
+                        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, false);
+                        state.set_open(expanded);
+                        state.store(ctx);
+                        app.library_generation_activity(ui);
+                    });
+                })
+            };
+            let contains = |frame: &egui::FullOutput, text: &str| frame.shapes.iter().any(|shape|
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == text));
+            let frame = draw(false);
+            assert!(contains(&frame, "Generation activity"));
+            assert!(contains(&frame, "2 pending"));
+            assert!(contains(&frame, "1 needs attention"));
+            assert!(!contains(&frame, "Completed history"));
+            for _ in 0..14 {
+                let _ = draw(true);
+            }
+            let frame = draw(true);
+            assert!(contains(&frame, "Studio request blocked"));
+            assert!(contains(&frame, "Completed history"));
+            assert!(!contains(&frame, "Request / receipt"));
+        }
     }
 
     #[test]
