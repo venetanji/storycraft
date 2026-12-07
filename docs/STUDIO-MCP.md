@@ -1,5 +1,11 @@
 # Studio MCP
 
+Studio helpers reuse the selected Codex MCP registration's existing HTTP or
+stdio transport and OAuth owner. They restrict enabled tools without replacing
+the connection URL/command. Set `STORYCRAFT_STUDIO_CWD` to the trusted project
+directory when its Studio registration is project-local; both client startup
+and the ephemeral read-only thread resolve that same project configuration.
+
 For independent shots already wired on loaded Studio boards, use the
 [batch generation tools](BATCH-GENERATION.md): `canvas.quote_batch`,
 `canvas.run_batch` and `canvas.batch_status`. They share a client per operation,
