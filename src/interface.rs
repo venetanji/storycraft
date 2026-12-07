@@ -1770,37 +1770,41 @@ impl App {
     pub(super) fn shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
         let shot = self.p().shots[index].clone();
         if !self.is_graph_workspace() {
-        ui.add(egui::Label::new(RichText::new(&shot.title).size(16.).strong()).wrap());
-        ui.label(
-            RichText::new(format!(
-                "{} / {:.2}s",
-                self.p().scene_title(&shot.scene),
-                shot.duration
-            ))
-            .size(12.)
-            .color(MUTED),
-        );
-        ui.add_space(6.);
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
-            for (media, label) in [(ShotMedia::Image, "Image"), (ShotMedia::Video, "Video")] {
-                if ui
-                    .add_sized(
-                        [width, 30.],
-                        egui::Button::new(label).selected(self.ui.shot_media == media),
-                    )
-                    .clicked()
-                {
-                    self.ui.shot_media = media;
+            ui.add(egui::Label::new(RichText::new(&shot.title).size(16.).strong()).wrap());
+            ui.label(
+                RichText::new(format!(
+                    "{} / {:.2}s",
+                    self.p().scene_title(&shot.scene),
+                    shot.duration
+                ))
+                .size(12.)
+                .color(MUTED),
+            );
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+                for (media, label) in [(ShotMedia::Image, "Image"), (ShotMedia::Video, "Video")] {
+                    if ui
+                        .add_sized(
+                            [width, 30.],
+                            egui::Button::new(label).selected(self.ui.shot_media == media),
+                        )
+                        .clicked()
+                    {
+                        self.ui.shot_media = media;
+                    }
                 }
-            }
-        });
-        ui.separator();
-        ui.label(RichText::new(self.w.backend.label()).size(12.).color(MUTED));
+            });
+            ui.separator();
+            ui.label(RichText::new(self.w.backend.label()).size(12.).color(MUTED));
         }
         let image = self.ui.shot_media == ShotMedia::Image;
-        // Reserve space for the action and its short status outside the form scroll.
-        let height = (ui.available_height() - 82.).max(0.);
+        let kind = if image { Kind::Image } else { Kind::Video };
+        let latest = self.p().jobs.iter().rev()
+            .find(|job| job.shot.as_ref() == Some(&shot.id) && job.kind == kind).cloned();
+        let has_recovery = latest.as_ref().is_some_and(|job| !job.downloaded && job.mcp.is_some());
+        let footer_height = if has_recovery { 144. } else { 82. };
+        let height = (ui.available_height() - footer_height).max(0.);
         egui::ScrollArea::vertical()
             .id_salt(("shot_settings", &shot.id, image))
             .max_height(height)
@@ -1815,7 +1819,6 @@ impl App {
             return;
         }
         ui.separator();
-        let kind = if image { Kind::Image } else { Kind::Video };
         let busy = self.preparing.is_some()
             || self
                 .p()
@@ -1873,10 +1876,15 @@ impl App {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         } else if !has_prompt {
             ui.small("Add a prompt to generate a take.");
-        } else if let Some(job) = self.p().jobs.iter().rev()
-            .find(|j| j.shot.as_ref() == Some(&shot.id) && j.kind == if image { Kind::Image } else { Kind::Video }).cloned() {
-            let label = if job.downloaded { "Take ready" } else { job.status_label() };
-            ui.small(if job.download_error.is_empty() { label } else { &job.download_error });
+        } else if let Some(job) = latest {
+            if job.ready_for_studio_import() {
+                ui.small("Ready in Studio · Awaiting local import").on_hover_text(&job.download_error);
+            } else if !job.download_error.is_empty() {
+                ui.add(egui::Label::new(RichText::new(&job.download_error).small()).truncate())
+                    .on_hover_text(&job.download_error);
+            } else {
+                ui.small(if job.downloaded { "Take ready" } else { job.status_label() });
+            }
             let project_id = self.p().id.clone();
             self.studio_job_action(ui, &project_id, &job);
         }
