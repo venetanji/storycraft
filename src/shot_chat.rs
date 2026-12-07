@@ -1297,8 +1297,30 @@ impl App {
             ui.small(problem);
         }
 
+        let studio_requests = if self.chat.mode == Mode::Responses && self.controller.is_some() {
+            studio_authorization_requests(self.p(), shot)
+                .map(|job| {
+                    let target = job.shot.as_ref()
+                        .and_then(|id| self.p().shots.iter().find(|s| &s.id == id))
+                        .map(|s| s.title.as_str())
+                        .or_else(|| {
+                            let node = self.p().nodes.iter().find(|n| Some(&n.id) == job.node.as_ref())?;
+                            let output = node.graph_scope.as_ref().and_then(|id| self.p().nodes.iter().find(|n| &n.id == id));
+                            Some(output.unwrap_or(node).title.as_str())
+                        })
+                        .unwrap_or("Saved request");
+                    (
+                        job.submission_id.clone(),
+                        format!("{} · {target}", job.kind.label()),
+                        self.busy.contains(&format!("studio:{}", job.submission_id)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let conversation = &self.chat.records[&pin];
-        egui::ScrollArea::vertical()
+        let sign_in = egui::ScrollArea::vertical()
             .id_salt(("shot-discussion", &pin))
             .stick_to_bottom(true)
             .auto_shrink([false, false])
@@ -1337,7 +1359,29 @@ impl App {
                         &a.activity,
                     );
                 }
-            });
+                let mut sign_in = None;
+                for (prep, title, working) in &studio_requests {
+                    ui.push_id(prep, |ui| {
+                        ui.add_space(4.);
+                        message_bubble(ui, "Studio", false, |ui| {
+                            ui.label(title);
+                            if *working {
+                                ui.weak("Working with Studio…");
+                            } else {
+                                ui.small("Sign in to resume this saved request.");
+                                if interface::control_button(ui, "Sign in to Studio").clicked() {
+                                    sign_in = Some(prep.as_str());
+                                }
+                            }
+                        });
+                    });
+                }
+                sign_in
+            })
+            .inner;
+        if let Some(prep) = sign_in {
+            self.run_studio_worker(project, prep, true, Some(ui.ctx().clone()));
+        }
     }
 
     fn chat_composer(&mut self, ui: &mut egui::Ui, pin: &Pin, height: f32) -> Option<String> {
@@ -1662,9 +1706,41 @@ impl App {
     }
 }
 
+fn studio_authorization_requests<'a>(project: &'a Project, shot: &'a str) -> impl Iterator<Item = &'a Job> + 'a {
+    project.jobs.iter().rev().filter(move |job| {
+        job.shot.as_deref().is_none_or(|id| id == shot)
+            && desktop_generation::studio_sign_in_required(job)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_only_prompts_for_saved_jobs_awaiting_studio_access() {
+        let mut project = fixture();
+        let blocked = Job {
+            submission_id: "blocked-concept".into(),
+            status: "awaiting_agent".into(),
+            download_error: "The production Studio connection needs sign-in.".into(),
+            mcp: Some(Box::new(control_mcp::McpJob { desktop: true, ..Default::default() })),
+            ..Default::default()
+        };
+        project.jobs = vec![
+            blocked.clone(),
+            Job { submission_id: "blocked-shot".into(), shot: Some("pinned-shot".into()), ..blocked.clone() },
+            Job { submission_id: "other-shot".into(), shot: Some("other".into()), ..blocked.clone() },
+            Job { submission_id: "failed-reference".into(), download_error: "A frozen reference needs one exact Studio Library binding.".into(), ..blocked.clone() },
+            Job { submission_id: "uncertain".into(), status: "submission_unknown".into(), ..blocked.clone() },
+            Job { submission_id: "imported".into(), downloaded: true, ..blocked },
+        ];
+        let pending = studio_authorization_requests(&project, "pinned-shot")
+            .map(|job| job.submission_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(pending, ["blocked-shot", "blocked-concept"]);
+    }
+
     fn fixture() -> Project {
         let mut p = Project::new("Film fixture");
         p.notes = "<<unrelated secret>>".into();

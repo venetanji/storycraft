@@ -2,12 +2,26 @@ use super::*;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+pub(super) fn studio_sign_in_required(job: &Job) -> bool {
+    job.status == "awaiting_agent"
+        && !job.downloaded
+        && job.detached_reason.is_none()
+        && job.mcp.as_ref().is_some_and(|m| m.desktop && m.receipt.is_none() && !m.legacy_import_only)
+        && [
+            "The production Studio connection needs sign-in.",
+            "Studio sign-in did not complete.",
+            "The Studio connection is unavailable.",
+        ]
+        .iter()
+        .any(|prefix| job.download_error.starts_with(prefix))
+}
+
 impl App {
     pub(super) fn start_studio_worker(&mut self, project: &str, prep: &str, confirm: bool) {
         self.run_studio_worker(project, prep, confirm, None);
     }
 
-    fn run_studio_worker(
+    pub(super) fn run_studio_worker(
         &mut self,
         project: &str,
         prep: &str,

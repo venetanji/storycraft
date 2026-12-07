@@ -28,6 +28,6 @@ Use focused queries before `projects.get` or `workspace.get`. Share stable IDs, 
 
 ## Connect the desktop Agent to MCP
 
-With Responses API selected, ask the desktop Agent to perform work on the pinned shot or concept. The Agent discovers relevant schemas as it needs them, and calls the same private MCP tools available to external clients. A confirmed generation submitted from the desktop Agent uses the native Studio worker and its existing recovery and import flow.
+With Responses API selected, ask the desktop Agent to perform work on the pinned shot or concept. The Agent discovers relevant schemas as it needs them, and calls the same private MCP tools available to external clients. A confirmed generation submitted from the desktop Agent uses the native Studio worker and its existing recovery and import flow. If `generation.status` reports `studio_sign_in_required`, click **Sign in to Studio** in the Agent and approve access in the browser. Storycraft continues the same saved request and imports its output.
 
 External MCP clients can talk to the same Agent with `storycraft_agent_send`. Supply the project ID, shot ID, message, and a stable operation ID. Poll `storycraft_agent_status` with that operation ID for the reply and state. The reply is saved in the shot's discussion. Reusing the operation ID for the same message returns its current status. It does not send the message twice. If the app stopped mid-turn, inspect any tool receipts before starting a new turn.

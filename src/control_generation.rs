@@ -558,7 +558,7 @@ impl App {
             .iter()
             .find(|r| r.id == token);
         let Some(record) = record else {
-            return self.w.projects.iter().find_map(|project|project.jobs.iter().find(|job|job.submission_id==token&&job.mcp.is_some()).map(|job|json!({"preparation_id":token,"status":"submitted","project_id":project.id,"job":job}))).ok_or_else(||"Preparation not found".into());
+            return self.w.projects.iter().find_map(|project|project.jobs.iter().find(|job|job.submission_id==token&&job.mcp.is_some()).map(|job|json!({"preparation_id":token,"status":"submitted","project_id":project.id,"studio_sign_in_required":desktop_generation::studio_sign_in_required(job),"job":job}))).ok_or_else(||"Preparation not found".into());
         };
         let job = self
             .w
@@ -566,9 +566,10 @@ impl App {
             .iter()
             .find(|p| p.id == record.project)
             .and_then(|p| p.jobs.iter().find(|j| j.submission_id == record.id));
+        let studio_sign_in_required = job.is_some_and(desktop_generation::studio_sign_in_required);
         let job=job.map(|j|json!({"id":j.id,"submission_id":j.submission_id,"status":j.status,"downloaded":j.downloaded,"download_error":j.download_error,"shot_id":j.shot,"node_id":j.node,"model":j.model,"detached_reason":j.detached_reason,"detail":if j.status=="failed"||j.status=="submission_unknown" {j.detail.chars().take(1200).collect::<String>()} else {String::new()}}));
         Ok(
-            json!({"preparation_id":record.id,"status":if job.is_some(){"submitted"}else{&record.status},"error":record.error,"job":job,"review":record.prepared.as_ref().map(|p|json!({"project_id":p.project,"shot_id":p.shot,"node_id":p.node,"request":p.request,"inputs":p.inputs}))}),
+            json!({"preparation_id":record.id,"status":if job.is_some(){"submitted"}else{&record.status},"error":record.error,"studio_sign_in_required":studio_sign_in_required,"job":job,"review":record.prepared.as_ref().map(|p|json!({"project_id":p.project,"shot_id":p.shot,"node_id":p.node,"request":p.request,"inputs":p.inputs}))}),
         )
     }
     fn control_submit_preparation(&mut self, token: &str, desktop: bool) -> Result<Value, String> {
