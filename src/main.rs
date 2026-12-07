@@ -41,6 +41,7 @@ mod sequencer_ui;
 mod shot_chat;
 mod store;
 mod board_library;
+mod canvas_batch;
 mod story_canvas;
 mod storyworld;
 mod studio_mcp;

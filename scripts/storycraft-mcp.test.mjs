@@ -87,6 +87,17 @@ test('mutating and paid tools expose their distinct confirmation contracts', () 
   assert.ok(update.inputSchema.properties.edit);
 });
 
+test('batch tools expose bounded scope, one confirmation and read-only recovery',()=>{
+  const quote=tools.find(t=>t.name==='storycraft_canvas_quote_batch').inputSchema;
+  assert.equal(quote.properties.targets.maxItems,8);
+  assert.equal(quote.properties.concurrency.maximum,8);
+  const run=tools.find(t=>t.name==='storycraft_canvas_run_batch').inputSchema;
+  assert.ok(run.required.includes('operation_id'));assert.equal(run.properties.confirm.const,true);
+  const status=tools.find(t=>t.name==='storycraft_canvas_batch_status').inputSchema;
+  assert.equal(status.properties.recoveries.maxItems,8);
+  assert.ok(!Object.hasOwn(status.properties,'confirm'));
+});
+
 test('Character Sheet preparation exposes one selected source and strict tool options',()=>{
   for(const name of ['storycraft_generation_prepare','storycraft_concept_render']) {
     const properties=tools.find(tool=>tool.name===name).inputSchema.properties;

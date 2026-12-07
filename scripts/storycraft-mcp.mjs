@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import net from 'node:net';
 import {operate as studioNode} from './studio-node.mjs';
+import {batchCommand} from './studio-batch.mjs';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
 import { canvasPlan } from './canvas-plan.mjs';
 import { planStoryGraph } from './story-graph-canvas.mjs';
@@ -16,6 +17,13 @@ const MAX_RESPONSE = 16 * 1024 * 1024;
 export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
 
 export function command(method, params = {}, socketPath = defaultSocket()) {
+  if (['canvas.quote_batch','canvas.run_batch','canvas.batch_status'].includes(method)) {
+    const server=process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio';
+    return batchCommand(method,params,{
+      local:(name,args)=>command(name,args,socketPath),
+      withStudio:(work,tools)=>withStudioCanvas(server,work,{tools}),
+    });
+  }
   if (['canvas.quote_node','canvas.run_node','canvas.recover_run'].includes(method)) {
     return (async()=>{
       const {project}=await command('projects.get',{project_id:params.project_id},socketPath);
@@ -96,6 +104,9 @@ const schema = (properties = {}, required = []) => ({ type: 'object', properties
 const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
+  ['canvas.quote_batch','Quote 1-8 independent canvas nodes concurrently through one Studio connection. Does not generate.',{...project,targets:{type:'array',minItems:1,maxItems:8,items:schema({canvas_id:text,node_id:text},['canvas_id','node_id'])},concurrency:{type:'integer',minimum:1,maximum:8}},['project_id','targets']],
+  ['canvas.run_batch','Save an approved batch before dispatching its nodes concurrently. Reusing the batch operation never resubmits accepted or unknown entries.',{...mutation,approved_batch:{type:'object'},confirm:{const:true}},['project_id','operation_id','approved_batch','confirm']],
+  ['canvas.batch_status','Return one durable batch summary. Refresh only due runs, in parallel with shared connection and 30-120 second backoff. Optional verified run IDs reconcile unknown acceptance without submitting.',{...project,batch_id:text,recoveries:{type:'array',maxItems:8,items:schema({provider_operation_id:text,run_id:text},['provider_operation_id','run_id'])}},['project_id','batch_id']],
   ['canvas.quote_node','Quote one fresh take for a saved Studio canvas node.',{...project,canvas_id:text,node_id:text},['project_id','canvas_id','node_id']],
   ['canvas.run_node','Generate one Studio node using its approved quote and save its run ID on the node.',{...mutation,canvas_id:text,node_id:text,approved_quote:{type:'object'},confirm:{const:true}},['project_id','canvas_id','node_id','operation_id','approved_quote','confirm']],
   ['canvas.recover_run','Read a Studio run and save its verified outputs on the matching canvas node.',{...mutation,canvas_id:text,node_id:text,run_id:text},['project_id','canvas_id','node_id','run_id','operation_id']],

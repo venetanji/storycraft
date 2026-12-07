@@ -38,6 +38,10 @@ The prompt project opens offline. For linked moving footage or the picture seque
 
 ## MCP and automation
 
+[Batch generation through MCP](docs/BATCH-GENERATION.md) quotes and submits up
+to eight independent Canvas shots concurrently, with durable receipts and one
+combined status call that respects backoff.
+
 Storycraft owns the local document. Selecting **Generate** queues a reviewed request for an external agent. The agent checks the frozen references, binds them to Studio Library assets, submits the job through BFL Studio MCP and returns the result to the shot. The provider operation ID identifies the same job across recovery and restart. [Studio MCP setup and lifecycle](docs/STUDIO-MCP.md)
 
 ## Documentation

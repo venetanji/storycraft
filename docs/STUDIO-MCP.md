@@ -1,5 +1,10 @@
 # Studio MCP
 
+For independent shots already wired on loaded Studio boards, use the
+[batch generation tools](BATCH-GENERATION.md): `canvas.quote_batch`,
+`canvas.run_batch` and `canvas.batch_status`. They share a client per operation,
+save before dispatch and refresh only due status, without per-job model loops.
+
 Storycraft uses an external agent's authenticated BFL Studio MCP connection at
 `https://bfl-studio.preview.bfl.ai/mcp`. The agent's MCP client owns OAuth and
 provider tools. Storycraft's native document owner owns frozen local inputs,
