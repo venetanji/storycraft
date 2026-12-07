@@ -9,7 +9,7 @@ function stableId(canvasId, projectId, key) {
 }
 
 function position(x, y) {
-  if (![x,y].every(Number.isFinite)) throw Error('Invalid story graph position');
+  if (![x,y].every(n=>Number.isFinite(n) && Math.abs(n)<=100000)) throw Error('Story graph position exceeds the Studio coordinate range');
   return {x,y};
 }
 
@@ -18,8 +18,8 @@ function limited(value, max, label) {
   return value;
 }
 
-// story_canvas coordinates use the same units as the native board. Only the
-// containing Studio scene needs a canvas-specific origin.
+// Production coordinates belong to top-level cards. A scene's relative coordinates
+// and 20,000-unit bounds cannot represent the full native production plane.
 export function planStoryGraph(project, canvasId, bindings = {}, options = {}) {
   const id = key => stableId(canvasId, project.id, key);
   const origin = options.origin || {x:0,y:0};
@@ -34,10 +34,10 @@ export function planStoryGraph(project, canvasId, bindings = {}, options = {}) {
   const ordered = [...concepts.filter(n => linked.has(n.id)),...concepts.filter(n => !linked.has(n.id))];
   const board = project.story_canvas || {};
   const records = [], coverage = {concepts:{}, notes:{}, relationships:[]}, warnings = [];
-  const graph = id('concepts'), children = [];
+  const children = [];
   const nativeNotes = board.notes || [];
   function textCard(key,name,text,scene,pos) {
-    return {id:id(key),kind:'text',name:limited(name,120,'Card name'),text:limited(text,50000,'Note'),scene,position:pos};
+    return {id:id(key),kind:'text',name:limited(name,120,'Card name'),text:limited(text,50000,'Note'),...(scene?{scene}:{}),position:pos};
   }
   function addScene(key, name, at, size, inputs) {
     if (size.width>20000 || size.height>20000) throw Error(name+' exceeds the Studio scene size limit');
@@ -51,24 +51,23 @@ export function planStoryGraph(project, canvasId, bindings = {}, options = {}) {
     const card = {id:id('index'),kind:'text',name:'Story graph and concept library',position:origin,text:lines.join('\n\n')};
     return {projectId:project.id,canvasId,records:[{type:'put_card',card}],coverage,warnings};
   }
-  let bottom=64;
   for (const [i,c] of ordered.entries()) {
     if (partition==='connected' && !linked.has(c.id) || partition==='unconnected' && linked.has(c.id)) continue;
-    bottom=Math.max(bottom,64+280*(1+Math.floor(i/4)));
     const local = c.selected_variant || c.asset || c.reference_assets?.[0];
     const asset = assets.get(local);
     const resolved = bindings.assets?.[local]?.assetId || asset?.remote_asset_id;
     const saved = board.positions?.[c.id];
-    const pos = saved ? position(...saved) : position(24+320*(i%4),64+280*Math.floor(i/4));
+    const pos = c.x!=null && c.y!=null ? position(c.x,c.y) :
+      saved ? position(...saved) : position(24+320*(i%4),64+280*Math.floor(i/4));
     const key='concept/'+c.id, name=limited(c.title,120,'Concept title');
     const cardId=id(key);
     if (resolved) {
-      const card={id:cardId,kind:'image',scene:graph,name,position:pos,supplied:true,selections:{image:{assetId:resolved}}};
+      const card={id:cardId,kind:'image',name,position:pos,supplied:true,selections:{image:{assetId:resolved}}};
       if (c.prompt) card.prompt=limited(c.prompt,16000,'Concept description');
       children.push(card);
     } else {
       const body=[c.concept_kind,c.prompt].filter(Boolean).join('\n\n');
-      children.push(textCard(key,name,body,graph,pos));
+      children.push(textCard(key,name,body,null,pos));
       if (local) warnings.push({concept:c.id,asset:local,message:'Selected image needs a Studio Library binding.'});
     }
     coverage.concepts[c.id]={cardId,localAssetId:local || null,studioAssetId:resolved || null};
@@ -77,7 +76,7 @@ export function planStoryGraph(project, canvasId, bindings = {}, options = {}) {
   function addNote(key,title,text,x,y,conceptId) {
     if (conceptId && !byId.has(conceptId)) throw Error('Unknown concept linked to note '+title);
     const details=conceptId ? text+'\n\n'+byId.get(conceptId).title : text;
-    const card=textCard(key,title,details,graph,position(x,y));
+    const card=textCard(key,title,details,null,position(x,y));
     children.push(card);
     coverage.notes[key]={cardId:card.id,conceptId:conceptId || null};
   }
@@ -88,19 +87,14 @@ export function planStoryGraph(project, canvasId, bindings = {}, options = {}) {
   }
   function editorialNote(key,title,text) {
     if (!text?.trim()) return;
-    addNote(key,title,text,24+320*(index%4),bottom+280*Math.floor(index/4));
+    // Imported project and scene notes have no native coordinates of their own.
+    addNote(key,title,text,origin.x+24+320*(index%4),origin.y+64+280*Math.floor(index/4));
     index++;
   }
   if (partition!=='unconnected') {
     editorialNote('project-notes',project.name,project.notes);
     for (const scene of project.scenes) editorialNote('scene-notes/'+scene.id,scene.title,scene.description);
   }
-  const minX=Math.min(0,...children.map(c=>c.position.x-12));
-  const minY=children.length && partition==='unconnected' ? Math.min(...children.map(c=>c.position.y-64)) : Math.min(0,...children.map(c=>c.position.y-50));
-  for (const c of children) c.position=position(c.position.x-minX,c.position.y-minY);
-  const width=Math.max(340,...children.map(c=>c.position.x+324));
-  const height=Math.max(260,...children.map(c=>c.position.y+510));
-  addScene('concepts','Concepts and notes',position(origin.x,origin.y),{width,height});
   records.push(...children.map(card=>({type:'put_card',card})));
 
   // A relation is editorial metadata. A notes-only scene displays real endpoint
@@ -119,7 +113,7 @@ export function planStoryGraph(project, canvasId, bindings = {}, options = {}) {
   for (const [i,group] of groups.entries()) {
     const gkey='relations/'+i, cols=Math.min(group.links.length,3);
     const gheight=56+320*(Math.ceil(group.links.length/cols)-1)+510;
-    addScene(gkey,'Story relationships '+(i+1),position(origin.x+minX+width+36,rowY),
+    addScene(gkey,'Story relationships '+(i+1),position(origin.x+1344,rowY),
       {width:320*cols+34,height:gheight},[...group.endpoints].map(cid=>coverage.concepts[cid].cardId));
     rowY+=gheight+36;
     for (const [j,l] of group.links.entries()) {

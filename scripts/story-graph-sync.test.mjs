@@ -84,3 +84,31 @@ test('foreign manifests and overfull canvases fail before any write',async()=>{
  await assert.rejects(syncStoryGraph({call:live.call,project:p,canvasId:'one',checkpoint:()=>{}}),/100 cards/);
  assert.ok(!live.calls.includes('update_canvas'));
 });
+test('production coordinates win over legacy layout and survive both Studio partitions with no parent offset',()=>{
+ const p=fixture();
+ Object.assign(p.nodes[0],{x:640,y:81240});
+ Object.assign(p.nodes[1],{x:40,y:0});
+ Object.assign(p.nodes[2],{x:-120,y:82880});
+ p.story_canvas.positions={a:[100,120],c:[220,240]};
+ p.story_canvas.notes=[{id:'end',title:'Ending',text:'Hold',x:-300,y:83200,concept_id:'c'}];
+ for(const partition of ['connected','unconnected']){
+  const plan=planStoryGraph(p,'canvas',{}, {partition,origin:{x:800,y:600}});
+  for(const node of p.nodes.filter(n=>plan.coverage.concepts[n.id])){
+   const card=plan.records.find(r=>r.card?.id===plan.coverage.concepts[node.id].cardId).card;
+   assert.deepEqual(card.position,{x:node.x,y:node.y});assert.ok(!('scene' in card));
+  }
+  if(partition==='unconnected'){
+    const note=plan.records.find(r=>r.card?.name==='Ending').card;
+    assert.deepEqual(note.position,{x:-300,y:83200});assert.ok(!('scene' in note));
+  }
+ }
+});
+test('moving from a grouped layout detects a parallel Studio drag instead of overwriting it',()=>{
+ const p=fixture();Object.assign(p.nodes[0],{x:40,y:79120});
+ const desired=planStoryGraph(p,'one'),old=structuredClone(desired), cid=desired.coverage.concepts.a.cardId;
+ const prior=old.records.find(r=>r.card?.id===cid).card; prior.scene='old-group';prior.position={x:24,y:64};
+ const seen=structuredClone(old);seen.records.find(r=>r.card?.id===cid).card.position={x:44,y:83};
+ const diff=diffStoryGraph(old,desired,seen);assert.equal(diff.edits.length,0);assert.deepEqual(diff.conflicts.map(c=>c.field),['position']);
+ const moved=diffStoryGraph(old,desired,old).edits[0].card;
+ assert.equal(moved.scene,undefined);assert.deepEqual(moved.position,{x:40,y:79120});
+});
