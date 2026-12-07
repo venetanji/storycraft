@@ -130,6 +130,7 @@ pub(super) struct StoryUi {
     pub record: Option<(String, String)>,
     pub(super) focus: String,
     pub(super) canvas: crate::story_canvas::CanvasView,
+    show_relationships: bool,
     link: StoryLink,
     /// Only new drafts are editable here; saved revisions are immutable snapshots.
     edit: Option<(String, String, SceneRevision)>,
@@ -422,6 +423,7 @@ impl App {
             if ui.add_enabled(!concepts.is_empty(), egui::Button::new("Open concept")).clicked() {
                 self.ui.story.record = Some((self.p().id.clone(), self.ui.story.focus.clone()));
             }
+            ui.toggle_value(&mut self.ui.story.show_relationships, "Relationships");
         });
         let focus = self.ui.story.focus.clone();
         let links: Vec<_> = self
@@ -434,8 +436,10 @@ impl App {
             .collect();
         ui.separator();
         self.draw_story_canvas(ui);
-        if concepts.is_empty() { return; }
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        if concepts.is_empty() || !self.ui.story.show_relationships { return; }
+        let mut open=true;
+        egui::Window::new("Relationships").id(ui.id().with("story-relationships"))
+            .open(&mut open).default_width(320.).vscroll(true).show(ui.ctx(), |ui| {
             if links.is_empty() {
                 ui.small("No relationships recorded yet.");
             }
@@ -511,6 +515,7 @@ impl App {
                 }
             });
         });
+        self.ui.story.show_relationships=open;
     }
 }
 

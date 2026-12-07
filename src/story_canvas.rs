@@ -79,7 +79,7 @@ impl Default for CanvasView {
             project: String::new(),
             pan: Vec2::splat(16.),
             zoom: 0.8,
-            recenter: false,
+            recenter: true,
             note: None,
             sync_settings: std::env::var_os("STORYCRAFT_CANVAS_SETTINGS").map(PathBuf::from),
             syncing: None,
@@ -95,7 +95,7 @@ struct Card {
     pos: Pos2,
     note: bool,
 }
-const CARD: Vec2 = Vec2::new(300., 248.);
+const CARD: Vec2 = Vec2::new(244., 168.);
 impl App {
     fn story_canvas_sync_controls(&mut self, ui: &mut egui::Ui) {
         let project_id = self.p().id.clone();
@@ -181,32 +181,12 @@ impl App {
             };
         }
         let mut cards = Vec::new();
-        let linked: HashSet<_> = self
-            .p()
-            .story_links
-            .iter()
-            .flat_map(|l| [&l.from, &l.to])
-            .collect();
-        let mut concepts: Vec<_> = self
-            .p()
-            .nodes
-            .iter()
-            .filter(|n| n.concept_kind.is_some())
-            .collect();
-        concepts.sort_by_key(|n| !linked.contains(&n.id));
-        for (i, n) in concepts.into_iter().enumerate() {
-            let [x, y] = self
-                .p()
-                .story_canvas
-                .positions
-                .get(&n.id)
-                .copied()
-                .unwrap_or([24. + (i % 4) as f32 * 320., 64. + (i / 4) as f32 * 280.]);
+        for n in self.p().nodes.iter().filter(|n| n.concept_kind.is_some()) {
             cards.push(Card {
                 id: n.id.clone(),
                 title: n.title.clone(),
                 detail: n.concept_kind.unwrap().label().into(),
-                pos: Pos2::new(x, y),
+                pos: Pos2::new(n.x, n.y),
                 image: n
                     .selected_image_id()
                     .and_then(|id| self.p().assets.iter().find(|a| a.id == id))
@@ -239,7 +219,7 @@ impl App {
             add = ui.button("Add note").clicked();
             fit = ui.button("Fit canvas").clicked();
         });
-        let height = (ui.available_height() * 0.60).clamp(160., 640.);
+        let height = ui.available_height().max(0.);
         let (rect, response) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), height),
             egui::Sense::click_and_drag(),
@@ -359,8 +339,8 @@ impl App {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card));
                 child.set_clip_rect(rect.intersect(card));
                 let frame = Rect::from_min_size(
-                    card.min + Vec2::new(8., 70.) * zoom,
-                    Vec2::new(284., 168.) * zoom,
+                    card.min + Vec2::new(8., 60.) * zoom,
+                    Vec2::new(CARD.x - 16., CARD.y - 68.) * zoom,
                 );
                 egui::Image::from_uri(format!("file://{path}"))
                     .corner_radius(4)
@@ -416,10 +396,11 @@ impl App {
                         (n.x, n.y) = (pos.x, pos.y);
                     }
                 } else {
-                    self.pm()
-                        .story_canvas
-                        .positions
-                        .insert(c.id.clone(), [pos.x, pos.y]);
+                    if let Some(node) = self.pm().nodes.iter_mut().find(|node| node.id == c.id) {
+                        node.x = pos.x;
+                        node.y = pos.y;
+                    }
+                    self.pm().story_canvas.positions.remove(&c.id);
                 }
             }
         }
@@ -431,33 +412,48 @@ impl App {
             .as_ref()
             .and_then(|id| self.p().story_canvas.notes.iter().position(|n| &n.id == id))
         {
-            let choices: Vec<_> = cards.iter().filter(|c| !c.note).collect();
-            let note = &mut self.pm().story_canvas.notes[i];
-            ui.text_edit_singleline(&mut note.title);
-            ui.add(
-                egui::TextEdit::multiline(&mut note.text)
-                    .hint_text("Note")
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("story-note-concept")
-                    .selected_text(
-                        choices
-                            .iter()
-                            .find(|c| Some(&c.id) == note.concept_id.as_ref())
-                            .map_or("Link to concept", |c| c.title.as_str()),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut note.concept_id, None, "Unlinked");
-                        for c in choices {
-                            ui.selectable_value(&mut note.concept_id, Some(c.id.clone()), &c.title);
-                        }
+            let mut open = true;
+            egui::Window::new("Edit note")
+                .id(ui.id().with("story-note-editor"))
+                .open(&mut open)
+                .default_width(300.)
+                .resizable(true)
+                .show(ui.ctx(), |ui| {
+                    let choices: Vec<_> = cards.iter().filter(|c| !c.note).collect();
+                    let note = &mut self.pm().story_canvas.notes[i];
+                    ui.text_edit_singleline(&mut note.title);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut note.text)
+                            .hint_text("Note")
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("story-note-concept")
+                            .selected_text(
+                                choices
+                                    .iter()
+                                    .find(|c| Some(&c.id) == note.concept_id.as_ref())
+                                    .map_or("Link to concept", |c| c.title.as_str()),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut note.concept_id, None, "Unlinked");
+                                for c in choices {
+                                    ui.selectable_value(
+                                        &mut note.concept_id,
+                                        Some(c.id.clone()),
+                                        &c.title,
+                                    );
+                                }
+                            });
                     });
-            });
-            if ui.small_button("Remove note").clicked() {
-                self.checkpoint();
-                self.pm().story_canvas.notes.remove(i);
+                    if ui.small_button("Remove note").clicked() {
+                        self.checkpoint();
+                        self.pm().story_canvas.notes.remove(i);
+                        self.ui.story.canvas.note = None;
+                    }
+                });
+            if !open {
                 self.ui.story.canvas.note = None;
             }
         }
@@ -467,6 +463,60 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canvas_uses_the_remaining_window_and_production_card_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        let a = app.pm().add_concept(ConceptKind::Character);
+        let b = app.pm().add_concept(ConceptKind::Location);
+        for (key, title, x) in [(&a, "Sailor", 640.), (&b, "Harbour", 940.)] {
+            let n = app.pm().nodes.iter_mut().find(|n| &n.id == key).unwrap();
+            n.title = title.into();
+            n.x = x;
+            n.y = 2680.;
+        }
+        app.ui.story.focus = a.clone();
+        for height in [480., 1280.] {
+            app.ui.story.canvas.recenter = true;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., height))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.draw_story_canvas(ui));
+                },
+            );
+            let board = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Rect(r) if r.fill == interface::FIELD => Some(r.rect),
+                    _ => None,
+                })
+                .max_by(|a, b| a.height().total_cmp(&b.height()))
+                .unwrap();
+            assert!(
+                board.bottom() > height - 16.,
+                "board ends at {}",
+                board.bottom()
+            );
+            let label = |name: &str| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == name => Some(t.pos),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let offset = label("Harbour") - label("Sailor");
+            assert!((offset.x - 300. * app.ui.story.canvas.zoom).abs() < 1. && offset.y.abs() < 1.);
+        }
+    }
+
     #[test]
     fn layout_and_notes_round_trip_without_affecting_generation_wires() {
         let mut p = Project::new("Test");
