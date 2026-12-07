@@ -1367,7 +1367,7 @@ impl App {
             });
         }
     }
-    fn open_output(&mut self, path: &str) {
+    fn open_output(&mut self, path: &str) -> bool {
         if let Some(asset) = self
             .p()
             .assets
@@ -1395,7 +1395,7 @@ impl App {
                 self.ui.storyboard_view = interface::StoryboardView::Generations;
                 self.ui.shot_media = interface::ShotMedia::Video;
                 self.notice = "Video ready in the shot preview".into();
-                return;
+                return true;
             }
         }
         match std::process::Command::new(if cfg!(windows) {
@@ -1408,8 +1408,14 @@ impl App {
         .arg(path)
         .spawn()
         {
-            Ok(_) => self.notice = "Opened generated output in your media viewer".into(),
-            Err(e) => self.notice = format!("Could not open output: {e}"),
+            Ok(_) => {
+                self.notice = "Opened generated output in your media viewer".into();
+                true
+            }
+            Err(e) => {
+                self.notice = format!("Could not open output: {e}");
+                false
+            }
         }
     }
     fn video_preview(&mut self, ui: &mut egui::Ui, asset: &Asset, max_size: Vec2) {

@@ -8,7 +8,7 @@ External agents can load the [Storycraft skill](../.agents/skills/storycraft/SKI
 
 ## Edit and combine concepts
 
-1. Find the concept with `concepts.list`, using `project_id` and a short search such as `cog`. Read `concepts.graph` when you need its generators and edges. Resolve by exact handle and concept ID where titles overlap.
+1. Find the concept with `concepts.list`, using `project_id` and a title or handle such as `@cog_full_crew`. To show it in Storycraft, use `ui.navigate` with `page: "story_canvas"` and the exact `concept_id`. Set `preview_selected_image: true` to open the selected original in the media viewer. Read `concepts.graph` when you need its generators and edges.
 2. To attach an existing image, use `concepts.update` with the complete intended list of variants, preserving the primary and existing selected variant. Use `variants.select` to change the default or choose a per-shot override. In the desktop UI, select the concept and use **Add variant**.
 3. To combine concepts, create a new concept with a **Simple** workflow and an authored generator prompt. Link the original concept outputs to its generator with `nodes.connect`; each input contributes its selected image. In the desktop UI, **Combine concepts** opens the new generator with the selected sources connected.
 4. A concept without an image is a draft. Generate or attach its image, verify the selected variant, then bind the exact asset to a shot with `concepts.bind`. A mention such as `@cog_full_crew` does not attach media on its own.

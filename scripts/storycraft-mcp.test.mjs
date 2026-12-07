@@ -72,6 +72,21 @@ test('desktop Agent discovers scoped schemas and calls the same native bridge', 
   });
 });
 
+test('desktop Agent can discover and open the exact concept in its pinned project', async () => {
+  await fixture(async (socket, requests) => {
+    const schemas = await agentTool({ name: 'find_storycraft_tools', args: { query: 'ui_navigate' } }, socket);
+    assert.equal(schemas[0]?.name, 'storycraft_ui_navigate');
+    assert.equal(requests.length, 0);
+    const params = { page: 'story_canvas', concept_id: 'crewed-cog', preview_selected_image: true };
+    const result = await agentTool({
+      name: 'call_storycraft_tool', project_id: 'pinned-project',
+      args: { tool: 'storycraft_ui_navigate', arguments: params },
+    }, socket);
+    assert.deepEqual(result, { method: 'ui.navigate', params: { ...params, project_id: 'pinned-project' } });
+    assert.equal(requests.length, 1);
+  });
+});
+
 test('official SDK initializes, lists typed tools and calls generic and typed methods', async () => {
   const sdk = mcpSdkDirectory();
   const { Client } = await import(pathToFileURL(join(sdk, 'client/index.js')).href);

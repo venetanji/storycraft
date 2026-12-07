@@ -593,7 +593,14 @@ impl App {
             self.p().assets.iter().find(|asset| asset.id == id && asset.kind == Kind::Image))
             .cloned() else { return };
         let width = ui.available_width().min(340.);
-        interface::reference_preview(ui, &asset.path, Vec2::new(width, (width * 0.56).min(172.)));
+        if interface::reference_preview(ui, &asset.path, Vec2::new(width, (width * 0.56).min(172.)))
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("View selected image at full size")
+            .clicked()
+        {
+            self.open_output(&asset.path);
+        }
         ui.horizontal_wrapped(|ui| {
             if interface::control_button(ui, "Generate similar…").clicked() {
                 if let Err(error) = self.prepare_concept_image_variation(&concept.id, &asset.id) {
