@@ -643,6 +643,8 @@ mod tests {
                 ..Default::default()
             });
             let app = App {
+                #[cfg(target_os = "linux")]
+                wayland_pinch: None,
                 chat: Default::default(),
                 store: store::Store::open(std::path::Path::new(":memory:")).unwrap(),
                 w,

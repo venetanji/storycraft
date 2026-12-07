@@ -138,12 +138,33 @@ pub(super) fn reference_preview(ui: &mut egui::Ui, path: &str, size: Vec2) -> eg
 }
 
 pub(super) fn paint_reference(ui: &egui::Ui, path: &str, frame: Rect) {
-    let image = egui::Image::from_uri(format!("file://{path}"))
+    paint_thumbnail(ui, path, frame, false);
+}
+
+pub(super) fn paint_canvas_image(ui: &egui::Ui, path: &str, frame: Rect) {
+    paint_thumbnail(ui, path, frame, true);
+}
+
+fn paint_thumbnail(ui: &egui::Ui, path: &str, frame: Rect, cover: bool) {
+    if !ui.is_rect_visible(frame) || !frame.is_positive() {
+        return;
+    }
+    let image = crate::thumbnails::image(path)
         .fit_to_exact_size(frame.size())
         .maintain_aspect_ratio(true)
         .corner_radius(4);
     match image.load_for_size(ui.ctx(), frame.size()) {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
+            if cover {
+                let scale = (frame.width() / texture.size.x).max(frame.height() / texture.size.y);
+                let uv = Rect::from_center_size(
+                    Pos2::new(0.5, 0.5),
+                    frame.size() / (texture.size * scale),
+                );
+                let image = image.uv(uv);
+                egui::paint_texture_at(ui.painter(), frame, image.image_options(), &texture);
+                return;
+            }
             let size = image.calc_size(frame.size(), Some(texture.size));
             let fitted = Rect::from_center_size(frame.center(), size).intersect(frame);
             egui::paint_texture_at(ui.painter(), fitted, image.image_options(), &texture);

@@ -495,6 +495,15 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn restores_a_saved_studio_session_with_an_inventory_check() {
+        let root = tempfile::tempdir().unwrap();
+        let channel = fake(root.path().canonicalize().unwrap(), "returning");
+        assert!(channel.send(Operation::Check));
+        assert!(matches!(from(&channel), Event::Connected));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn native_broker_handles_oauth_attempt_then_explicit_catalog_without_a_model_turn() {
         let root = tempfile::tempdir().unwrap();
         let c = fake(root.path().canonicalize().unwrap(), "ok");

@@ -232,7 +232,7 @@ In **Concepts → Graph**, drag a concept to arrange it or click to edit it in t
 right panel. The List view opens the same editor. Expand **Generation workflow**
 to edit inputs and generators, including character-sheet stages. **Add note** creates a text card you can move, edit and link to a
 concept. The portable project saves notes, positions and links. Pan by dragging
-the background and zoom with the wheel.
+the background and zoom with a pinch or the wheel. Open **Writing** to locate text cards, including project notes and sourced relationships. Image cards fill their preview edge to edge. Open the right panel to inspect the full reference.
 
 **Studio → Sync to BFL Studio** sends a snapshot of this project's story canvas through
 the external Codex MCP client. Sign in to Studio with canvas read and write

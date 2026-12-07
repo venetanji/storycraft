@@ -1,5 +1,45 @@
 use super::*;
 
+/// Zoom around the gesture centroid (or the cursor for trackpad and wheel events).
+pub(super) fn zoom_canvas(
+    ui: &egui::Ui,
+    rect: Rect,
+    pan: &mut Vec2,
+    zoom: &mut f32,
+    min: f32,
+    max: f32,
+) -> bool {
+    let (anchor, translation, scale, pinching) = ui.input(|input| {
+        if let Some(touch) = input.multi_touch() {
+            return (
+                Some(touch.center_pos),
+                touch.translation_delta,
+                touch.zoom_delta,
+                true,
+            );
+        }
+        let gesture = input.zoom_delta();
+        let scale = if gesture != 1. {
+            gesture
+        } else {
+            (input.smooth_scroll_delta.y * 0.002).exp()
+        };
+        (input.pointer.hover_pos(), Vec2::ZERO, scale, gesture != 1.)
+    });
+    let Some(anchor) =
+        anchor.filter(|p| rect.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()))
+    else {
+        return false;
+    };
+    if scale.is_finite() && (scale != 1. || translation != Vec2::ZERO) {
+        let local = anchor - rect.min;
+        let next = (*zoom * scale).clamp(min, max);
+        *pan = local - (local - translation - *pan) * (next / *zoom);
+        *zoom = next;
+    }
+    pinching
+}
+
 fn curve(from: Pos2, to: Pos2) -> [Pos2; 4] {
     let reach = ((to.x - from.x).abs() * 0.45).clamp(48., 160.);
     [
@@ -319,19 +359,9 @@ impl App {
         if fit {
             (self.pan, self.zoom) = fit_nodes(&visible_nodes, rect.size());
         }
-        if response.dragged() && self.link_from.is_none() {
+        let pinch = zoom_canvas(ui, rect, &mut self.pan, &mut self.zoom, 0.01, 1.8);
+        if !pinch && response.dragged() && self.link_from.is_none() {
             self.pan += response.drag_delta();
-        }
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.1 {
-                let old = self.zoom;
-                self.zoom = (self.zoom * (scroll * 0.002).exp()).clamp(0.3, 1.8);
-                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                    let local = pos - rect.min;
-                    self.pan = local - (local - self.pan) * (self.zoom / old);
-                }
-            }
         }
         if !self.ui.settings_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.link_from = None;
@@ -461,7 +491,7 @@ impl App {
                 self.selected = Some(node.id.clone());
                 self.selected_edge = None;
             }
-            if hit.dragged() && self.link_from.is_none() {
+            if !pinch && hit.dragged() && self.link_from.is_none() {
                 let delta = hit.drag_delta() / self.zoom;
                 if let Some(n) = self.pm().nodes.iter_mut().find(|n| n.id == node.id) {
                     n.x += delta.x;
@@ -882,6 +912,45 @@ mod tests {
         let points = curve(Pos2::new(0., 0.), Pos2::new(800., 0.));
         assert!(near_curve(Pos2::new(412., 0.), points));
         assert!(!near_curve(Pos2::new(412., 20.), points));
+    }
+
+    #[test]
+    fn pinch_keeps_the_model_point_under_the_two_finger_centroid() {
+        let ctx = egui::Context::default();
+        let (mut pan, mut scale) = (Vec2::ZERO, 1.);
+        let touch = |id, phase, x| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos: Pos2::new(x, 100.),
+            force: None,
+        };
+        let board = Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.));
+        for events in [
+            vec![egui::Event::PointerMoved(Pos2::new(100., 100.))],
+            vec![
+                egui::Event::PointerMoved(Pos2::new(150., 100.)),
+                touch(1, egui::TouchPhase::Start, 100.),
+                touch(2, egui::TouchPhase::Start, 200.),
+            ],
+            vec![
+                touch(1, egui::TouchPhase::Move, 80.),
+                touch(2, egui::TouchPhase::Move, 240.),
+            ],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(board),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    zoom_canvas(ui, board, &mut pan, &mut scale, 0.01, 2.);
+                });
+            });
+        }
+        assert!((scale - 1.6).abs() < 0.001, "pinch scale {scale}");
+        assert!((pan + Vec2::new(150., 100.) * scale - Vec2::new(160., 100.)).length() < 0.01);
     }
 
     #[test]

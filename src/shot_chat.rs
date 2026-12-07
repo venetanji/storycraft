@@ -171,6 +171,7 @@ pub(super) struct Chat {
     ready: Ready,
     runtime: Option<Handle>,
     studio: StudioCatalog,
+    checked_saved_studio_session: bool,
     response_turn: Option<ResponsesTurn>,
     responses: Profile,
     response_settings: Profile,
@@ -183,6 +184,25 @@ pub(super) struct Chat {
     history: bool,
 }
 impl Chat {
+    pub(super) fn restore_studio_session(&mut self) {
+        if !self.checked_saved_studio_session && std::env::var_os("STORYCRAFT_OFFLINE_QA").is_none() {
+            self.checked_saved_studio_session = true;
+            if matches!(self.studio.state, StudioState::Idle) {
+                self.studio.action(bfl_agent::Operation::Check);
+            }
+        }
+    }
+
+    pub(super) fn studio_catalog_status(&self) -> &'static str {
+        match self.studio.state {
+            StudioState::Idle => "idle",
+            StudioState::Checking => "checking",
+            StudioState::Waiting(_) | StudioState::NeedSignIn => "sign_in_required",
+            StudioState::Reading | StudioState::Connected => "connected",
+            StudioState::Failed(message) => message,
+        }
+    }
+
     pub(super) fn load(store: &store::Store) -> Self {
         let mut c = Self::default();
         match store.chat_mode() {
@@ -605,7 +625,7 @@ impl App {
     fn studio_catalog_settings(&mut self, ui: &mut egui::Ui) {
         use bfl_agent::Operation;
         let studio = &mut self.chat.studio;
-        ui.label("Sign in separately to check which FLUX models Studio offers. This connection cannot upload files or generate media.");
+        ui.label("Storycraft checks your saved Studio session for model catalog access.");
         ui.add_space(7.);
         match &studio.state {
             StudioState::Idle | StudioState::NeedSignIn | StudioState::Failed(_) => {

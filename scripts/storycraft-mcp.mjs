@@ -68,6 +68,7 @@ const schema = (properties = {}, required = []) => ({ type: 'object', properties
 const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
+  ['canvas.add_note', 'Add a movable text card to the native story canvas.', { ...mutation,note:schema({id:text,title:text,text,x:{type:'number'},y:{type:'number'},concept_id:{type:['string','null']}},['id','title','text','x','y']) }, ['operation_id','project_id','note']],
   ['canvas.story_plan', 'Plan a Studio board from the native story canvas, with notes and sourced relationships.', { ...project,canvas_id:{type:'string',format:'uuid'},bindings:{type:'object'},options:{type:'object'} }, ['project_id','canvas_id']],
   ['canvas.plan', 'Build Studio canvas edits from native scene groups, shots and their selected references. Supply verified Library asset bindings for local media. Preview the edits with BFL Studio MCP before saving. This tool never writes to Studio or runs generation.', { ...project, canvas_id: {type:'string',format:'uuid'}, bindings:{type:'object',additionalProperties:true} }, ['project_id','canvas_id']],
   ['ping', 'Inspect the live Storycraft control connection.', {}, []],

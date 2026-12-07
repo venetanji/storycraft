@@ -34,10 +34,13 @@ mod sequence;
 mod sequencer_ui;
 mod shot_chat;
 mod store;
-mod storyworld;
 mod story_canvas;
+mod storyworld;
 mod studio_mcp;
+mod thumbnails;
 mod ui_channel;
+#[cfg(target_os = "linux")]
+mod wayland_pinch;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use model::*;
 use std::{
@@ -95,6 +98,8 @@ struct PreparedGeneration {
     inputs: inputs::CompiledInputs,
 }
 struct App {
+    #[cfg(target_os = "linux")]
+    wayland_pinch: Option<wayland_pinch::Pinch>,
     store: store::Store,
     w: Workspace,
     chat: shot_chat::Chat,
@@ -165,10 +170,17 @@ impl App {
         store: store::Store,
         w: Workspace,
     ) -> Self {
-        Self::with_context(&cc.egui_ctx, root, store, w)
+        let app = Self::with_context(&cc.egui_ctx, root, store, w);
+        #[cfg(target_os = "linux")]
+        let app = Self {
+            wayland_pinch: wayland_pinch::Pinch::new(cc),
+            ..app
+        };
+        app
     }
     fn with_context(ctx: &egui::Context, root: PathBuf, store: store::Store, w: Workspace) -> Self {
         egui_extras::install_image_loaders(ctx);
+        ctx.add_image_loader(std::sync::Arc::new(thumbnails::Thumbnails::default()));
         interface::install_style(ctx);
         let (tx, rx) = ui_channel::channel(ctx);
         let chat = shot_chat::Chat::load(&store);
@@ -188,6 +200,8 @@ impl App {
         let control_boundaries = control_boundary::BoundaryState::load(&root);
         let reduce_motion = store.reduced_motion().unwrap_or(false);
         let mut app = Self {
+            #[cfg(target_os = "linux")]
+            wayland_pinch: None,
             store,
             w,
             chat,
@@ -1510,10 +1524,38 @@ impl App {
     }
 }
 impl eframe::App for App {
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(pinch) = &mut self.wayland_pinch {
+            let delta = pinch.poll();
+            if matches!(self.page, Page::Canvas | Page::Storyboard)
+                && input.focused
+                && input.viewport_id == egui::ViewportId::ROOT
+            {
+                if delta.is_finite()
+                    && delta > 0.
+                    && delta != 1.
+                    && !input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Zoom(_)))
+                {
+                    input.events.push(egui::Event::Zoom(delta));
+                }
+                if ctx.pointer_hover_pos().is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let animation_time = if self.ui.reduce_motion { 0. } else { 0.15 };
         if ctx.style().animation_time != animation_time {
             ctx.style_mut(|style| style.animation_time = animation_time);
+        }
+        if self.w.backend == Backend::BflStudio {
+            self.chat.restore_studio_session();
         }
         self.chat.update(&self.store);
         if self.ui.regen.is_some() && !self.regen_matches() {
@@ -1589,6 +1631,8 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(if self.play { 30 } else { 250 }));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        drop(self.wayland_pinch.take());
         self.chat.flush(&self.store);
         self.save();
     }

@@ -1187,6 +1187,14 @@ fn mutate_document(
     }
     let p = project_mut(workspace, params)?;
     match method {
+        "canvas.add_note" => {
+            let note: crate::story_canvas::CanvasNote =
+                serde_json::from_value(params["note"].clone()).map_err(|e| e.to_string())?;
+            let key = note.id.clone();
+            p.story_canvas.notes.push(note);
+            p.story_canvas.validate(p)?;
+            Ok(json!({"note_id":key}))
+        }
         "projects.update" => {
             for (key, value) in params.as_object().ok_or("Params must be an object")? {
                 match key.as_str() {
