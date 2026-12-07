@@ -1,9 +1,14 @@
 // The external Codex MCP client owns the Studio OAuth session.
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {mkdtemp,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+
+export function studioConfigOverride(server, allowed) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(server)) throw Error('Invalid Studio connection name');
+  // Reuse the client-owned HTTP or stdio registration, including its auth transport.
+  return `mcp_servers.${server}.enabled_tools=${JSON.stringify(allowed)}`;
+}
+
+export const studioClientCwd=(env=process.env,cwd=process.cwd())=>env.STORYCRAFT_STUDIO_CWD || cwd;
 
 const origin='https://bfl-studio.preview.bfl.ai';
 const studioScopes=[
@@ -29,8 +34,8 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
   const allowed=tools ?? (readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas']);
   const supported=['read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','get_canvas_run','generate','recover_generation','get_generation','get_asset','confirm_download'];
   if (!allowed.length || allowed.some(name=>!supported.includes(name))) throw Error('Unsupported canvas tool scope');
-  const cwd=await mkdtemp(join(tmpdir(),'storycraft-canvas-'));
-  const cfg=`mcp_servers={${server}={url="${origin}/mcp",enabled_tools=${JSON.stringify(allowed)}}}`;
+  const cwd=studioClientCwd();
+  const cfg=studioConfigOverride(server,allowed);
   const proc=spawn('codex',['-c',cfg,'app-server','--listen','stdio://'],{cwd,stdio:['pipe','pipe','ignore']});
   const pending=new Map();
   const lines=createInterface({input:proc.stdout});
@@ -95,6 +100,6 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
       return reply.structuredContent ?? JSON.parse(reply.content[0].text);
     });
   } finally {
-    lines.close();proc.stdin.end();proc.kill();await rm(cwd,{recursive:true,force:true});
+    lines.close();proc.stdin.end();proc.kill();
   }
 }
