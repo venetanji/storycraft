@@ -421,6 +421,7 @@ impl App {
             fit = ui.button("Fit canvas").clicked();
             self.story_canvas_sync_controls(ui);
         });
+        ui.add_space(8.);
         let height = ui.available_height().max(0.);
         let (rect, response) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), height),

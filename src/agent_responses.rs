@@ -202,7 +202,7 @@ fn client(url: &Url) -> Result<reqwest::Client, &'static str> {
 fn payload(model: &str, input: String) -> Value {
     json!({
         "model": model,
-        "instructions": INSTRUCTIONS,
+        "instructions": format!("{INSTRUCTIONS}\n\n{}", super::shot_chat::PRODUCTION_GUIDE),
         "input": [{"role": "user", "content": [{"type": "input_text", "text": input}]}],
         "tools": [],
         "tool_choice": "none",
