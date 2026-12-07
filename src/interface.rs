@@ -3069,7 +3069,7 @@ impl App {
         let reduce_motion = self.ui.reduce_motion;
         let id = ui.make_persistent_id(("library_activity", &project));
         egui::Frame::new().fill(PANEL).inner_margin(12).corner_radius(7)
-            .stroke(Stroke::new(1., BORDER)).show(ui, |ui| {
+            .stroke(Stroke::new(1_f32, BORDER)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let disclosure = CollapsingState::load_with_default_open(ui.ctx(), id, false);
                 let mut toggle = false;
