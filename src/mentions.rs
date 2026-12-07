@@ -33,6 +33,18 @@ pub(super) fn concept_handle(node: &Node) -> String {
     }
 }
 
+pub(super) fn matching_concept_tags(project: &Project, query: &str) -> Vec<(String, String, String)> {
+    let query = query.trim().trim_start_matches('@').to_lowercase();
+    let mut choices = project.nodes.iter().filter(|node| node.concept_kind.is_some())
+        .filter_map(|node| {
+            let handle = concept_handle(node);
+            (node.title.to_lowercase().contains(&query) || handle.to_lowercase().contains(&query))
+                .then(|| (node.id.clone(), node.title.clone(), handle))
+        }).collect::<Vec<_>>();
+    choices.sort_by_cached_key(|(id, title, handle)| (title.to_lowercase(), handle.clone(), id.clone()));
+    choices
+}
+
 // Cursor offsets are characters; replacement ranges must be UTF-8 byte offsets.
 pub(super) fn query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
     let end = text
