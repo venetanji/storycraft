@@ -164,6 +164,13 @@ pub(super) fn build_prepared(
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    let camera = params
+        .get("camera")
+        .map(|value| value.as_str().ok_or("camera must be a string"))
+        .transpose()?;
+    if camera.is_some() && kind != Kind::Video {
+        return Err("Camera direction is only supported for video generation".into());
+    }
     let mut inputs = if character_sheet.is_some() {
         let source = params
             .get("source_asset_id")
@@ -175,7 +182,18 @@ pub(super) fn build_prepared(
             .transpose()?;
         crate::character_sheet::compile(project, node_id.unwrap(), source, prompt)?
     } else {
-        inputs::compile_with_variants(project, shot_id, node_id, &kind, model, prompt, &variants)?
+        inputs::compile_with_options(
+            project,
+            shot_id,
+            node_id,
+            &kind,
+            model,
+            prompt,
+            inputs::CompileOptions {
+                variants: &variants,
+                camera,
+            },
+        )?
     };
     if let Some(frames) = params.get("timed_keyframes") {
         let frames = frames
@@ -1212,6 +1230,40 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_override_changes_only_the_frozen_video_request() {
+        let mut project = Project::new("Camera");
+        project.shots.push(Shot {
+            id: "shot".into(),
+            description: "Wait.".into(),
+            anchor_prompt: "Deck.".into(),
+            camera: "Wide shot.".into(),
+            ..Default::default()
+        });
+        let mut params = json!({"shot_id":"shot","kind":"Video"});
+        let prepare = |params: &Value| {
+            build_prepared(&project, Backend::BflStudio, bfl::BASE, params, "frozen")
+        };
+        let saved = prepare(&params).unwrap();
+        assert!(saved.request.prompt.contains("Camera: Wide shot."));
+        params["camera"] = json!("Push in.");
+        let changed = prepare(&params).unwrap();
+        assert_eq!(changed.inputs.camera, "Push in.");
+        assert!(changed.request.prompt.contains("Camera: Push in."));
+        assert_eq!(changed.request.prompt.matches("Camera:").count(), 1);
+        params["camera"] = json!("");
+        assert_eq!(prepare(&params).unwrap().request.prompt, "Wait.");
+        for invalid in [json!(null), json!(5), json!("x".repeat(501))] {
+            params["camera"] = invalid;
+            assert!(prepare(&params).is_err());
+        }
+        params["camera"] = json!("Push in.");
+        params["kind"] = json!("Image");
+        assert!(prepare(&params).is_err());
+        assert_eq!(project.shots[0].camera, "Wide shot.");
+        assert_eq!(saved.inputs.camera, "Wide shot.");
+    }
 
     #[test]
     fn completed_studio_output_can_release_only_its_local_reservation_with_an_explicit_reason() {

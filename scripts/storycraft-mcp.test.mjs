@@ -61,6 +61,10 @@ test('official SDK initializes, lists typed tools and calls generic and typed me
       const bound=await client.callTool({name:'storycraft_generation_mcp_bind',arguments:bindings});
       assert.equal(bound.structuredContent.method,'generation.mcp_bind');
       assert.deepEqual(bound.structuredContent.params,bindings);
+      const camera={project_id:'fixture',shot_id:'shot',operation_id:'camera-request',kind:'Video',camera:''};
+      const prepared=await client.callTool({name:'storycraft_generation_prepare',arguments:camera});
+      assert.equal(prepared.structuredContent.method,'generation.prepare');
+      assert.deepEqual(prepared.structuredContent.params,camera);
       const receipt={project_id:'fixture',preparation_id:'frozen-generation',operation_id:'stable-receipt',provider_operation_id:'frozen-generation',request_id:null,state:'submission_unknown',output_ids:[]};
       const recorded=await client.callTool({name:'storycraft_generation_mcp_receipt',arguments:receipt});
       assert.equal(recorded.structuredContent.method,'generation.mcp_receipt');
@@ -92,4 +96,13 @@ test('Character Sheet preparation exposes one selected source and strict tool op
     assert.equal(properties.character_sheet.properties.instruction.maxLength,500);
   }
   assert.deepEqual(tools.find(tool=>tool.name==='storycraft_nodes_update').inputSchema.properties.generator_task.enum,['Image','CharacterSheet']);
+});
+
+test('shot editing and request preparation expose bounded camera direction',()=>{
+  for(const name of ['storycraft_shots_create','storycraft_shots_update','storycraft_generation_prepare']) {
+    const tool=tools.find(t=>t.name===name);
+    assert.equal(tool.inputSchema.properties.camera.type,'string');
+    assert.equal(tool.inputSchema.properties.camera.maxLength,500);
+    assert.ok(!tool.inputSchema.required.includes('camera'));
+  }
 });

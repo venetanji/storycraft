@@ -127,6 +127,7 @@ struct App {
     kind: Kind,
     prompt: String,
     lyrics: String,
+    camera: String,
     model: String,
     size: String,
     seconds: u32,
@@ -232,6 +233,7 @@ impl App {
             kind: Kind::Image,
             prompt: String::new(),
             lyrics: String::new(),
+            camera: String::new(),
             model,
             size: "1024x1024".into(),
             seconds: 4,
@@ -359,6 +361,13 @@ impl App {
         node: Option<String>,
     ) {
         self.prompt = text;
+        self.camera = if kind == Kind::Video {
+            shot.as_ref()
+                .and_then(|id| self.p().shots.iter().find(|s| &s.id == id))
+                .map_or_else(String::new, |s| s.camera.clone())
+        } else {
+            String::new()
+        };
         self.kind = kind;
         self.reference = None;
         self.anchor_asset_id = None;
@@ -486,6 +495,7 @@ impl App {
         self.preparing = None;
         self.generation_variants.clear();
         self.prompt.clear();
+        self.camera.clear();
         self.session = 0;
         self.undo.clear();
         self.redo.clear();
@@ -629,14 +639,17 @@ impl App {
             });
             return;
         }
-        let inputs = match inputs::compile_with_variants(
+        let inputs = match inputs::compile_with_options(
             self.p(),
             self.generation_shot.as_deref(),
             self.generation_node.as_deref(),
             &self.kind,
             &self.model,
             &self.prompt,
-            &self.generation_variants,
+            inputs::CompileOptions {
+                variants: &self.generation_variants,
+                camera: (self.kind == Kind::Video).then_some(self.camera.as_str()),
+            },
         ) {
             Ok(value) => value,
             Err(error) => {
@@ -929,7 +942,7 @@ impl App {
                         Ok(prepared) if prepared.inputs.library_bindings.iter().any(|binding|binding.status!="synced")=>{
                             self.notice=prepared.inputs.library_bindings.iter().find(|binding|binding.status!="synced").and_then(|binding|binding.message.clone()).unwrap_or_else(||"BFL library sync is not confirmed. Resolve it before generating.".into());
                         }
-                        Ok(prepared) if prepared.project==self.p().id && prepared.backend==self.w.backend && prepared.shot==self.generation_shot && prepared.node==self.generation_node && prepared.inputs.authored_prompt==self.prompt => {
+                        Ok(prepared) if prepared.project==self.p().id && prepared.backend==self.w.backend && prepared.shot==self.generation_shot && prepared.node==self.generation_node && prepared.inputs.authored_prompt==self.prompt && (self.kind!=Kind::Video || prepared.inputs.camera==self.camera) => {
                             if self.ui.regen.is_some() && self.ui.submit_draft.as_deref()==Some(&token) {
                                 self.ui.submit_draft=None;
                                 if self.regen_matches() {
