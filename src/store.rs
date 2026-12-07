@@ -7,6 +7,7 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let c = Connection::open(path)?;
         c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS editor_settings(key TEXT PRIMARY KEY, document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS shot_chat(project_id TEXT NOT NULL, shot_id TEXT NOT NULL, chat_id TEXT NOT NULL, title TEXT NOT NULL, touched REAL NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project_id,shot_id,chat_id));")?;
+        c.execute_batch("CREATE TABLE IF NOT EXISTS agent_turn (id TEXT PRIMARY KEY, document TEXT NOT NULL)")?;
         Ok(Self(c))
     }
     pub fn load(&self) -> Result<Workspace> {
@@ -24,6 +25,24 @@ impl Store {
         self.0.execute("INSERT INTO workspace(id,document) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET document=excluded.document",params![serde_json::to_string(w)?])?;
         Ok(())
     }
+    pub fn ui_scale_percent(&self) -> Result<u16> {
+        use rusqlite::OptionalExtension;
+        let value: Option<String> = self.0.query_row(
+            "SELECT document FROM editor_settings WHERE key='ui_scale_percent'",
+            [], |row| row.get(0),
+        ).optional()?;
+        Ok(value.and_then(|value| value.parse::<u16>().ok())
+            .filter(|percent| [80, 85, 90, 100, 110, 125].contains(percent)).unwrap_or(100))
+    }
+
+    pub fn set_ui_scale_percent(&self, percent: u16) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO editor_settings VALUES('ui_scale_percent',?1) ON CONFLICT(key) DO UPDATE SET document=excluded.document",
+            [percent.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn reduced_motion(&self) -> Result<bool> {
         self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM editor_settings WHERE key='reduce_motion' AND document='true')",
@@ -81,6 +100,23 @@ impl Store {
         conversation: &crate::shot_chat::Conversation,
     ) -> Result<()> {
         self.0.execute("INSERT INTO shot_chat VALUES(?1,?2,?3,?4,unixepoch('subsec'),?5) ON CONFLICT(project_id,shot_id,chat_id) DO UPDATE SET title=excluded.title,touched=excluded.touched,document=excluded.document",params![project,shot,conversation.id,conversation.title(),serde_json::to_string(conversation)?])?;
+        Ok(())
+    }
+    pub(super) fn agent_turn(&self, id: &str) -> Result<Option<crate::shot_chat::McpTurn>> {
+        use rusqlite::OptionalExtension;
+        let row: Option<String> = self
+            .0
+            .query_row("SELECT document FROM agent_turn WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(row.as_deref().map(serde_json::from_str).transpose()?)
+    }
+    pub(super) fn save_agent_turn(&self, turn: &crate::shot_chat::McpTurn) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO agent_turn VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET document=excluded.document",
+            params![turn.operation_id, serde_json::to_string(turn)?],
+        )?;
         Ok(())
     }
 }

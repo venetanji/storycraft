@@ -571,7 +571,7 @@ impl App {
             json!({"preparation_id":record.id,"status":if job.is_some(){"submitted"}else{&record.status},"error":record.error,"job":job,"review":record.prepared.as_ref().map(|p|json!({"project_id":p.project,"shot_id":p.shot,"node_id":p.node,"request":p.request,"inputs":p.inputs}))}),
         )
     }
-    fn control_submit_preparation(&mut self, token: &str) -> Result<Value, String> {
+    fn control_submit_preparation(&mut self, token: &str, desktop: bool) -> Result<Value, String> {
         let record = self
             .control_generations
             .preparations
@@ -592,7 +592,11 @@ impl App {
             return Err(format!("Preparation is {}", record.status));
         }
         let prepared = record.prepared.ok_or("Frozen request missing")?;
-        self.submit_prepared(prepared)?;
+        if desktop {
+            self.submit_gui_prepared(prepared)?;
+        } else {
+            self.submit_prepared(prepared)?;
+        }
         let record = self
             .control_generations
             .preparations
@@ -733,7 +737,7 @@ impl App {
                     .as_str()
                     .ok_or("preparation_id required")?,
             ),
-            "generation.submit" => {
+            "generation.submit" | "generation.submit_desktop" => {
                 if params["confirm"] != true {
                     return Err("confirm:true is required to submit generation".into());
                 }
@@ -741,6 +745,7 @@ impl App {
                     params["preparation_id"]
                         .as_str()
                         .ok_or("preparation_id required")?,
+                    method == "generation.submit_desktop",
                 )
             }
             "concept.render" => {
@@ -929,7 +934,7 @@ impl App {
             .map(|r| r.id.clone())
             .collect();
         for token in ready {
-            if let Err(error) = self.control_submit_preparation(&token) {
+            if let Err(error) = self.control_submit_preparation(&token, false) {
                 if let Some(record) = self
                     .control_generations
                     .preparations

@@ -12,7 +12,7 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
 pub enum Request {
-    ImportMedia { root: PathBuf, session: String },
+    ImportMedia { root: PathBuf, session: String, image_only: bool },
     ImportProject,
     ImportScript,
     Export { filename: String, contents: String },
@@ -34,9 +34,10 @@ pub enum Output {
 pub async fn run(request: Request) -> Result<Option<Output>> {
     let dialog = rfd::AsyncFileDialog::new();
     let selected = match &request {
-        Request::ImportMedia { .. } => {
+        Request::ImportMedia { image_only, .. } => {
+            let (label, extensions) = if *image_only { ("Images", IMAGE_EXTENSIONS) } else { ("Media", MEDIA_EXTENSIONS) };
             dialog
-                .add_filter("Media", MEDIA_EXTENSIONS)
+                .add_filter(label, extensions)
                 .pick_file()
                 .await
         }
@@ -72,7 +73,10 @@ pub fn run_selected(request: Request, selected: Option<PathBuf>) -> Result<Optio
         return Ok(None);
     };
     let output = match request {
-        Request::ImportMedia { root, session } => {
+        Request::ImportMedia { root, session, image_only } => {
+            if image_only && !IMAGE_EXTENSIONS.contains(&extension(&path).as_str()) {
+                bail!("Choose a PNG, JPEG or WebP image");
+            }
             Output::Media(Box::new(prepare_media(&path, &root, &session)?))
         }
         Request::ImportProject => Output::Project(Box::new(crate::project_io::decode(
@@ -253,6 +257,7 @@ mod tests {
             Request::ImportMedia {
                 root: root.clone(),
                 session: "Original scene".into(),
+                image_only: false,
             },
             Request::ImportProject,
             Request::ImportScript,

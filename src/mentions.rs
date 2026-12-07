@@ -33,6 +33,18 @@ pub(super) fn concept_handle(node: &Node) -> String {
     }
 }
 
+pub(super) fn matching_concept_tags(project: &Project, query: &str) -> Vec<(String, String, String)> {
+    let query = query.trim().trim_start_matches('@').to_lowercase();
+    let mut choices = project.nodes.iter().filter(|node| node.concept_kind.is_some())
+        .filter_map(|node| {
+            let handle = concept_handle(node);
+            (node.title.to_lowercase().contains(&query) || handle.to_lowercase().contains(&query))
+                .then(|| (node.id.clone(), node.title.clone(), handle))
+        }).collect::<Vec<_>>();
+    choices.sort_by_cached_key(|(id, title, handle)| (title.to_lowercase(), handle.clone(), id.clone()));
+    choices
+}
+
 // Cursor offsets are characters; replacement ranges must be UTF-8 byte offsets.
 pub(super) fn query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
     let end = text
@@ -272,14 +284,30 @@ fn suggestion_keys(ui: &mut egui::Ui, active: bool) -> (bool, bool, bool, bool) 
     }
 }
 
+fn suggestion_anchor(output: &egui::text_edit::TextEditOutput, clip: Rect) -> Rect {
+    let cursor = output.cursor_range.map(|range| range.primary).or_else(|| {
+        output.state.cursor.char_range().map(|range| output.galley.from_ccursor(range.primary))
+    });
+    let bounds = output.text_clip_rect.intersect(clip);
+    if let Some(cursor) = cursor.filter(|_| bounds.is_positive()) {
+        let caret = output.galley.pos_from_cursor(&cursor).translate(output.galley_pos.to_vec2());
+        let x = caret.left().clamp(bounds.left(), bounds.right());
+        return Rect::from_min_max(
+            Pos2::new(x, caret.top().clamp(bounds.top(), bounds.bottom())),
+            Pos2::new(x, caret.bottom().clamp(bounds.top(), bounds.bottom())),
+        );
+    }
+    output.response.rect.intersect(clip)
+}
+
 fn suggestion_area(
     ui: &egui::Ui,
     popup_id: egui::Id,
-    editor_rect: Rect,
+    output: &egui::text_edit::TextEditOutput,
 ) -> (egui::Area, egui::Frame, f32, f32) {
     let ctx = ui.ctx();
     let screen = ctx.screen_rect().shrink(4.);
-    let mut anchor = editor_rect.intersect(ui.clip_rect());
+    let mut anchor = suggestion_anchor(output, ui.clip_rect());
     if let Some(transform) = ctx.layer_transform_to_global(ui.layer_id()) {
         anchor = transform * anchor;
     }
@@ -301,7 +329,7 @@ fn suggestion_area(
     };
     let frame = egui::Frame::popup(ui.style());
     let margins = frame.total_margin().sum();
-    let width = anchor.width().max(280.).min(screen.width());
+    let width = output.response.rect.width().clamp(280., 360.).min(screen.width());
     let inner_width = (width - margins.x).max(0.);
     let list_height = (available_height
         - margins.y
@@ -367,7 +395,7 @@ pub(super) fn canvas_prompt_editor(
     if up && count > 0 {
         selected = (selected + count - 1) % count;
     }
-    let (area, frame, width, height) = suggestion_area(ui, popup_id, output.response.rect);
+    let (area, frame, width, height) = suggestion_area(ui, popup_id, &output);
     let mut picked = None;
     let panel = area.show(ui.ctx(), |ui| {
         frame.show(ui, |ui| {
@@ -508,7 +536,7 @@ impl App {
         // A foreground area escapes any ScrollArea clipping the prompt editor.
         let ctx = ui.ctx().clone();
         let (area, frame, inner_width, list_height) =
-            suggestion_area(ui, popup_id, output.response.rect);
+            suggestion_area(ui, popup_id, &output);
         let panel = area
             .show(&ctx, |ui| {
                 frame.show(ui, |ui| {
@@ -996,6 +1024,27 @@ mod tests {
             assert_eq!(text, "@ship-rig ");
             assert_eq!(bound.as_deref(), Some("rig-id"));
         }
+    }
+
+    #[test]
+    fn autocomplete_anchor_follows_the_typing_position_not_the_editor_bottom() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("test-caret");
+        let mut text = "Heading\nA long line before @mar".to_owned();
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(780., 600.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = interface::text_area(&mut text).id(id)
+                    .cursor_at_end(true).desired_rows(12).show(ui);
+                let anchor = suggestion_anchor(&output, ui.clip_rect());
+                assert!(anchor.left() > output.response.rect.left() + 80.);
+                assert!(anchor.top() > output.galley_pos.y);
+                assert!(anchor.bottom() < output.response.rect.bottom() - 80.);
+            });
+        });
     }
 
     #[test]

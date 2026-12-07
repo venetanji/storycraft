@@ -26,6 +26,7 @@ pub(super) enum ShotMedia {
     Image,
     #[default]
     Video,
+    Audio,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -56,6 +57,13 @@ pub(super) enum ShotDockTab {
     Regenerate,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    #[default]
+    General,
+    Agent,
+}
+
 #[derive(Default)]
 pub(super) struct UiState {
     pub story: crate::storyworld::StoryUi,
@@ -66,6 +74,7 @@ pub(super) struct UiState {
     pub shot_dock: Option<ShotDockTab>,
     pub parked_regen: std::collections::BTreeMap<(String, String, String), crate::regenerate::ComposerSnapshot>,
     pub scene_audio: Option<String>,
+    pub focus_audio_settings: bool,
     pub submit_draft: Option<String>,
     pub composer: Option<crate::regenerate::ComposerSnapshot>,
     pub regen_seed: Option<crate::regenerate::ComposerSnapshot>,
@@ -76,7 +85,7 @@ pub(super) struct UiState {
     pub preview_output: Option<(String, String)>,
     pub card_video: Option<CardVideo>,
     pub drawer_opened: Option<f64>,
-    pub agent_settings_open: bool,
+    pub settings_tab: SettingsTab,
     pub reduce_motion: bool,
 }
 
@@ -971,19 +980,17 @@ impl App {
                 self.ui.story.panel = None;
             }
             self.ui.settings_open = false;
-            self.ui.agent_settings_open = false;
+            self.ui.settings_tab = SettingsTab::General;
             self.page = page;
         }
     }
 
     pub(super) fn open_agent_settings(&mut self) {
-        if !self.ui.agent_settings_open {
-            self.ui.settings_open = true;
-            self.ui.agent_settings_open = true;
-        }
+        self.ui.settings_open = true;
+        self.ui.settings_tab = SettingsTab::Agent;
     }
 
-    fn is_graph_workspace(&self) -> bool {
+    pub(super) fn is_graph_workspace(&self) -> bool {
         (self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas)
         || (self.page == Page::Canvas && self.design.view == design_library::DesignView::Library && self.ui.story.graph)
     }
@@ -1000,7 +1007,7 @@ impl App {
                 }
                 ui.menu_button("Audio cue", |ui| {
                     if control_button(ui, "Generate audio…").clicked() {
-                        self.ui.scene_audio = Some(scene.id.clone());
+                        self.open_scene_audio_generation(&scene.id);
                         ui.close_menu();
                     }
                     ui.separator();
@@ -1026,6 +1033,41 @@ impl App {
                 Icon::Plus, TEXT, 0.70);
             add.response
         }).inner
+    }
+
+    fn select_generation_media(&mut self, media: ShotMedia) {
+        if self.ui.shot_media != media {
+            self.park_regen();
+            self.ui.scene_audio = None;
+            self.ui.shot_media = media;
+        }
+    }
+
+    fn open_scene_audio_generation(&mut self, scene: &str) {
+        self.select_generation_media(ShotMedia::Audio);
+        self.ui.scene_audio = Some(scene.to_owned());
+        self.open_production_details();
+    }
+
+    fn generation_media_picker(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let width = ((ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.).max(0.);
+            for (mode, label) in [(ShotMedia::Image, "Image"), (ShotMedia::Video, "Video"), (ShotMedia::Audio, "Audio")] {
+                if ui.add_sized([width, CONTROL_HEIGHT], egui::Button::new(label)
+                    .selected(self.ui.shot_media == mode)).clicked()
+                {
+                    self.select_generation_media(mode);
+                }
+            }
+        });
+    }
+
+    fn generation_audio_scene(&self, shot: Option<&str>) -> Option<Scene> {
+        self.ui.scene_audio.as_deref()
+            .or_else(|| shot.and_then(|id| self.p().shots.iter().find(|s| s.id == id))
+                .map(|s| s.scene.as_str()))
+            .or(self.selected_scene.as_deref())
+            .and_then(|id| self.p().scenes.iter().find(|s| s.id == id)).cloned()
     }
 
     fn scene_audio_picker(&mut self, ui: &mut egui::Ui, scene: &Scene) {
@@ -1096,44 +1138,12 @@ impl App {
         use crate::sequence::AudioScope;
         let scope = AudioScope::Scene(scene.id.clone());
         let cues = self.p().edit_audio.iter().filter(|a| a.scope == scope).cloned().collect::<Vec<_>>();
-        if !cues.is_empty() || self.ui.scene_audio.as_ref() == Some(&scene.id) {
+        if !cues.is_empty() {
             ui.add_space(8.);
             ui.strong("Audio cues");
         }
         for cue in cues {
             self.scene_cue_row(ui, &cue);
-        }
-        if self.ui.scene_audio.as_ref() == Some(&scene.id) {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Generate a reusable audio take");
-                    if icon_button(ui, Icon::Close, "Close scene audio options", false).clicked() {
-                        self.ui.scene_audio = None;
-                    }
-                });
-                let nodes: Vec<_> = self.p().nodes.iter().filter(|n| n.concept_kind.is_some()).map(|n| (n.id.clone(), n.title.clone())).collect();
-                let key = ui.make_persistent_id(("scene_audio_concept", &scene.id));
-                let mut concept = ui.ctx().data_mut(|d| d.get_temp::<String>(key)).filter(|id| nodes.iter().any(|n| n.0 == *id));
-                egui::ComboBox::from_id_salt(key).selected_text(concept.as_ref().and_then(|id| nodes.iter().find(|n| n.0 == *id)).map_or("Choose a concept", |n| &n.1)).show_ui(ui, |ui| {
-                    for (id, title) in &nodes {
-                        ui.selectable_value(&mut concept, Some(id.clone()), title);
-                    }
-                });
-                if concept.is_none() && control_button(ui, "Create scene audio concept").clicked() {
-                    self.checkpoint();
-                    let id = self.pm().add_concept(ConceptKind::Prop);
-                    if let Some(node) = self.pm().nodes.iter_mut().find(|n| n.id == id) {
-                        node.title = format!("{} audio", scene.title);
-                    }
-                    self.save();
-                    concept = Some(id);
-                }
-                if let Some(concept) = concept {
-                    ui.ctx().data_mut(|d| d.insert_temp(key, concept.clone()));
-                    self.concept_audio_tools(ui, &concept);
-                    self.scene_audio_picker(ui, scene);
-                }
-            });
         }
         if !scene.reference_assets.is_empty() {
             ui.add_space(8.);
@@ -1217,44 +1227,64 @@ impl App {
             .then_some(target)
     }
 
+    pub(super) fn open_production_details(&mut self) {
+        self.set_production_dock(Some(ShotDockTab::Regenerate));
+    }
+
+    fn set_production_dock(&mut self, mode: Option<ShotDockTab>) {
+        self.ui.story.panel = None;
+        if mode != Some(ShotDockTab::Regenerate) {
+            self.park_regen();
+        }
+        self.ui.shot_dock = mode;
+    }
+
+    fn toggle_production_dock(&mut self, mode: ShotDockTab) {
+        let is_active = self.ui.story.panel.is_none() && self.ui.shot_dock == Some(mode);
+        self.set_production_dock((!is_active).then_some(mode));
+    }
+
     fn production_dock(&mut self, ctx: &egui::Context) {
-        let Some(tab) = self.ui.shot_dock else {
-            egui::SidePanel::right("production_dock_edge")
-                .exact_width(48.)
-                .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
-                .show(ctx, |ui| {
-                    let chat = self.agent_shot_target().is_some();
-                    let graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
-                    if ui.add_enabled_ui(chat || graph, |ui| {
-                        icon_button(ui, Icon::Agent, "Open shot drawer", false)
-                    }).inner.clicked() {
-                        self.ui.shot_dock = Some(if chat { ShotDockTab::Chat } else { ShotDockTab::Regenerate });
-                    }
-                });
-            return;
-        };
         let target = self.agent_shot_target().map(str::to_owned);
         let graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
         let project = self.p().id.clone();
+        let audio_scene = self.generation_audio_scene(target.as_deref());
+        egui::SidePanel::right("production_tools")
+            .exact_width(48.)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
+            .show(ctx, |ui| {
+                for (mode, icon, label, enabled) in [
+                    (ShotDockTab::Chat, Icon::Agent, "Agent", target.is_some()),
+                    (ShotDockTab::Regenerate, Icon::Inspector, "Inspector", target.is_some() || graph || audio_scene.is_some()),
+                ] {
+                    let selected = self.ui.story.panel.is_none() && self.ui.shot_dock == Some(mode);
+                    if ui.add_enabled_ui(enabled || selected, |ui| {
+                        icon_button(ui, icon, label, selected)
+                    }).inner.clicked() {
+                        self.toggle_production_dock(mode);
+                    }
+                }
+            });
+        if self.ui.story.panel.is_some() {
+            self.story_drawer(ctx);
+            return;
+        }
+        let Some(tab) = self.ui.shot_dock else { return };
         let mut close = false;
         workspace_drawer(ctx, "production_shot_dock", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled_ui(target.is_some(), |ui| {
-                    control_chip(ui, "Chat", tab == ShotDockTab::Chat)
-                }).inner.clicked() {
-                    self.park_regen();
-                    self.ui.shot_dock = Some(ShotDockTab::Chat);
-                }
-                if ui.add_enabled_ui(target.is_some() || graph, |ui| {
-                    control_chip(ui, "Regenerate", tab == ShotDockTab::Regenerate)
-                }).inner.clicked() {
-                    self.ui.shot_dock = Some(ShotDockTab::Regenerate);
-                }
-                if self.ui.parked_regen.keys().any(|(p, s, _)| p == &project && target.as_ref() == Some(s)) {
+            ui.horizontal(|ui| {
+                ui.strong(match tab {
+                    ShotDockTab::Chat => "Agent",
+                    ShotDockTab::Regenerate => "Inspector",
+                });
+                if tab == ShotDockTab::Regenerate
+                    && self.ui.parked_regen.keys().any(|(p, s, _)| p == &project && target.as_ref() == Some(s))
+                {
                     ui.weak("Draft");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close = icon_button(ui, Icon::Close, "Collapse shot drawer", false).clicked();
+                    close = icon_button(ui, Icon::Close, "Close right panel", false).clicked();
                 });
             });
             ui.separator();
@@ -1264,21 +1294,30 @@ impl App {
             match self.ui.shot_dock {
                 Some(ShotDockTab::Chat) => {
                     if let Some(mut shot) = target.clone() {
-                        egui::ScrollArea::vertical().id_salt(("production_chat", &shot)).show(ui, |ui| {
-                            self.shot_chat(ui, &project, &mut shot);
-                        });
+                        self.shot_chat(ui, &project, &mut shot);
                     } else {
                         ui.label("Select a shot to discuss it. In Graph, choose a node linked to a shot.");
                     }
                 }
                 Some(ShotDockTab::Regenerate) if graph => self.production_card_inspector(ui),
                 Some(ShotDockTab::Regenerate) => {
-                    if let Some(id) = target.as_deref() {
+                    self.generation_media_picker(ui);
+                    ui.separator();
+                    if self.ui.shot_media == ShotMedia::Audio {
+                        if let Some(scene) = self.generation_audio_scene(target.as_deref()) {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("generation_audio", &project, &scene.id))
+                                .show(ui, |ui| self.scene_audio_generation(ui, &scene));
+                        } else {
+                            ui.weak("Select a shot or choose Generate audio from a scene.");
+                        }
+                    } else if let Some(id) = target.as_deref() {
                         if let Some(index) = self.p().shots.iter().position(|shot| shot.id == id) {
                             if !self.regen_matches() {
                                 let kind = match self.ui.shot_media {
                                     ShotMedia::Image => Kind::Image,
                                     ShotMedia::Video => Kind::Video,
+                                    ShotMedia::Audio => unreachable!("Audio uses its own provider form"),
                                 };
                                 self.park_regen();
                                 self.stage_shot_generation(index, kind);
@@ -1293,8 +1332,7 @@ impl App {
             }
         });
         if close || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.park_regen();
-            self.ui.shot_dock = None;
+            self.set_production_dock(None);
         }
     }
 
@@ -1321,10 +1359,10 @@ impl App {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::I))
         {
             if page == Page::Storyboard {
-                if self.ui.shot_dock.take().is_some() {
-                    self.park_regen();
-                } else {
-                    self.ui.shot_dock = Some(ShotDockTab::Chat);
+                if self.agent_shot_target().is_some() || self.is_graph_workspace()
+                    || self.ui.shot_dock.is_some()
+                {
+                    self.toggle_production_dock(ShotDockTab::Regenerate);
                 }
             } else {
                 self.toggle_inspector(width);
@@ -1395,14 +1433,18 @@ impl App {
                                 self.toggle_inspector(width);
                             }
                         }
-                        if matches!(page, Page::Storyboard | Page::Generate) || (!self.ui.settings_open && self.is_graph_workspace()) {
+                        if page == Page::Generate || (!self.ui.settings_open && page != Page::Storyboard && self.is_graph_workspace()) {
                             let outline = self.outline_open(width);
-                            let graph=self.is_graph_workspace();
-                            if icon_button(ui, Icon::Outline, if graph {"Episodes and canvases"} else {"Toggle outline"}, outline).clicked() {
+                            let graph = self.is_graph_workspace();
+                            if icon_button(ui, Icon::Outline, if graph { "Toggle canvas list" } else { "Toggle sessions" }, outline).clicked() {
                                 if graph {
-                                    self.ui.boards.drawer_open=!outline;
-                                    if !outline && width<900. {self.show_inspector=Some(false);}
-                                } else {self.show_outline = Some(!outline);}
+                                    self.ui.boards.drawer_open = !outline;
+                                    if !outline && width < 900. {
+                                        self.show_inspector = Some(false);
+                                    }
+                                } else {
+                                    self.show_outline = Some(!outline);
+                                }
                             }
                         }
                     });
@@ -1441,7 +1483,7 @@ impl App {
                     });
                 });
             });
-        let wide_rail = width >= 1060.;
+        let wide_rail = width >= 1060. && (page != Page::Storyboard || self.outline_open(width));
         egui::SidePanel::left("navigation_rail")
             .exact_width(if wide_rail { 170. } else { 45. })
             .resizable(false)
@@ -1476,6 +1518,27 @@ impl App {
                         self.navigate_workspace(page);
                     }
                 }
+                if page == Page::Storyboard {
+                    ui.separator();
+                    let graph = self.is_graph_workspace();
+                    let open = self.outline_open(width);
+                    let name = if graph { "Canvases" } else { "Shot list" };
+                    let tooltip = match (graph, open) {
+                        (true, true) => "Hide canvas list",
+                        (true, false) => "Show canvas list",
+                        (false, true) => "Hide shot list",
+                        (false, false) => "Show shot list",
+                    };
+                    if action_row(ui, Vec2::new(ui.available_width(), 36.), Icon::Outline,
+                        tooltip, wide_rail.then_some(name), open, false).clicked()
+                    {
+                        if graph {
+                            self.ui.boards.drawer_open = !open;
+                        } else {
+                            self.show_outline = Some(!open);
+                        }
+                    }
+                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     if action_row(
                         ui,
@@ -1490,7 +1553,7 @@ impl App {
                     {
                         self.close_regen();
                         self.ui.settings_open = !self.ui.settings_open;
-                        self.ui.agent_settings_open = false;
+                        self.ui.settings_tab = SettingsTab::General;
                     }
                 });
             });
@@ -1502,7 +1565,7 @@ impl App {
             let floating = width < 900.
                 && self.page == Page::Storyboard
                 && self.ui.storyboard_view == StoryboardView::Generations;
-            let content = |ui: &mut egui::Ui| {
+            let mut content = |ui: &mut egui::Ui| {
                     if self.ui.settings_open {
                         ui.disable();
                     }
@@ -1588,12 +1651,17 @@ impl App {
                                         if !scene_matches && shots.is_empty() {
                                             continue;
                                         }
-                                        let response = egui::CollapsingHeader::new(format!(
-                                            "{:02}  {} ({})",
-                                            self.scene_number(&scene),
-                                            scene.title,
-                                            shots.len()
-                                        ))
+                                        let title = format!("{:02}  {} ({})",
+                                            self.scene_number(&scene), scene.title, shots.len());
+                                        // egui's collapsing header uses Extend by default. Its
+                                        // full title can grow the panel past the painted clip rect.
+                                        let title_width = (ui.available_width() - ui.spacing().indent
+                                            - ui.spacing().button_padding.x).max(0.);
+                                        let galley = egui::WidgetText::from(title.clone()).into_galley(
+                                            ui, Some(egui::TextWrapMode::Truncate), title_width,
+                                            egui::TextStyle::Button,
+                                        );
+                                        let response = egui::CollapsingHeader::new(egui::WidgetText::Galley(galley))
                                         .id_salt(("outline_scene", &scene.id, !query.is_empty()))
                                         .default_open(
                                             !query.is_empty()
@@ -1609,6 +1677,7 @@ impl App {
                                                         self.park_regen();
                                                         self.close_card_video();
                                                         self.selected_shot = Some(shot.id.clone());
+                                                        self.ui.scene_audio = None;
                                                         self.selected_scene = Some(scene.id.clone());
                                                         self.ui.storyboard_view = StoryboardView::Generations;
                                                         if width < 900. {
@@ -1619,7 +1688,7 @@ impl App {
                                                 });
                                             }
                                         });
-                                        if response.header_response.clicked() {
+                                        if response.header_response.on_hover_text(title).clicked() {
                                             self.selected_scene = Some(scene.id.clone());
                                         }
                                     }
@@ -1665,7 +1734,10 @@ impl App {
                     .resizable(true)
                     .width_range(190. ..=320.)
                     .frame(panel_frame())
-                    .show(ctx, content);
+                    .show(ctx, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        content(ui);
+                    });
             }
         }
     }
@@ -1938,10 +2010,6 @@ impl App {
     }
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
-        if self.ui.story.panel.is_some() && self.page == Page::Storyboard {
-            self.story_drawer(ctx);
-            return;
-        }
         if self.page == Page::Storyboard {
             self.production_dock(ctx);
             return;
@@ -2012,9 +2080,8 @@ impl App {
                         if self.p().nodes[index].concept_kind.is_some() || self.p().nodes[index].shot_id.is_some() || self.p().nodes[index].design_role.is_some() {
                             let node_id=self.p().nodes[index].id.clone();
                             self.concept_inspector(ui,index);
-                            if self.p().nodes.get(index).is_some_and(|node|node.id==node_id) {
+                            if self.p().nodes.get(index).is_some_and(|node|node.id==node_id && node.concept_kind.is_none()) {
                                 self.concept_source_history(ui,index);
-                                self.concept_library_controls(ui,index);
                             }
                             return;
                         }
@@ -2287,7 +2354,6 @@ impl App {
         } else {
             20
         };
-        let agent = self.ui.agent_settings_open;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2301,78 +2367,45 @@ impl App {
                     } else {
                         32.
                     });
-                    if agent
-                        && action_row(
-                            ui,
-                            Vec2::new(106., 34.),
-                            Icon::Back,
-                            "Back to Settings",
-                            Some("Settings"),
-                            false,
-                            false,
-                        )
-                        .clicked()
-                    {
-                        self.ui.agent_settings_open = false;
-                    }
-                    if agent {
-                        ui.add_space(22.);
-                    }
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), 40.),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(
-                                RichText::new(if agent { "Agent" } else { "Settings" })
-                                    .size(30.)
-                                    .strong(),
-                            );
-                            if !agent {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let full = ui.available_width() >= 146.;
-                                        if action_row(
-                                            ui,
-                                            Vec2::new(if full { 146. } else { 32. }, 36.),
-                                            Icon::Agent,
-                                            "Agent settings",
-                                            full.then_some("Agent settings"),
-                                            false,
-                                            true,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.open_agent_settings();
-                                        }
-                                    },
-                                );
-                            }
+                            ui.label(RichText::new("Settings").size(30.).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button(ui, Icon::Close, "Close Settings", false).clicked() {
+                                    self.ui.settings_open = false;
+                                }
+                            });
                         },
                     );
-
-                    ui.add_space(17.);
+                    ui.add_space(12.);
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [(SettingsTab::General, "General"), (SettingsTab::Agent, "Agent")] {
+                            if control_chip(ui, label, self.ui.settings_tab == tab).clicked() {
+                                self.ui.settings_tab = tab;
+                            }
+                        }
+                    });
+                    ui.add_space(12.);
                     ui.separator();
                 });
+                let tab = self.ui.settings_tab;
                 egui::ScrollArea::vertical()
-                    .id_salt(("workspace_settings", agent))
+                    .id_salt(("workspace_settings", tab == SettingsTab::Agent))
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        settings_measure(ui, |ui| {
-                            if agent {
-                                self.agent_settings(ui);
-                            } else {
-                                self.settings(ui);
-                            }
-                        })
+                        settings_measure(ui, |ui| match tab {
+                            SettingsTab::General => self.settings(ui),
+                            SettingsTab::Agent => self.agent_settings(ui),
+                        });
                     });
             });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if agent {
-                self.ui.agent_settings_open = false;
-            } else {
-                self.ui.settings_open = false;
-            }
+            self.ui.settings_open = false;
+        }
+        if !self.ui.settings_open {
+            self.ui.settings_tab = SettingsTab::General;
         }
     }
 
@@ -2731,13 +2764,13 @@ impl App {
                     CardSurface::Library => !matches!(self.page, Page::Library | Page::Generate),
                     CardSurface::Graph { board, .. } => {
                         !self.graph_board_visible(board)
-                            || (width < 900. && self.show_inspector == Some(true)
+                            || (self.page != Page::Storyboard && width < 900.
+                                && self.show_inspector == Some(true)
                                 && !self.split_inspector(width) && self.has_inspector())
                     }
                     CardSurface::Storyboard(_) => {
                         self.page != Page::Storyboard
                             || self.ui.storyboard_view != StoryboardView::Board
-                            || (self.show_inspector == Some(true) && width < 900.)
                     }
                 }
         });
@@ -2861,6 +2894,29 @@ impl App {
                     if ui.button("Add to storyboard").clicked() {
                         return Some(0);
                     }
+                    if asset.kind == Kind::Image {
+                        ui.collapsing("Set as concept default…", |ui| {
+                            let key = ui.make_persistent_id(("library_concept_search", &asset.id));
+                            let mut query = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_default();
+                            ui.add(line_edit(&mut query).hint_text("@ Find a concept"));
+                            ui.data_mut(|data| data.insert_temp(key, query.clone()));
+                            ui.weak("Changes the default; already pinned images stay put.");
+                            let choices = mentions::matching_concept_tags(self.p(), &query);
+                            if choices.is_empty() {
+                                ui.weak("No matching concepts.");
+                            }
+                            egui::ScrollArea::vertical().max_height(210.).show(ui, |ui| {
+                                for (id, title, handle) in choices {
+                                    if ui.add(egui::Button::new(format!("{title} · @{handle}")).truncate()).clicked() {
+                                        if let Err(error) = self.set_concept_default_from_library(&id, &asset.id) {
+                                            self.notice = error;
+                                        }
+                                        ui.memory_mut(|memory| memory.close_popup());
+                                    }
+                                }
+                            });
+                        });
+                    }
                     if ui.button("Export original").clicked() {
                         return Some(1);
                     }
@@ -2913,24 +2969,19 @@ impl App {
             } else {
                 "Library"
             });
-            if !session_only
-                && ui
-                    .add_enabled_ui(self.file_task.is_none(), |ui| {
-                        action_row(
-                            ui,
-                            Vec2::new(118., 32.),
-                            Icon::Import,
-                            "Import media",
-                            Some("Import media"),
-                            false,
-                            true,
-                        )
-                    })
-                    .inner
-                    .on_disabled_hover_text("Finish the current file action first.")
-                    .clicked()
-            {
-                self.import();
+            if !session_only {
+                ui.add_space(8.);
+                let label = "Import media";
+                let text_width = ui.fonts(|fonts| fonts.layout_no_wrap(
+                    label.into(), egui::FontId::proportional(13.), TEXT,
+                ).size().x);
+                if ui.add_enabled_ui(self.file_task.is_none(), |ui| {
+                    action_row(ui, Vec2::new(text_width + 48., 34.), Icon::Import,
+                        label, Some(label), false, true)
+                }).inner.on_disabled_hover_text("Finish the current file action first.").clicked()
+                {
+                    self.import();
+                }
             }
         });
         ui.add_space(12.);
@@ -3068,6 +3119,7 @@ impl App {
         let before = self.collection.clone();
         egui::ComboBox::from_id_salt("story_collection")
             .width(ui.available_width().min(260.))
+            .truncate()
             .selected_text(if self.collection.is_empty() {
                 "Choose collection"
             } else {
@@ -3164,7 +3216,7 @@ impl App {
 
     pub(super) fn storyboard(&mut self, ui: &mut egui::Ui) {
         let focused = self.ui.storyboard_view == StoryboardView::Generations;
-        ui.horizontal_wrapped(|ui| {
+        graph_header(ui, self.is_graph_workspace(), |ui| {
             if focused {
                 if action_row(
                     ui,
@@ -3206,8 +3258,6 @@ impl App {
                 }
             }
         });
-        ui.add_space(4.);
-        ui.separator();
         if self.ui.storyboard_view == StoryboardView::ProductionCanvas {
             if let Some(id) = self.active_board(true) {
                 self.draw_imported_board(ui, &id);
@@ -3216,6 +3266,8 @@ impl App {
             }
             return;
         }
+        ui.add_space(4.);
+        ui.separator();
         if self.ui.storyboard_view == StoryboardView::Board {
             self.storyboard_board(ui);
             return;
@@ -3401,8 +3453,8 @@ impl App {
                 if self.ui.shot_dock != Some(ShotDockTab::Regenerate)
                     && control_button(ui, "Regenerate…").clicked()
                 {
-                    self.ui.shot_media = ShotMedia::Video;
-                    self.ui.shot_dock = Some(ShotDockTab::Regenerate);
+                    self.select_generation_media(ShotMedia::Video);
+                    self.open_production_details();
                 }
             });
             let mut requests = self.p().jobs.iter().rev().filter(|job|
@@ -3417,7 +3469,9 @@ impl App {
                 ui.label(RichText::new("No takes yet. Generate one to preview it here.").color(MUTED));
             } else {
                 ui.add_space(3.);
-                self.shot_take_strip(ui, &shot, &takes, &requests, &mut preview_id);
+                if let Some(media) = self.shot_take_strip(ui, &shot, &takes, &requests, &mut preview_id) {
+                    self.select_production_shot_details(&shot, media);
+                }
             }
             if let Some(asset) = outputs.iter().find(|a| Some(&a.id) == preview_id.as_ref()) {
                 let selected = if asset.kind == Kind::Video {
@@ -3473,7 +3527,8 @@ impl App {
         assets: &[&Asset],
         requests: &[&Job],
         preview: &mut Option<String>,
-    ) {
+    ) -> Option<ShotMedia> {
+        let mut clicked = None;
         egui::ScrollArea::horizontal()
             .id_salt(("shot_takes", &shot.id))
             .show(ui, |ui| {
@@ -3587,10 +3642,16 @@ impl App {
                             .clicked()
                         {
                             *preview = Some(asset.id.clone());
+                            clicked = Some(if asset.kind == Kind::Video {
+                                ShotMedia::Video
+                            } else {
+                                ShotMedia::Image
+                            });
                         }
                     }
                 });
             });
+        clicked
     }
 
     fn scene_number(&self, scene: &Scene) -> usize {
@@ -3624,6 +3685,8 @@ impl App {
             .as_ref()
             .or(shot.asset.as_ref())
             .and_then(|id| assets.iter().find(|a| &a.id == id && a.kind == Kind::Image));
+        let was_playing = self.ui.card_video.as_ref().is_some_and(|playing|
+            matches!(&playing.surface, CardSurface::Storyboard(id) if id == &shot.id));
         let active = self.card_media(
             ui,
             CardSurface::Storyboard(shot.id.clone()),
@@ -3631,6 +3694,11 @@ impl App {
             still,
             width,
         );
+        if !was_playing && self.ui.card_video.as_ref().is_some_and(|playing|
+            matches!(&playing.surface, CardSurface::Storyboard(id) if id == &shot.id))
+        {
+            self.select_production_shot_details(shot, ShotMedia::Video);
+        }
         let clicked = ui
             .horizontal(|ui| {
                 let label_width = (width - if active { 75. } else { 41. }).max(20.);
@@ -3657,10 +3725,23 @@ impl App {
         });
         if clicked {
             self.close_card_video();
-            self.selected_shot = Some(shot.id.clone());
+            self.select_production_shot_details(
+                shot,
+                if video.is_some() || still.is_none() { ShotMedia::Video } else { ShotMedia::Image },
+            );
             self.ui.storyboard_view = StoryboardView::Generations;
             self.show_inspector = Some(false);
         }
+    }
+
+    fn select_production_shot_details(&mut self, shot: &Shot, media: ShotMedia) {
+        if self.selected_shot.as_ref() != Some(&shot.id) || self.ui.shot_media != media {
+            self.park_regen();
+        }
+        self.selected_shot = Some(shot.id.clone());
+        self.ui.scene_audio = None;
+        self.ui.shot_media = media;
+        self.open_production_details();
     }
 
     fn storyboard_board(&mut self, ui: &mut egui::Ui) {
@@ -3833,6 +3914,11 @@ impl App {
     }
 }
 
+pub(super) fn graph_header(ui: &mut egui::Ui, full_bleed: bool, contents: impl FnOnce(&mut egui::Ui)) {
+    let inset = if full_bleed { egui::Margin::symmetric(20, 8) } else { egui::Margin::ZERO };
+    egui::Frame::new().inner_margin(inset).show(ui, |ui| ui.horizontal_wrapped(contents));
+}
+
 #[cfg(test)]
 mod production_tests {
     use super::*;
@@ -3934,15 +4020,15 @@ mod production_tests {
         });
         draw(&mut app);
         let frame = draw(&mut app);
-        let x = |label:&str| frame.shapes.iter().find_map(|s| match &s.shape {
-            egui::epaint::Shape::Text(t) if t.galley.text()==label => Some(t.pos.x),
+        let position = |label:&str| frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text()==label => Some(t.pos),
             _=>None
         }).unwrap_or_else(||panic!("Missing {label}"));
-        assert!(x("List") < x("Graph"));
-        assert!(x("Graph") < x("Ship at anchor"));
-        assert!(x("List") < x("Graph"));
+        assert!(position("List").x < position("Graph").x);
+        assert!(position("Ship at anchor").y > position("Graph").y);
+        assert!(position("Graph").x < position("Inspector").x);
         assert!(app.agent_shot_target().is_some());
-        assert!(app.show_inspector == Some(true));
+        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
         assert!(app.p().jobs.is_empty());
     }
 
@@ -4136,6 +4222,44 @@ mod production_tests {
     }
 
     #[test]
+    fn production_details_switches_the_same_panel_from_agent_to_inspector() {
+        let (_dir, _ctx, mut app) = fixture();
+        app.toggle_production_dock(ShotDockTab::Chat);
+        assert!(app.ui.shot_dock == Some(ShotDockTab::Chat));
+        app.open_production_details();
+        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
+        app.toggle_production_dock(ShotDockTab::Regenerate);
+        assert!(app.ui.shot_dock.is_none());
+        app.open_production_details();
+        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
+    }
+
+    #[test]
+    fn long_scene_titles_do_not_expand_the_outline_past_its_paint_bounds() {
+        let (_dir, ctx, mut app) = fixture();
+        install_style(&ctx);
+        app.page = Page::Storyboard;
+        app.ui.storyboard_view = StoryboardView::Generations;
+        app.show_outline = Some(true);
+        app.pm().scenes.push(Scene {
+            id: "long-title".into(),
+            title: "The ships approach as daylight breaks over the Baltic ".repeat(8),
+            collection: "Contest cut".into(),
+            ..Default::default()
+        });
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180., 650.))),
+                ..Default::default()
+            }, |ctx| {
+                app.header(ctx);
+                assert!(ctx.available_rect().left() <= 402.,
+                    "title pushed the central workspace to {}", ctx.available_rect().left());
+            });
+        }
+    }
+
+    #[test]
     fn inspector_toggle_closes_the_visible_pinned_drawer() {
         let (_dir, _ctx, mut app) = fixture();
         let project = app.p().id.clone();
@@ -4149,15 +4273,93 @@ mod production_tests {
     }
 
     #[test]
-    fn agent_settings_link_keeps_workspace_and_opens_agent_page() {
+    fn scene_audio_opens_in_the_shared_inspector_without_a_selected_shot() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Storyboard;
+        app.selected_shot = None;
+        app.pm().scenes.push(Scene { id: "tavern".into(), title: "Tavern".into(), ..Default::default() });
+        app.open_scene_audio_generation("tavern");
+        assert_eq!(app.generation_audio_scene(None).unwrap().id, "tavern");
+        let frame = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(950., 660.))),
+            ..Default::default()
+        }, |ctx| app.production_dock(ctx));
+        let contains = |label: &str| frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text() == label));
+        for label in ["Image", "Video", "Audio", "Tavern", "New scene audio concept"] {
+            assert!(contains(label), "missing {label}");
+        }
+        assert!(!contains("ElevenLabs API key"));
+        assert!(app.p().jobs.is_empty());
+    }
+
+    #[test]
+    fn agent_settings_link_keeps_workspace_and_selects_agent_tab() {
         let (_dir, _ctx, mut app) = fixture();
         app.page = Page::Storyboard;
         app.open_agent_settings();
-        assert!(app.ui.settings_open && app.ui.agent_settings_open);
+        assert!(app.ui.settings_open && app.ui.settings_tab == SettingsTab::Agent);
         assert!(app.page == Page::Storyboard);
         app.navigate_workspace(Page::Sequencer);
-        assert!(!app.ui.settings_open && !app.ui.agent_settings_open);
+        assert!(!app.ui.settings_open && app.ui.settings_tab == SettingsTab::General);
         assert!(app.page == Page::Sequencer);
+    }
+
+    #[test]
+    fn settings_switch_tabs_under_one_heading_and_escape_returns_to_workspace() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Storyboard;
+        app.ui.settings_open = true;
+        install_style(&ctx);
+        let mut draw = |events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 720.))),
+                events,
+                ..Default::default()
+            }, |ctx| app.settings_drawer(ctx))
+        };
+        let frame = draw(Vec::new());
+        let label = |frame: &egui::FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label =>
+                    Some(t.pos + t.galley.size() / 2.),
+                _ => None,
+            })
+        };
+        let position = label(&frame, "Agent").expect("Agent tab");
+        assert!(label(&frame, "General").is_some());
+        assert!(label(&frame, "Project").is_some());
+        for pressed in [true, false] {
+            draw(vec![egui::Event::PointerMoved(position), egui::Event::PointerButton {
+                pos: position, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let frame = draw(Vec::new());
+        assert!(label(&frame, "Settings").is_some());
+        assert!(label(&frame, "Controller").is_some());
+        assert!(label(&frame, "Project").is_none());
+        draw(vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!app.ui.settings_open);
+        assert!(app.page == Page::Storyboard);
+    }
+
+    #[test]
+    fn saved_ui_zoom_multiplies_the_native_dpi_scale() {
+        let (dir, _ctx, app) = fixture();
+        assert_eq!(app.store.ui_scale_percent().unwrap(), 100);
+        app.store.set_ui_scale_percent(85).unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.);
+        let frame = ctx.run(input, |_| {});
+        assert_eq!(app.store.ui_scale_percent().unwrap(), 85);
+        assert!((frame.pixels_per_point - 1.7).abs() < 0.001);
     }
 
     #[test]
@@ -4302,6 +4504,28 @@ mod production_tests {
     }
 
     #[test]
+    fn library_card_import_button_keeps_horizontal_padding() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Library;
+        install_style(&ctx);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(610., 520.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.library(ui, false));
+        });
+        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "Import media" => Some(t),
+            _ => None,
+        }).expect("the Library header has Import media");
+        let border = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Rect(r) if r.fill == CARD && r.rect.contains(text.pos) => Some(r.rect),
+            _ => None,
+        }).expect("the button border surrounds its text");
+        assert!(border.right() - text.pos.x - text.galley.size().x >= 13.);
+    }
+
+    #[test]
     fn library_card_click_plays_inline_without_changing_page_or_shot() {
         let (_dir, ctx, mut app) = fixture();
         app.page = Page::Library;
@@ -4431,6 +4655,8 @@ mod production_tests {
         run(Some(true));
         run(Some(false));
         assert!(app.ui.storyboard_view == StoryboardView::Board);
+        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
+        assert_eq!(app.selected_shot.as_deref(), Some("shot"));
         assert!(matches!(&app.ui.card_video, Some(card)
             if card.asset == "approved" && card.surface == CardSurface::Storyboard("shot".into())));
         app.ui.storyboard_view = StoryboardView::Generations;

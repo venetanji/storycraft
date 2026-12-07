@@ -47,9 +47,11 @@ create an exact end-frame constraint. Preserve the authored graph and surface an
 unsupported request rather than silently dropping a required input. Local graph
 validation can impose a smaller bound than the provider maximum.
 
-For direct concept references, turn off **Use this shot's anchor** and clear any
-pinned boundary before preparation; concept bindings and the saved anchor stay
-intact. First-frame-only generation requires a shot without required direct
+In the shot’s **Inspector → Video**, select **Concept references** or
+**Start frame**. Concept references turns off the exact start frame and removes
+the boundary pin, without deleting either source image or changing concept
+bindings. Start frame uses the selected anchor or pinned boundary.
+First-frame-only generation requires a shot without required direct
 concept/graph references. Existing concept-conditioned anchors retain their
 generation provenance, but their input images are not direct video references.
 A serial batch that creates anchors can therefore block at the video task;
@@ -325,5 +327,14 @@ demand. When Studio omits scene bounds, the viewer identifies cached or estimate
 group geometry. Storycraft stores the board and its assignments with the project.
 The MCP method `canvas.import_board` accepts the same normalized board, with an
 optional `episode` or `concept` assignment.
+
+The download arrow on a media node saves its selected Studio output for local
+playback. A cached or linked original plays directly. Desktop-confirmed shot
+generations attempt to import their result automatically when Studio completes
+it. The node download arrow and **Import from Studio** on a finished shot try
+the saved Studio session first. If Studio requires a sign-in or reports missing
+scope, the same action opens consent once and retries the original download
+afterwards. It requests `media:download` together with the app's other Studio
+scopes. Studio verifies access when the app requests the original.
 
 For automation, call `canvas.quote_node` with the native project, canvas and node IDs. Pass its result as `approved_quote` to `canvas.run_node` with an explicit confirmation and stable operation UUID. `canvas.recover_run` checks the durable run ID through Studio and records its outputs on the matching native canvas card. Use a new recovery operation ID for each new status observation. Set `STORYCRAFT_CANVAS_SERVER` to the external MCP connection name used by the desktop app.
