@@ -2894,6 +2894,29 @@ impl App {
                     if ui.button("Add to storyboard").clicked() {
                         return Some(0);
                     }
+                    if asset.kind == Kind::Image {
+                        ui.collapsing("Set as concept default…", |ui| {
+                            let key = ui.make_persistent_id(("library_concept_search", &asset.id));
+                            let mut query = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_default();
+                            ui.add(line_edit(&mut query).hint_text("@ Find a concept"));
+                            ui.data_mut(|data| data.insert_temp(key, query.clone()));
+                            ui.weak("Changes the default; already pinned images stay put.");
+                            let choices = mentions::matching_concept_tags(self.p(), &query);
+                            if choices.is_empty() {
+                                ui.weak("No matching concepts.");
+                            }
+                            egui::ScrollArea::vertical().max_height(210.).show(ui, |ui| {
+                                for (id, title, handle) in choices {
+                                    if ui.add(egui::Button::new(format!("{title} · @{handle}")).truncate()).clicked() {
+                                        if let Err(error) = self.set_concept_default_from_library(&id, &asset.id) {
+                                            self.notice = error;
+                                        }
+                                        ui.memory_mut(|memory| memory.close_popup());
+                                    }
+                                }
+                            });
+                        });
+                    }
                     if ui.button("Export original").clicked() {
                         return Some(1);
                     }
@@ -2946,24 +2969,19 @@ impl App {
             } else {
                 "Library"
             });
-            if !session_only
-                && ui
-                    .add_enabled_ui(self.file_task.is_none(), |ui| {
-                        action_row(
-                            ui,
-                            Vec2::new(118., 32.),
-                            Icon::Import,
-                            "Import media",
-                            Some("Import media"),
-                            false,
-                            true,
-                        )
-                    })
-                    .inner
-                    .on_disabled_hover_text("Finish the current file action first.")
-                    .clicked()
-            {
-                self.import();
+            if !session_only {
+                ui.add_space(8.);
+                let label = "Import media";
+                let text_width = ui.fonts(|fonts| fonts.layout_no_wrap(
+                    label.into(), egui::FontId::proportional(13.), TEXT,
+                ).size().x);
+                if ui.add_enabled_ui(self.file_task.is_none(), |ui| {
+                    action_row(ui, Vec2::new(text_width + 48., 34.), Icon::Import,
+                        label, Some(label), false, true)
+                }).inner.on_disabled_hover_text("Finish the current file action first.").clicked()
+                {
+                    self.import();
+                }
             }
         });
         ui.add_space(12.);
@@ -4468,6 +4486,28 @@ mod production_tests {
         let labels = outline_text(&ctx, &mut app);
         assert!(!labels.iter().any(|label| label == "Black gap"));
         assert!(labels.iter().any(|label| label == "Night exterior"));
+    }
+
+    #[test]
+    fn library_card_import_button_keeps_horizontal_padding() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Library;
+        install_style(&ctx);
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(610., 520.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.library(ui, false));
+        });
+        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "Import media" => Some(t),
+            _ => None,
+        }).expect("the Library header has Import media");
+        let border = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Rect(r) if r.fill == CARD && r.rect.contains(text.pos) => Some(r.rect),
+            _ => None,
+        }).expect("the button border surrounds its text");
+        assert!(border.right() - text.pos.x - text.galley.size().x >= 13.);
     }
 
     #[test]

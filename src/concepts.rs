@@ -538,6 +538,29 @@ impl App {
         });
     }
 
+    pub(super) fn set_concept_default_from_library(&mut self, concept_id: &str, asset_id: &str) -> Result<(), String> {
+        if !self.p().assets.iter().any(|asset| asset.id == asset_id && asset.kind == Kind::Image) {
+            return Err("Choose an image from the Library.".into());
+        }
+        let index = self.p().nodes.iter().position(|node| node.id == concept_id && node.concept_kind.is_some())
+            .ok_or("That concept is no longer available.")?;
+        let current = &self.p().nodes[index];
+        let handle = mentions::concept_handle(current);
+        let mut references = current.reference_asset_ids().into_iter().map(str::to_owned).collect::<Vec<_>>();
+        if !references.iter().any(|id| id == asset_id) {
+            references.push(asset_id.into());
+        }
+        self.checkpoint();
+        let concept = &mut self.pm().nodes[index];
+        set_reference_order(concept, references);
+        concept.selected_variant = Some(asset_id.into());
+        if !self.save() {
+            return Err(self.notice.clone());
+        }
+        self.notice = format!("Updated the default for @{handle}. Pinned variants are unchanged.");
+        Ok(())
+    }
+
     fn prepare_concept_image_variation(&mut self, concept_id: &str, source_id: &str) -> Result<(), String> {
         let concept = self.p().nodes.iter().find(|node| node.id == concept_id && node.concept_kind.is_some())
             .ok_or("That concept no longer exists.")?;
@@ -1417,6 +1440,29 @@ mod tests {
 #[cfg(test)]
 mod variation_tests {
     use super::*;
+
+    #[test]
+    fn library_change_updates_the_default_without_rebinding_pinned_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        let concept = app.pm().add_concept(ConceptKind::Character);
+        for id in ["original", "new"] {
+            app.pm().assets.push(Asset { id: id.into(), kind: Kind::Image, ..Default::default() });
+        }
+        app.set_concept_default_from_library(&concept, "original").unwrap();
+        app.add_shot();
+        let shot = app.selected_shot.clone().unwrap();
+        app.pm().bind_concept_variant(&concept, &shot, "original").unwrap();
+        app.generation_variants.insert(concept.clone(), "original".into());
+        app.set_concept_default_from_library(&concept, "new").unwrap();
+        assert_eq!(app.p().selected_concept_variant(&concept, None).unwrap().unwrap().id, "new");
+        assert_eq!(app.p().selected_concept_variant(&concept, Some(&shot)).unwrap().unwrap().id, "original");
+        assert_eq!(app.generation_variants[&concept], "original");
+        assert_eq!(app.p().nodes.iter().filter(|node| node.concept_kind.is_some()).count(), 1);
+        assert_eq!(app.p().assets.len(), 2);
+    }
 
     #[test]
     fn variation_draft_uses_the_exact_image_without_changing_the_concept() {

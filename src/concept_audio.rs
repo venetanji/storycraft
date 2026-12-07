@@ -93,17 +93,6 @@ impl Project {
     }
 }
 
-fn matching_audio_concepts(project: &Project, query: &str) -> Vec<(String, String, String)> {
-    let query = query.trim().trim_start_matches('@').to_lowercase();
-    let mut choices = project.nodes.iter().filter(|node| node.concept_kind.is_some())
-        .filter_map(|node| {
-            let handle = mentions::concept_handle(node);
-            (node.title.to_lowercase().contains(&query) || handle.to_lowercase().contains(&query))
-                .then(|| (node.id.clone(), node.title.clone(), handle))
-        }).collect::<Vec<_>>();
-    choices.sort_by_cached_key(|(id, title, handle)| (title.to_lowercase(), handle.clone(), id.clone()));
-    choices
-}
 
 impl App {
     pub(super) fn elevenlabs_settings(&mut self, ui: &mut egui::Ui) {
@@ -124,7 +113,7 @@ impl App {
     pub(super) fn scene_audio_generation(&mut self, ui: &mut egui::Ui, scene: &Scene) {
         ui.strong(&scene.title);
         let scope = ui.make_persistent_id(("audio_concept", &self.p().id, &scene.id));
-        let choices = matching_audio_concepts(self.p(), "");
+        let choices = mentions::matching_concept_tags(self.p(), "");
         let mut selected = ui.data_mut(|data| data.get_temp::<String>(scope))
             .filter(|id| choices.iter().any(|(candidate, _, _)| candidate == id));
         if let Some((_, title, handle)) = choices.iter().find(|(id, _, _)| Some(id) == selected.as_ref()) {
@@ -140,7 +129,7 @@ impl App {
             let mut query = ui.data_mut(|data| data.get_temp::<String>(search_id)).unwrap_or_default();
             let response = ui.add(interface::line_edit(&mut query)
                 .hint_text("@ Tag a concept…").desired_width(f32::INFINITY));
-            let matches = matching_audio_concepts(self.p(), &query);
+            let matches = mentions::matching_concept_tags(self.p(), &query);
             if response.has_focus() || !query.trim().is_empty() {
                 egui::ScrollArea::vertical().id_salt(scope.with("suggestions")).max_height(130.).show(ui, |ui| {
                     for (id, title, handle) in &matches {
@@ -432,8 +421,8 @@ mod audio_tag_tests {
             node.title = title.into();
             node.reference_name = handle.into();
         }
-        assert_eq!(matching_audio_concepts(&p, "@GRAY").iter()
+        assert_eq!(mentions::matching_concept_tags(&p, "@GRAY").iter()
             .map(|(_, title, _)| title.as_str()).collect::<Vec<_>>(), ["alpha", "Zebra"]);
-        assert_eq!(matching_audio_concepts(&p, "barge").len(), 1);
+        assert_eq!(mentions::matching_concept_tags(&p, "barge").len(), 1);
     }
 }
