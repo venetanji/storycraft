@@ -5,7 +5,9 @@ import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 import wave
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -16,9 +18,43 @@ def run(args):
     return result.stdout
 
 
+def assemble_with_exact_audio(assembly, clips, master, output, *, fps, width, height):
+    # AAC can decode a padded final packet even when the timeline requests only
+    # part of that packet. Keep the pinned assembler's picture checks, then mux
+    # the sample-exact master losslessly for cuts containing intentional gaps.
+    with tempfile.TemporaryDirectory(prefix="gap-assembly-", dir=output.parent) as tmp:
+        picture = Path(tmp) / "picture.mp4"
+        candidate = Path(tmp) / "exact.mp4"
+        result = assembly.assemble_frame_spans(clips, None, picture, fps=fps, width=width, height=height)
+        run(["ffmpeg", "-v", "error", "-i", str(picture), "-i", str(master),
+             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "alac",
+             "-video_track_timescale", str(fps * 1000), "-movie_timescale", "48000",
+             "-movflags", "+faststart", str(candidate)])
+        streams = json.loads(run(["ffprobe", "-v", "error", "-count_frames", "-show_streams",
+                                  "-of", "json", str(candidate)]))["streams"]
+        video, audio = streams
+        frames = result["frames"]
+        samples = frames * 48000 // fps
+        if not (video["codec_type"] == "video" and int(video["nb_read_frames"]) == frames
+                and (video["width"], video["height"]) == (width, height)
+                and Fraction(video["avg_frame_rate"]) == fps
+                and Fraction(video["time_base"]) * int(video["duration_ts"]) == Fraction(frames, fps)
+                and audio["codec_name"] == "alac" and int(audio["sample_rate"]) == 48000
+                and audio["channels"] == 2
+                and Fraction(audio["time_base"]) * int(audio["duration_ts"]) == Fraction(samples, 48000)):
+            raise ValueError("Black gap export did not preserve the exact picture and audio timeline")
+        pcm = run(["ffmpeg", "-v", "error", "-xerror", "-i", str(candidate), "-map", "0:a:0",
+                   "-vn", "-f", "s16le", "-"])
+        if len(pcm) != samples * 4:
+            raise ValueError("Black gap export did not decode to the expected audio sample count")
+        run(["ffmpeg", "-v", "error", "-xerror", "-i", str(candidate), "-f", "null", "-"])
+        candidate.replace(output)
+        return {**result, "audio_samples": samples, "audio_codec": "alac"}
+
+
 def export(spec):
     root = Path(spec["root"]).resolve(strict=True)
-    assets = (root / "assets").resolve(strict=True)
+    assets = (root / "assets").resolve()
     output = Path(spec["output"]).resolve()
     if not output.is_relative_to(root / "exports"):
         raise ValueError("Export destination must be inside workspace exports")
@@ -32,28 +68,35 @@ def export(spec):
     module_spec.loader.exec_module(assembly)
     clips, audio_segments, rows = [], [], []
     for index, row in enumerate(spec["clips"]):
-        source = Path(row["path"]).resolve(strict=True)
-        if not source.is_relative_to(assets) and not (
-            row.get("local_export") is True
-            and source.is_relative_to(root / "exports")
-            and source.name == "trailer.mp4"
-        ):
-            raise ValueError("Selected source is outside workspace assets or local exports")
         frames = round(row["duration"] * fps)
         if frames <= 0:
             raise ValueError("Empty source range")
         duration, start = frames / fps, row["source_start"]
         candidate = output.parent / f"{index:03d}.mp4"
         audio = output.parent / f"{index:03d}.wav"
-        if row["kind"] == "Image":
-            inputs = ["-loop", "1", "-i", str(source)]
-            audio_input = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        silence = ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+        if row["kind"] == "BlackGap":
+            if start != 0 or row.get("path") or row.get("dialogue_path"):
+                raise ValueError("A black gap must not reference any source media")
+            inputs = ["-f", "lavfi", "-i", f"color=c=black:s={width}x{height}:r={fps}"]
+            audio_input = silence
         else:
-            probe = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(source)]))
-            if start + duration > float(probe["format"]["duration"]) + 0.05:
-                raise ValueError(f"Selected cut exceeds source duration: {row['title']}")
-            inputs = ["-ss", str(start), "-i", str(source)]
-            audio_input = inputs if any(s["codec_type"] == "audio" for s in probe["streams"]) else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+            source = Path(row["path"]).resolve(strict=True)
+            if not source.is_relative_to(assets) and not (
+                row.get("local_export") is True
+                and source.is_relative_to(root / "exports")
+                and source.name == "trailer.mp4"
+            ):
+                raise ValueError("Selected source is outside workspace assets or local exports")
+            if row["kind"] == "Image":
+                inputs = ["-loop", "1", "-i", str(source)]
+                audio_input = silence
+            else:
+                probe = json.loads(run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(source)]))
+                if start + duration > float(probe["format"]["duration"]) + 0.05:
+                    raise ValueError(f"Selected cut exceeds source duration: {row['title']}")
+                inputs = ["-ss", str(start), "-i", str(source)]
+                audio_input = inputs if any(s["codec_type"] == "audio" for s in probe["streams"]) else silence
         if row.get("dialogue_path"):
             dialogue = Path(row["dialogue_path"]).resolve(strict=True)
             if row["kind"] != "Video" or not dialogue.is_relative_to(assets):
@@ -73,7 +116,10 @@ def export(spec):
         for path in audio_segments:
             with wave.open(str(path), "rb") as source:
                 destination.writeframes(source.readframes(source.getnframes()))
-    result = assembly.assemble_frame_spans(clips, master, output, fps=fps, width=width, height=height)
+    if any(row["kind"] == "BlackGap" for row in rows):
+        result = assemble_with_exact_audio(assembly, clips, master, output, fps=fps, width=width, height=height)
+    else:
+        result = assembly.assemble_frame_spans(clips, master, output, fps=fps, width=width, height=height)
     manifest = {"output": str(output), "assembly": result, "clips": rows, "native_audio_preserved": not any(row.get("dialogue_path") for row in rows)}
     output.with_suffix(".timeline.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest

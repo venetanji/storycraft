@@ -214,7 +214,7 @@ fn publish<R: Read>(source: &mut R, destination: &Path, replace: bool) -> Result
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::model::{Kind, Project};

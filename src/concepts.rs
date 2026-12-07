@@ -508,62 +508,41 @@ impl App {
         for (position, id) in ids.iter().enumerate() {
             ui.add_space(8.);
             let asset = self.p().assets.iter().find(|a| &a.id == id).cloned();
-            ui.horizontal_top(|ui| {
-                if let Some(asset) = asset.as_ref().filter(|a| a.kind == Kind::Image) {
-                    let thumbnail = ui.add(
-                        egui::Image::from_uri(format!("file://{}", asset.path))
-                            .fit_to_exact_size(Vec2::new(62., 46.)),
-                    );
-                    if variants && node.selected_image_id() == Some(id.as_str()) {
-                        ui.painter().rect_stroke(
-                            thumbnail.rect,
-                            4.,
-                            Stroke::new(2.0_f32, Color32::from_rgb(70, 155, 213)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                } else {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(62., 46.), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 5., Color32::from_gray(30));
-                    ui.painter().line_segment(
-                        [
-                            r.left_top() + Vec2::splat(10.),
-                            r.right_bottom() - Vec2::splat(10.),
-                        ],
-                        Stroke::new(1.0_f32, Color32::from_gray(125)),
-                    );
-                }
-                ui.vertical(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(
-                                asset
-                                    .as_ref()
-                                    .map(|a| a.name.as_str())
-                                    .unwrap_or("Missing image"),
-                            )
-                            .strong(),
+            let width = ui.available_width().min(340.);
+            let size = Vec2::new(width, (width * 0.56).min(172.));
+            if let Some(asset) = asset.as_ref().filter(|a| a.kind == Kind::Image) {
+                interface::reference_preview(ui, &asset.path, size);
+            }
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            asset
+                                .as_ref()
+                                .map(|a| a.name.as_str())
+                                .unwrap_or("Missing image"),
                         )
-                        .truncate(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            position + 1,
-                            if variants && node.selected_image_id() == Some(id.as_str()) {
-                                "Selected output"
-                            } else if variants {
-                                "Variant"
-                            } else if position == 0 {
-                                "Primary"
-                            } else {
-                                "Additional"
-                            }
-                        ))
-                        .size(12.)
-                        .color(Color32::from_gray(170)),
-                    );
-                });
+                        .strong(),
+                    )
+                    .truncate(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}",
+                        position + 1,
+                        if variants && node.selected_image_id() == Some(id.as_str()) {
+                            "Selected output"
+                        } else if variants {
+                            "Variant"
+                        } else if position == 0 {
+                            "Primary"
+                        } else {
+                            "Additional"
+                        }
+                    ))
+                    .size(12.)
+                    .color(Color32::from_gray(170)),
+                );
             });
             ui.horizontal_wrapped(|ui| {
                 if variants
@@ -581,27 +560,32 @@ impl App {
                     self.checkpoint();
                     self.pm().nodes[index].selected_variant = Some(id.clone());
                 }
-                if ui
-                    .add_enabled(position > 0, egui::Button::new("Up"))
-                    .on_hover_text("Move image earlier")
-                    .clicked()
-                {
-                    order = Some((position, Some(position - 1)));
-                }
-                if ui
-                    .add_enabled(position + 1 < ids.len(), egui::Button::new("Down"))
-                    .on_hover_text("Move image later")
-                    .clicked()
-                {
-                    order = Some((position, Some(position + 1)));
-                }
-                if ui
-                    .button("Remove")
-                    .on_hover_text("Remove from this concept; keep the library asset")
-                    .clicked()
-                {
-                    order = Some((position, None));
-                }
+                ui.menu_button("Image actions", |ui| {
+                    if ui
+                        .add_enabled(position > 0, egui::Button::new("Up"))
+                        .on_hover_text("Move image earlier")
+                        .clicked()
+                    {
+                        order = Some((position, Some(position - 1)));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(position + 1 < ids.len(), egui::Button::new("Down"))
+                        .on_hover_text("Move image later")
+                        .clicked()
+                    {
+                        order = Some((position, Some(position + 1)));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Remove")
+                        .on_hover_text("Remove from this concept; keep the library asset")
+                        .clicked()
+                    {
+                        order = Some((position, None));
+                        ui.close_menu();
+                    }
+                });
             });
         }
         if let Some((from, to)) = order {

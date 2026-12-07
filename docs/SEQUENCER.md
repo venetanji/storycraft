@@ -16,7 +16,24 @@ scrubbing or playing into another shot does not silently change the editing targ
   intact. Nonstructural trims, reordering and take changes retain canvas history.
 - **Export MP4** runs the existing local assembler. Watch the resulting movie in
   the same viewer or save a copy. **Export edit list (JSON)** remains available.
-  A shot without either a selected video or a still blocks movie export.
+  A shot without either a selected video or a still blocks movie export. A
+  **Black gap** is intentional: it has a duration but no media file. It plays as
+  black picture with silence and is shown only in the Sequencer. Black gaps
+  survive edit-list and project export without changing neighboring trims.
+
+## Imported picture gaps
+
+Conform tools can emit an ordered timeline row with `"black_gap": true`, a
+positive duration (at least one output frame), and no source references or
+generation inputs. Storycraft recognizes the old assetless null-source spans
+in the known Klaus FilmCraft conform on open/import. It does not reinterpret
+attached black media, dark footage, or generic unrendered shots as gaps. FilmCraft
+remains the master for the original compositing and layered audio mix.
+
+An MP4 cut with a gap uses H.264 picture and lossless ALAC audio so that no AAC
+packet padding changes the verified audio length at arbitrary frame boundaries.
+The desktop viewer plays that format; browser compatibility can vary. Existing
+exports without gaps keep their AAC audio.
 
 ## Dialogue replacement
 

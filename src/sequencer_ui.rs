@@ -243,6 +243,7 @@ fn revision(scope: &str, cut: &sequence::Timeline) -> String {
     for clip in &cut.clips {
         clip.shot_id.hash(&mut hash);
         clip.description.hash(&mut hash);
+        clip.black_gap.hash(&mut hash);
         clip.title.hash(&mut hash);
         clip.start.to_bits().hash(&mut hash);
         clip.duration.to_bits().hash(&mut hash);
@@ -260,6 +261,7 @@ fn adjacent_clip(clip: &sequence::Clip) -> Value {
     json!({
         "shot_id": clip.shot_id,
         "title": clip.title,
+        "black_gap": clip.black_gap,
         "take_asset_id": clip.video.as_ref().map(|a| &a.id),
         "timeline_frames_half_open": [clip.start_frame, clip.start_frame + clip.frames]
     })
@@ -334,7 +336,7 @@ fn selection(
 
 impl App {
     pub(super) fn sequence_select_shot(&mut self, shot: &str) -> Result<(), String> {
-        let cut = sequence::Timeline::new(&self.visible_shots(), &self.p().assets);
+        let cut = sequence::Timeline::new(&self.visible_cut(), &self.p().assets);
         let clip = cut
             .clips
             .iter()
@@ -345,7 +347,9 @@ impl App {
             self.sequence_editor.dialogue = None;
         }
         self.sequence_editor.clip = Some(shot.into());
-        self.selected_shot = Some(shot.into());
+        if !clip.black_gap {
+            self.selected_shot = Some(shot.into());
+        }
         self.sequence_editor.trim = None;
         self.sequence_editor.movie = None;
         self.play = false;
@@ -387,7 +391,7 @@ impl App {
             .clip
             .as_deref()
             .ok_or("Select a clip first")?;
-        let cut = sequence::Timeline::new(&self.visible_shots(), &self.p().assets);
+        let cut = sequence::Timeline::new(&self.visible_cut(), &self.p().assets);
         selection(&self.p().id, &self.editor_scope(), &cut, selected)
     }
 
@@ -568,24 +572,28 @@ impl App {
                 self.preview.pause();
             }
             self.collection_picker(ui);
-            if ui
-                .add_enabled(
-                    !self.sequence_editor.history.undo.is_empty(),
-                    egui::Button::new("Undo cut"),
-                )
-                .clicked()
-            {
-                self.sequence_history(false);
-            }
-            if ui
-                .add_enabled(
-                    !self.sequence_editor.history.redo.is_empty(),
-                    egui::Button::new("Redo cut"),
-                )
-                .clicked()
-            {
-                self.sequence_history(true);
-            }
+            ui.menu_button("Cut history", |ui| {
+                if ui
+                    .add_enabled(
+                        !self.sequence_editor.history.undo.is_empty(),
+                        egui::Button::new("Undo cut"),
+                    )
+                    .clicked()
+                {
+                    self.sequence_history(false);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        !self.sequence_editor.history.redo.is_empty(),
+                        egui::Button::new("Redo cut"),
+                    )
+                    .clicked()
+                {
+                    self.sequence_history(true);
+                    ui.close_menu();
+                }
+            });
             let scene = self
                 .selected_scene
                 .as_deref()
@@ -606,7 +614,7 @@ impl App {
 
         self.sync_sequence_scope();
         let scope = self.editor_scope();
-        let cut = sequence::Timeline::new(&self.visible_shots(), &self.p().assets);
+        let cut = sequence::Timeline::new(&self.visible_cut(), &self.p().assets);
         if cut.clips.is_empty() {
             ui.label("Add a shot in Storyboard to start the cut.");
             return;
@@ -618,15 +626,27 @@ impl App {
             .as_ref()
             .is_none_or(|id| !cut.clips.iter().any(|c| &c.shot_id == id))
             || self.selected_shot.as_ref().is_some_and(|id| {
-                self.sequence_editor.clip.as_ref() != Some(id)
+                // When a gap is selected in the timeline, don't bounce back
+                // to the last real shot on the next frame.
+                let gap_selected = cut
+                    .clips
+                    .iter()
+                    .any(|c| c.black_gap && self.sequence_editor.clip.as_ref() == Some(&c.shot_id));
+                !gap_selected
+                    && self.sequence_editor.clip.as_ref() != Some(id)
                     && cut.clips.iter().any(|c| &c.shot_id == id)
             })
         {
-            let clip = self
-                .selected_shot
-                .as_ref()
-                .and_then(|id| cut.clips.iter().find(|c| &c.shot_id == id))
-                .unwrap_or_else(|| cut.at(self.playhead).unwrap().0);
+            let at_playhead = cut.at(self.playhead).unwrap().0;
+            let clip = if at_playhead.black_gap {
+                // A conform can open on black before the first real shot.
+                at_playhead
+            } else {
+                self.selected_shot
+                    .as_ref()
+                    .and_then(|id| cut.clips.iter().find(|c| &c.shot_id == id))
+                    .unwrap_or(at_playhead)
+            };
             let _ = self.sequence_select_shot(&clip.shot_id);
         }
         // The viewer stays in place while the timeline and editing tools scroll.
@@ -642,7 +662,20 @@ impl App {
                     .unwrap();
                 let clip = &cut.clips[index];
                 self.sequence_clip_tools(ui, &scope, &cut, index);
-                self.sequence_dialogue_tools(ui, &scope, &cut, clip);
+                if !clip.black_gap {
+                    ui.separator();
+                    egui::CollapsingHeader::new("Dialogue alternate")
+                        .id_salt(("dialogue", &clip.shot_id))
+                        .default_open(
+                            self.sequence_editor
+                                .dialogue
+                                .as_ref()
+                                .is_some_and(|d| d.shot == clip.shot_id),
+                        )
+                        .show(ui, |ui| {
+                            self.sequence_dialogue_tools(ui, &scope, &cut, clip)
+                        });
+                }
                 self.sequence_export_tools(ui);
             });
     }
@@ -685,6 +718,7 @@ impl App {
                                 bounds,
                                 preview::PlaybackControl {
                                     segment: &clip.shot_id,
+                                    source_start: clip.source_start,
                                     position: clip.source_start + offset,
                                     playing: self.play,
                                     seek,
@@ -693,19 +727,27 @@ impl App {
                             );
                             let state = controlled.snapshot;
                             actions = controlled.actions;
-                            if state.error.is_some() {
-                                self.play = false;
-                            } else if self.play
-                                && !state.loading
-                                && !state.seeking
-                                && !seek
-                                && actions.seek.is_none()
-                            {
-                                if let Some(index) =
-                                    cut.clips.iter().position(|c| c.shot_id == clip.shot_id)
+                            if self.play && !seek && actions.seek.is_none() {
+                                let next = if state.error.is_some() {
+                                    // A broken take is a picture gap, not a stop
+                                    // command. Keep the cut clock and later takes usable.
+                                    (self.playhead + dt.min(0.25)).min(clip.end())
+                                } else if !state.loading && !state.seeking && state.frame.is_some()
                                 {
-                                    self.playhead =
-                                        cut.video_position(index, state.position, state.eof);
+                                    let index = cut
+                                        .clips
+                                        .iter()
+                                        .position(|c| c.shot_id == clip.shot_id)
+                                        .unwrap();
+                                    cut.video_position(index, state.position, state.eof)
+                                } else {
+                                    self.playhead
+                                };
+                                self.playhead = self.playhead.max(next);
+                                if self.playhead >= clip.end() {
+                                    // Don't let the outgoing clip play past its trim
+                                    // while waiting for the next UI/frame update.
+                                    self.preview.pause();
                                 }
                             }
                         } else {
@@ -717,23 +759,40 @@ impl App {
                             } else {
                                 let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                                 ui.painter().rect_filled(rect, 6., Color32::BLACK);
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "No media for this shot",
-                                    egui::FontId::proportional(14.),
-                                    Color32::LIGHT_GRAY,
-                                );
+                                if !clip.black_gap {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "No media for this shot",
+                                        egui::FontId::proportional(14.),
+                                        Color32::LIGHT_GRAY,
+                                    );
+                                }
                                 rect
                             };
                             actions = self.preview.show_transport_overlay(ui, rect, transport);
                             if self.play {
-                                self.playhead = (self.playhead + dt.min(0.25))
-                                    .min(clip.start + clip.timeline_duration());
+                                self.playhead = (self.playhead + dt.min(0.25)).min(clip.end());
                             }
                         }
                         ui.weak(&clip.title);
                     });
+                    self.preview.prepare_timeline(
+                        ui.ctx(),
+                        cut.clips
+                            .iter()
+                            .skip_while(|future| future.shot_id != clip.shot_id)
+                            .skip(1)
+                            .filter(|future| future.frames > 0)
+                            .filter_map(|future| {
+                                let asset = future.video.as_ref()?;
+                                Some(preview::TimelineSource {
+                                    segment: future.shot_id.clone(),
+                                    path: asset.path.clone().into(),
+                                    source_start: future.source_start,
+                                })
+                            }),
+                    );
                     if let Some(position) = actions.seek {
                         self.seek_sequence((frame(position) as f64 / FPS).clamp(0., cut.duration));
                     }
@@ -861,6 +920,10 @@ impl App {
             });
             return;
         }
+        if clip.black_gap {
+            ui.weak("Intentional black picture and silence. No source media required.");
+            return;
+        }
         let Some(asset) = &clip.video else {
             ui.weak("This shot has no selected video take to trim.");
             return;
@@ -898,8 +961,7 @@ impl App {
             apply = ui.button("Apply trim").clicked();
             split = ui
                 .add_enabled(
-                    self.playhead > clip.start
-                        && self.playhead < clip.start + clip.timeline_duration(),
+                    self.playhead > clip.start && self.playhead < clip.end(),
                     egui::Button::new("Split at playhead"),
                 )
                 .clicked();
@@ -966,8 +1028,9 @@ impl App {
         cut: &sequence::Timeline,
         clip: &sequence::Clip,
     ) {
-        ui.separator();
-        ui.label("Dialogue alternate");
+        if clip.black_gap {
+            return;
+        }
         let choices: Vec<_> = self
             .p()
             .assets
@@ -1209,12 +1272,137 @@ mod tests {
         (directory, app)
     }
 
+    #[test]
+    fn live_cut_keeps_playing_across_short_videos_a_missing_take_and_a_gap() {
+        let (directory, mut app) = app_fixture();
+        let make_video = |name: &str, color: &str| {
+            let path = directory.path().join(name);
+            assert!(std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .arg(format!("color={color}:size=160x96:rate=24"))
+                .args(["-t", "1.5", "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            path
+        };
+        let assets: Vec<_> = [
+            (make_video("one.mp4", "red"), "first-video"),
+            (make_video("two.mp4", "blue"), "second-video"),
+            (directory.path().join("missing.mp4"), "missing-video"),
+            (make_video("three.mp4", "green"), "last-video"),
+        ]
+        .into_iter()
+        .map(|(path, id)| Asset {
+            id: id.into(),
+            kind: Kind::Video,
+            path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .collect();
+        let shots: Vec<_> = [
+            ("first", 0.75, Some("first-video")),
+            ("short", 0.125, Some("second-video")),
+            ("offline", 0.25, Some("missing-video")),
+            ("gap", 0.125, None),
+            ("last", 0.25, Some("last-video")),
+        ]
+        .into_iter()
+        .map(|(id, duration, video)| Shot {
+            id: id.into(),
+            title: id.into(),
+            duration,
+            video_asset: video.map(str::to_string),
+            ..Default::default()
+        })
+        .collect();
+        let cut = sequence::Timeline::new(&shots, &assets);
+        let ctx = egui::Context::default();
+        let mut previous = std::time::Instant::now();
+        let started = previous;
+        let mut visited = std::collections::BTreeSet::new();
+        let mut displayed_videos = std::collections::BTreeSet::new();
+        app.play = true;
+        while app.play {
+            let (clip, _) = cut.at(app.playhead).unwrap();
+            visited.insert(clip.shot_id.clone());
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(previous).as_secs_f64();
+            previous = now;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.sequence_viewer(ui, dt, &cut));
+            });
+            if clip
+                .video
+                .as_ref()
+                .is_some_and(|asset| app.preview.position_for(&asset.path).is_some())
+            {
+                displayed_videos.insert(clip.shot_id.clone());
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(6),
+                "stalled on {} at {:.3}s",
+                clip.shot_id,
+                app.playhead,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        assert_eq!(app.playhead, cut.duration);
+        assert_eq!(visited.len(), shots.len());
+        assert_eq!(
+            displayed_videos,
+            ["first", "last", "short"].map(str::to_string).into()
+        );
+    }
+
+    #[test]
+    fn a_leading_black_gap_plays_without_becoming_a_production_shot() {
+        let (_directory, mut app) = app_fixture();
+        let scene = app.p().shots[0].scene.clone();
+        app.pm().shots.insert(
+            0,
+            Shot {
+                id: "native-gap".into(),
+                scene,
+                title: "Black".into(),
+                duration: 0.375,
+                black_gap: true,
+                ..Default::default()
+            },
+        );
+        app.reset_selection();
+        app.sequence_scope.clear();
+        assert!(app.visible_shots().iter().all(|s| s.id != "native-gap"));
+        let cut = sequence::Timeline::new(&app.visible_cut(), &app.p().assets);
+        assert!(cut.clips[0].black_gap);
+        assert!(cut.clips[0].video.is_none());
+        assert_eq!(cut.clips[1].start_frame, 9);
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.sequencer(ui, 0.));
+        });
+        assert_eq!(app.playhead, 0.);
+        assert_eq!(app.sequence_editor.clip.as_deref(), Some("native-gap"));
+        assert_eq!(app.selected_shot.as_deref(), Some("first"));
+        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text() == "No media for this shot")));
+        assert_eq!(
+            app.sequence_selection().unwrap()["selected"]["black_gap"],
+            true
+        );
+        assert_eq!(
+            app.sequence_selection().unwrap()["selected"]["timeline_frames_half_open"],
+            json!([0, 9])
+        );
+    }
+
     fn clip_tools_frame(
         app: &mut App,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        let cut = sequence::Timeline::new(&app.visible_shots(), &app.p().assets);
+        let cut = sequence::Timeline::new(&app.visible_cut(), &app.p().assets);
         let scope = app.editor_scope();
         ctx.run(
             egui::RawInput {
@@ -1572,7 +1760,7 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        let cut = sequence::Timeline::new(&app.visible_shots(), &app.p().assets);
+        let cut = sequence::Timeline::new(&app.visible_cut(), &app.p().assets);
         let scope = app.editor_scope();
         ctx.run(
             egui::RawInput {
@@ -1612,7 +1800,7 @@ mod tests {
             fps_num: 24,
             fps_den: 1,
         });
-        let cut = sequence::Timeline::new(&app.visible_shots(), &app.p().assets);
+        let cut = sequence::Timeline::new(&app.visible_cut(), &app.p().assets);
         app.sequence_editor.dialogue = Some(Dialogue {
             project: app.p().id.clone(),
             shot: "first".into(),
@@ -1705,7 +1893,7 @@ mod tests {
             ..Default::default()
         });
         app.pm().shots[1].anchor_asset = Some("still".into());
-        let cut = sequence::Timeline::new(&app.visible_shots(), &app.p().assets);
+        let cut = sequence::Timeline::new(&app.visible_cut(), &app.p().assets);
         let ctx = egui::Context::default();
         let mut frame = |events| {
             ctx.run(

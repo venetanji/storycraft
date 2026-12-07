@@ -70,6 +70,25 @@ pub struct BoundaryResult {
 pub fn validate_project(project: &crate::model::Project) -> Result<()> {
     use crate::model::Kind;
     for shot in &project.shots {
+        for (asset_id, edit) in &shot.take_edits {
+            let asset = project
+                .assets
+                .iter()
+                .find(|a| &a.id == asset_id && a.kind == Kind::Video)
+                .ok_or_else(|| anyhow!("{} has a saved trim with a missing video", shot.title))?;
+            if &edit.asset_id != asset_id
+                || edit.in_frame >= edit.out_frame
+                || edit.fps_num == 0
+                || edit.fps_den == 0
+                || asset.video_info.as_ref().is_some_and(|i| {
+                    i.fps_num != edit.fps_num
+                        || i.fps_den != edit.fps_den
+                        || i.frames < edit.out_frame
+                })
+            {
+                bail!("{} has an invalid alternate-take trim", shot.title);
+            }
+        }
         if let Some(edit) = &shot.edit {
             let asset = project
                 .assets

@@ -42,6 +42,7 @@ enum Command {
 }
 pub struct PlaybackControl<'a> {
     pub segment: &'a str,
+    pub source_start: f64,
     pub position: f64,
     pub playing: bool,
     pub seek: bool,
@@ -86,12 +87,32 @@ impl Actions {
 pub struct ControlledPreview {
     pub snapshot: Snapshot,
     pub actions: Actions,
+    rect: egui::Rect,
 }
+/// Per-shot key: two cuts of the same file can start on different frames.
+#[derive(Clone, PartialEq)]
+pub struct TimelineSource {
+    pub segment: String,
+    pub path: PathBuf,
+    pub source_start: f64,
+}
+
+struct PreparedSource {
+    source: TimelineSource,
+    worker: Worker,
+    token: u64,
+}
+
 pub struct VideoPreview {
     worker: Option<Worker>,
     source: Option<PathBuf>,
     segment: Option<String>,
     pending_seek: Option<f64>,
+    source_start: f64,
+    prepared: Vec<PreparedSource>,
+    next_token: u64,
+    timeline_seen: Instant,
+    timeline_playing: Option<bool>,
     token: u64,
     texture: Option<TextureHandle>,
     sequence: u64,
@@ -107,6 +128,11 @@ impl Default for VideoPreview {
             source: None,
             segment: None,
             pending_seek: None,
+            source_start: 0.,
+            prepared: Vec::new(),
+            next_token: 0,
+            timeline_seen: Instant::now(),
+            timeline_playing: None,
             token: 0,
             texture: None,
             sequence: 0,
@@ -126,7 +152,18 @@ impl VideoPreview {
         .then_some(self.snapshot.position)
     }
     pub fn show(&mut self, ui: &mut egui::Ui, path: &str, max_size: Vec2) {
-        self.show_inner(ui, path, max_size, None, None);
+        self.prepared.clear();
+        self.show_inner(ui, path, max_size, None, None, false);
+    }
+
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
+        self.prepared.clear();
+        self.show_inner(ui, path, bounds, None, None, true).rect
+    }
+
+    pub fn dismiss_inline(&mut self) {
+        self.pause();
+        self.source = None;
     }
     #[allow(dead_code)] // Retained for callers that provide source transport directly.
     pub fn show_controlled(
@@ -136,7 +173,7 @@ impl VideoPreview {
         max_size: Vec2,
         control: PlaybackControl<'_>,
     ) -> Snapshot {
-        self.show_inner(ui, path, max_size, Some(control), None)
+        self.show_inner(ui, path, max_size, Some(control), None, false)
             .snapshot
     }
     pub fn show_timeline(
@@ -147,8 +184,48 @@ impl VideoPreview {
         control: PlaybackControl<'_>,
         transport: Transport,
     ) -> ControlledPreview {
-        self.show_inner(ui, path, max_size, Some(control), Some(transport))
+        self.show_inner(ui, path, max_size, Some(control), Some(transport), false)
     }
+    /// Keep two future cuts decoded at their trim-in, paused and silent. Retain
+    /// matching entries across frames; edits and scoping discard obsolete ones.
+    pub fn prepare_timeline(
+        &mut self,
+        ctx: &egui::Context,
+        upcoming: impl IntoIterator<Item = TimelineSource>,
+    ) {
+        self.timeline_seen = Instant::now();
+        let upcoming: Vec<_> = upcoming.into_iter().take(2).collect();
+        self.prepared.retain(|slot| upcoming.contains(&slot.source));
+        for source in upcoming {
+            if self.prepared.iter().any(|slot| slot.source == source) {
+                continue;
+            }
+            let worker = Worker::spawn(ctx.clone(), None);
+            let token = self.new_token();
+            if worker
+                .tx
+                .send(Command::LoadAt {
+                    path: source.path.clone(),
+                    token,
+                    position: source.source_start,
+                    playing: false,
+                })
+                .is_ok()
+            {
+                self.prepared.push(PreparedSource {
+                    source,
+                    worker,
+                    token,
+                });
+            }
+        }
+    }
+
+    fn new_token(&mut self) -> u64 {
+        self.next_token = self.next_token.max(self.token) + 1;
+        self.next_token
+    }
+
     pub fn show_transport_overlay(
         &mut self,
         ui: &mut egui::Ui,
@@ -164,12 +241,14 @@ impl VideoPreview {
                 error: None,
                 muted: self.snapshot.muted,
                 audio_available: self.worker.is_some(),
+                timeline: true,
             },
         );
         self.apply_mute(result.muted);
         result.actions
     }
     pub fn pause(&mut self) {
+        self.timeline_playing = None;
         if let Some(worker) = &self.worker {
             let _ = worker.tx.send(Command::Pause(true));
         }
@@ -181,6 +260,7 @@ impl VideoPreview {
         max_size: Vec2,
         control: Option<PlaybackControl<'_>>,
         transport: Option<Transport>,
+        inline: bool,
     ) -> ControlledPreview {
         self.last_shown = Instant::now();
         self.hidden_paused = false;
@@ -188,11 +268,28 @@ impl VideoPreview {
         if self.worker.is_none() {
             self.worker = Some(Worker::spawn(ui.ctx().clone(), None));
         }
-        let worker = self.worker.as_ref().unwrap();
+        let source_start = control.as_ref().map_or(0., |c| c.source_start);
+        let mut seek_already_routed = false;
         if self.source.as_ref() != Some(&path)
             || self.segment.as_deref() != control.as_ref().map(|c| c.segment)
+            || self.source_start != source_start
         {
-            self.token += 1;
+            let muted = self.snapshot.muted;
+            let prepared = control
+                .as_ref()
+                .and_then(|c| {
+                    self.prepared.iter().position(|slot| {
+                        slot.source.path == path
+                            && slot.source.segment == c.segment
+                            && slot.source.source_start == c.source_start
+                    })
+                })
+                .map(|index| self.prepared.swap_remove(index));
+            self.token = prepared
+                .as_ref()
+                .map_or_else(|| self.new_token(), |slot| slot.token);
+            self.source_start = source_start;
+            self.timeline_playing = None;
             self.source = Some(path.clone());
             self.segment = control.as_ref().map(|c| c.segment.to_string());
             self.pending_seek = None;
@@ -203,41 +300,81 @@ impl VideoPreview {
                 token: self.token,
                 paused: true,
                 loading: true,
+                muted,
                 ..Default::default()
             };
-            let load = if let Some(c) = &control {
-                Command::LoadAt {
-                    path,
-                    token: self.token,
-                    position: c.position,
-                    playing: c.playing,
+            if let (Some(slot), Some(c)) = (prepared, &control) {
+                if let Some(old) = &self.worker {
+                    let _ = old.tx.send(Command::Pause(true));
                 }
+                // Retain the ready frame: never submit LoadAt again at a clean
+                // boundary. For a click deeper into this clip, explicitly seek.
+                let _ = slot.worker.tx.send(Command::Mute(muted));
+                self.worker = Some(slot.worker);
+                if (c.position - source_start).abs() > 1e-6 {
+                    self.pending_seek = Some(c.position);
+                }
+                seek_already_routed = true;
             } else {
-                Command::Load(path, self.token)
-            };
-            if worker.tx.send(load).is_err() {
-                self.snapshot.loading = false;
-                self.snapshot.error =
-                    Some("The preview player stopped. Retry preview to reload it.".into());
+                let load = if let Some(c) = &control {
+                    seek_already_routed = true;
+                    self.timeline_playing = Some(false);
+                    Command::LoadAt {
+                        path,
+                        token: self.token,
+                        position: c.position,
+                        playing: false,
+                    }
+                } else {
+                    if inline {
+                        Command::LoadAt {
+                            path,
+                            token: self.token,
+                            position: 0.,
+                            playing: true,
+                        }
+                    } else {
+                        Command::Load(path, self.token)
+                    }
+                };
+                if self.worker.as_ref().unwrap().tx.send(load).is_err() {
+                    self.snapshot.loading = false;
+                    self.snapshot.error =
+                        Some("The preview player stopped. Retry preview to reload it.".into());
+                }
             }
         }
+        let worker = self.worker.as_ref().unwrap();
         if let Ok(snapshot) = worker.shared.try_lock() {
             if snapshot.token == self.token || snapshot.error.is_some() && snapshot.token == 0 {
                 self.snapshot = snapshot.clone();
             }
         }
         if let Some(c) = &control {
-            if c.seek {
+            if c.seek && !seek_already_routed {
                 self.pending_seek = Some(c.position);
             }
-            if !self.snapshot.loading && self.snapshot.error.is_none() {
+            if !self.snapshot.loading && !self.snapshot.seeking && self.snapshot.error.is_none() {
                 if let Some(position) = self.pending_seek.take() {
+                    if self.timeline_playing == Some(true) {
+                        let _ = worker.tx.send(Command::Pause(true));
+                        self.timeline_playing = Some(false);
+                    }
                     let _ = worker.tx.send(Command::Seek(position));
                     self.snapshot.seeking = true;
                 }
             }
-            if self.snapshot.loading || self.snapshot.paused == c.playing {
-                let _ = worker.tx.send(Command::Pause(!c.playing));
+            // A warmed clip is already at trim-in. Don't start its audio
+            // while a scrub seek is still outstanding or a first frame is absent.
+            let playing = c.playing
+                && self.pending_seek.is_none()
+                && !self.snapshot.loading
+                && !self.snapshot.seeking
+                && self.snapshot.frame.is_some()
+                && self.snapshot.error.is_none();
+            if self.timeline_playing != Some(playing) {
+                let _ = worker.tx.send(Command::Pause(!playing));
+                self.timeline_playing = Some(playing);
             }
         }
         if let Some(frame) = self
@@ -262,7 +399,22 @@ impl VideoPreview {
             max_size.x.min(ui.available_width()).max(1.),
             max_size.y.max(1.),
         );
-        let rect = if let Some(texture) = &self.texture {
+        let rect = if inline {
+            let (rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 4., Color32::BLACK);
+            if let Some(texture) = &self.texture {
+                let source = texture.size_vec2();
+                let scale = (bounds.x / source.x).min(bounds.y / source.y);
+                painter.image(
+                    texture.id(),
+                    egui::Rect::from_center_size(rect.center(), source * scale),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1., 1.)),
+                    Color32::WHITE,
+                );
+            }
+            rect
+        } else if let Some(texture) = &self.texture {
             let size = texture.size_vec2();
             let scale = (bounds.x / size.x).min(bounds.y / size.y);
             ui.add(
@@ -290,6 +442,7 @@ impl VideoPreview {
                 error: self.snapshot.error.as_deref(),
                 muted: self.snapshot.muted,
                 audio_available: true,
+                timeline: transport.is_some(),
             },
         );
         self.apply_mute(result.muted);
@@ -305,6 +458,7 @@ impl VideoPreview {
         ControlledPreview {
             snapshot: self.snapshot.clone(),
             actions,
+            rect,
         }
     }
     fn apply_mute(&mut self, muted: Option<bool>) {
@@ -333,10 +487,14 @@ impl VideoPreview {
         Actions::default()
     }
     pub fn finish_frame(&mut self) {
+        if self.timeline_seen.elapsed() > Duration::from_millis(250) {
+            self.prepared.clear();
+        }
         if !self.hidden_paused && self.last_shown.elapsed() > Duration::from_millis(250) {
             if let Some(worker) = &self.worker {
                 let _ = worker.tx.send(Command::Pause(true));
             }
+            self.timeline_playing = None;
             self.hidden_paused = true;
         }
     }
@@ -429,7 +587,7 @@ fn run(
     let mut loaded = false;
     let mut initial_transport = None;
     let mut sequence = 0;
-    let mut loading_since = Instant::now();
+    let mut buffering_since = Instant::now();
     loop {
         let mut changed = false;
         loop {
@@ -457,7 +615,7 @@ fn run(
                     };
                     loaded = false;
                     changed = true;
-                    loading_since = Instant::now();
+                    buffering_since = Instant::now();
                     command(&mpv, &["set", "pause", "yes"])?;
                     if !path.is_file() {
                         command(&mpv, &["stop"])?;
@@ -486,6 +644,7 @@ fn run(
                         ],
                     )?;
                     state.seeking = true;
+                    buffering_since = Instant::now();
                     changed = true;
                 }
                 Ok(Command::Seek(_)) => {}
@@ -568,8 +727,15 @@ fn run(
             });
             changed = true;
         }
-        if state.loading && loading_since.elapsed() > Duration::from_secs(8) {
+        if state.token != 0
+            && state.error.is_none()
+            && (state.loading || state.seeking || state.frame.is_none())
+            && buffering_since.elapsed() > Duration::from_secs(8)
+        {
+            let _ = command(&mpv, &["stop"]);
+            loaded = false;
             state.loading = false;
+            state.seeking = false;
             state.error =
                 Some("Video preview did not become ready. Select the clip again to retry.".into());
             changed = true;
@@ -780,6 +946,165 @@ mod tests {
     }
 
     #[test]
+    fn library_preview_requests_autoplay_once_and_dismiss_pauses_it() {
+        let (mut preview, commands) = ready_preview();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    preview.show_inline(ui, "library-clip.mp4", Vec2::new(320., 180.));
+                });
+            });
+        }
+        let cmd = commands.try_recv().unwrap();
+        assert!(
+            matches!(cmd, Command::LoadAt { path, position: 0., playing: true, .. }
+            if path == PathBuf::from("library-clip.mp4"))
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "card repaint must not restart playback"
+        );
+        preview.dismiss_inline();
+        assert!(matches!(commands.try_recv().unwrap(), Command::Pause(true)));
+    }
+
+    #[test]
+    fn inline_preview_decodes_and_advances_video_within_fixed_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portrait.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:size=72x128:rate=24",
+                "-t",
+                "1.2",
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let path = path.to_str().unwrap();
+        let mut preview = VideoPreview::default();
+        let ctx = egui::Context::default();
+        let started = Instant::now();
+        loop {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = preview.show_inline(ui, path, Vec2::new(320., 180.));
+                    assert!(
+                        (rect.height() - 180.).abs() < 1.,
+                        "portrait playback changed the card height"
+                    );
+                });
+            });
+            if preview
+                .position_for(path)
+                .is_some_and(|position| position > 0.12)
+            {
+                break;
+            }
+            assert!(
+                preview.snapshot.error.is_none(),
+                "{:?}",
+                preview.snapshot.error
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(6),
+                "video did not advance"
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        preview.dismiss_inline();
+        assert!(preview.source.is_none());
+    }
+
+    #[test]
+    fn prepared_cuts_reuse_the_decoded_frame_and_only_seek_on_a_midclip_jump() {
+        let (mut preview, original) = ready_preview();
+        for (index, (segment, start, offset)) in [
+            ("second", 0.5, 0.),
+            ("third", 1.25, 0.),
+            ("fourth", 0.75, 0.25),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let token = index as u64 + 2;
+            let (tx, queued) = mpsc::channel();
+            preview.prepared.push(PreparedSource {
+                source: TimelineSource {
+                    segment: segment.into(),
+                    path: "fixture.mp4".into(),
+                    source_start: start,
+                },
+                worker: Worker {
+                    tx,
+                    shared: Arc::new(Mutex::new(Snapshot {
+                        token,
+                        position: start,
+                        paused: true,
+                        ..preview.snapshot.clone()
+                    })),
+                },
+                token,
+            });
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let state = preview
+                        .show_timeline(
+                            ui,
+                            "fixture.mp4",
+                            Vec2::new(320., 180.),
+                            PlaybackControl {
+                                segment,
+                                source_start: start,
+                                position: start + offset,
+                                playing: true,
+                                seek: offset > 0.,
+                            },
+                            Transport {
+                                position: 0.,
+                                duration: 2.,
+                                playing: true,
+                            },
+                        )
+                        .snapshot;
+                    assert_eq!(state.token, token);
+                    assert!(state.frame.is_some() && !state.loading);
+                    assert_eq!(state.seeking, offset > 0.);
+                });
+            });
+            assert!(matches!(queued.try_recv().unwrap(), Command::Mute(_)));
+            if offset > 0. {
+                assert!(
+                    matches!(queued.try_recv().unwrap(), Command::Seek(t) if t == start + offset)
+                );
+                assert!(matches!(queued.try_recv().unwrap(), Command::Pause(true)));
+            } else {
+                assert!(matches!(queued.try_recv().unwrap(), Command::Pause(false)));
+            }
+            assert!(
+                queued.try_recv().is_err(),
+                "warm hand-off must not queue a second load"
+            );
+        }
+        assert!(matches!(original.try_recv().unwrap(), Command::Pause(true)));
+    }
+
+    #[test]
     fn transport_consumes_only_the_displayed_image_height() {
         for size in [Vec2::new(640., 360.), Vec2::new(320., 180.)] {
             let (mut preview, _commands) = ready_preview();
@@ -853,6 +1178,7 @@ mod tests {
             let (mut preview, commands) = ready_preview();
             if timeline {
                 preview.segment = Some("scene".into());
+                preview.timeline_playing = Some(false);
             }
             let ctx = egui::Context::default();
             let mut frame = |events| {
@@ -877,6 +1203,7 @@ mod tests {
                                         Vec2::new(320., 180.),
                                         PlaybackControl {
                                             segment: "scene",
+                                            source_start: 0.,
                                             position: 4.,
                                             playing: false,
                                             seek: false,

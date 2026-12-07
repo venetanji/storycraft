@@ -850,6 +850,7 @@ mod tests {
         assert_eq!(input.references[0].asset_id, "face");
     }
 
+    #[cfg(unix)]
     #[test]
     fn freeze_rejects_asset_symlink_escape_without_changing_the_snapshot() {
         use std::os::unix::fs::symlink;

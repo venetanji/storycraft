@@ -390,7 +390,7 @@ impl App {
             } else {
                 ui.label(
                     RichText::new(if scope.is_some(){"Connect references and instructions to generators, then publish to the output."}else{"Connect concepts to shots. Double-click a concept to open its production graph."})
-                        .color(Color32::from_gray(165)),
+                        .color(interface::MUTED),
                 );
             }
         });
@@ -431,7 +431,7 @@ impl App {
         canvas_ui.set_clip_rect(rect);
         let ui = &mut canvas_ui;
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 12., Color32::from_rgb(16, 17, 18));
+        painter.rect_filled(rect, 12., interface::FIELD);
         let step = (30. * self.zoom).max(12.);
         let origin = rect.min + self.pan;
         let mut x = rect.min.x + self.pan.x.rem_euclid(step);
@@ -560,14 +560,14 @@ impl App {
                 }
             }
             let selected = self.selected.as_ref() == Some(&node.id);
-            painter.rect_filled(r, 12., Color32::from_rgb(29, 30, 32));
+            painter.rect_filled(r, 12., interface::CARD);
             painter.rect_stroke(
                 r,
                 12.,
                 Stroke::new(
                     if selected { 2.0_f32 } else { 1.0_f32 },
                     if selected {
-                        Color32::from_rgb(70, 155, 213)
+                        interface::BLUE
                     } else {
                         Color32::from_gray(57)
                     },
@@ -599,14 +599,14 @@ impl App {
                 egui::Align2::LEFT_TOP,
                 short_title,
                 egui::FontId::proportional(16. * self.zoom),
-                Color32::from_gray(235),
+                interface::TEXT,
             );
             hit.clone().on_hover_text(title);
             let content = Rect::from_min_size(
                 r.min + Vec2::new(16., 47.) * self.zoom,
                 Vec2::new(212., 78.) * self.zoom,
             );
-            painter.rect_filled(content, 7., Color32::from_gray(19));
+            painter.rect_filled(content, 7., interface::FIELD);
             let references = node.reference_asset_ids();
             let preview_ids = if let Some(shot) = shot {
                 shot.anchor_asset
@@ -852,7 +852,7 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 "Add a concept and a storyboard shot, then connect their ports.",
                 egui::FontId::proportional(14.),
-                Color32::from_gray(165),
+                interface::MUTED,
             );
         }
         painter.text(
@@ -860,7 +860,7 @@ impl App {
             egui::Align2::RIGHT_BOTTOM,
             format!("{}%", (self.zoom * 100.).round()),
             egui::FontId::proportional(12.),
-            Color32::from_gray(165),
+            interface::MUTED,
         );
     }
 }

@@ -1,11 +1,11 @@
 use super::*;
+use crate::platform::PrivateOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -167,7 +167,7 @@ impl BoundaryState {
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .mode(0o600)
+                .private_file()
                 .open(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;

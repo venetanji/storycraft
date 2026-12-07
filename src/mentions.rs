@@ -206,6 +206,8 @@ fn highlighted_prompt_editor(
     };
     egui::TextEdit::multiline(text)
         .id(editor_id)
+        .margin(crate::interface::PROMPT_INSET)
+        .min_size(Vec2::new(0., 155.))
         .desired_width(f32::INFINITY)
         .desired_rows(7)
         .hint_text("Describe the shot. Type @ to attach a concept image...")
@@ -481,20 +483,17 @@ impl App {
             .cloned()
             .collect();
         ui.add_space(8.);
-        ui.label(RichText::new(format!("Concepts / {}", concepts.len())).strong());
+        ui.strong(format!("Concepts · {}", concepts.len()));
         for concept in concepts {
             let resolved = self.p().selected_concept_variant(&concept.id, Some(&shot));
             let error = resolved.as_ref().err().cloned();
             let current = resolved.ok().flatten().cloned();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if let Some(image) = &current {
-                    ui.add(
-                        egui::Image::from_uri(format!("file://{}", image.path))
-                            .fit_to_exact_size(Vec2::new(44., 32.)),
-                    );
+                    interface::reference_preview(ui, &image.path, Vec2::new(84., 56.));
                 }
                 if ui
-                    .button(format!("@{}", concept_handle(&concept)))
+                    .link(format!("@{}", concept_handle(&concept)))
                     .on_hover_text("Open the graph that creates this concept")
                     .clicked()
                 {
@@ -572,9 +571,6 @@ impl App {
                 }
             }
         });
-        ui.label(
-            RichText::new("Type @ in the prompt to select a concept and image variant.").small(),
-        );
     }
 }
 
@@ -636,6 +632,7 @@ mod tests {
                 ..Default::default()
             });
             let app = App {
+                chat: Default::default(),
                 store: store::Store::open(std::path::Path::new(":memory:")).unwrap(),
                 w,
                 root: directory.path().into(),

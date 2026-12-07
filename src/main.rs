@@ -1,8 +1,12 @@
+mod platform;
+use platform::PrivateOptions;
+mod agent_responses;
 mod api;
 mod app_runtime;
 mod bfl;
 mod canvas;
 mod character_sheet;
+mod codex_chat;
 mod concept_import;
 mod concepts;
 mod continuity;
@@ -24,9 +28,12 @@ mod model;
 mod output;
 mod preview;
 mod project_io;
+mod regenerate;
 mod sequence;
 mod sequencer_ui;
+mod shot_chat;
 mod store;
+mod storyworld;
 mod studio_mcp;
 mod ui_channel;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
@@ -88,6 +95,7 @@ struct PreparedGeneration {
 struct App {
     store: store::Store,
     w: Workspace,
+    chat: shot_chat::Chat,
     root: PathBuf,
     page: Page,
     ui: interface::UiState,
@@ -160,10 +168,11 @@ impl App {
         egui_extras::install_image_loaders(ctx);
         interface::install_style(ctx);
         let (tx, rx) = ui_channel::channel(ctx);
+        let chat = shot_chat::Chat::load(&store);
         let selected_shot = w
             .projects
             .get(w.active)
-            .and_then(|p| p.shots.first())
+            .and_then(|p| p.shots.iter().find(|shot| !shot.black_gap))
             .map(|s| s.id.clone());
         let collection = w
             .projects
@@ -174,12 +183,17 @@ impl App {
         let model = w.backend.default_model(&Kind::Image).into();
         let control_generations = control_generation::GenerationState::load(&root);
         let control_boundaries = control_boundary::BoundaryState::load(&root);
+        let reduce_motion = store.reduced_motion().unwrap_or(false);
         let mut app = Self {
             store,
             w,
+            chat,
             root,
             page: Page::Storyboard,
-            ui: Default::default(),
+            ui: interface::UiState {
+                reduce_motion,
+                ..Default::default()
+            },
             design: Default::default(),
             preview: Default::default(),
             selected: None,
@@ -289,6 +303,12 @@ impl App {
             .collect()
     }
     fn visible_shots(&self) -> Vec<Shot> {
+        self.visible_cut()
+            .into_iter()
+            .filter(|shot| !shot.black_gap)
+            .collect()
+    }
+    fn visible_cut(&self) -> Vec<Shot> {
         let scenes = self.visible_scenes();
         self.p()
             .shots
@@ -344,6 +364,10 @@ impl App {
                 .into();
     }
     fn stage_shot_generation(&mut self, index: usize, kind: Kind) {
+        self.close_regen();
+        self.ui.composer = Some(regenerate::ComposerSnapshot::capture(self));
+        self.ui.story.panel = None;
+        self.ui.drawer_opened = None;
         let shot = self.p().shots[index].clone();
         let anchor = self
             .p()
@@ -385,7 +409,12 @@ impl App {
             }
         }
         self.page = Page::Storyboard;
-        self.review_generation();
+        self.show_inspector = Some(true);
+        self.ui.regen = self
+            .generation_shot
+            .clone()
+            .map(|s| (self.p().id.clone(), s));
+        self.notice.clear();
     }
     fn import_project(&mut self) {
         let active = self.p().id.clone();
@@ -409,13 +438,20 @@ impl App {
         }
     }
     fn reset_selection(&mut self) {
+        self.close_card_video();
+        self.close_regen();
         self.ui.shot_search.clear();
         self.design = Default::default();
         self.selected = None;
         self.selected_edge = None;
         self.link_from = None;
         self.selected_scene = None;
-        self.selected_shot = self.p().shots.first().map(|s| s.id.clone());
+        self.selected_shot = self
+            .p()
+            .shots
+            .iter()
+            .find(|s| !s.black_gap)
+            .map(|s| s.id.clone());
         self.collection = self
             .p()
             .scenes
@@ -658,6 +694,9 @@ impl App {
         }
     }
     fn submit_prepared(&mut self, prepared: PreparedGeneration) -> Result<String, String> {
+        if cfg!(windows) && prepared.backend == Backend::BflStudio {
+            return Err(platform::WINDOWS_STUDIO.into());
+        }
         if prepared.backend != self.w.backend
             || (prepared.backend == Backend::Easel && prepared.base != self.w.easel)
         {
@@ -869,6 +908,13 @@ impl App {
                             self.notice=prepared.inputs.library_bindings.iter().find(|binding|binding.status!="synced").and_then(|binding|binding.message.clone()).unwrap_or_else(||"BFL library sync is not confirmed. Resolve it before generating.".into());
                         }
                         Ok(prepared) if prepared.project==self.p().id && prepared.backend==self.w.backend && prepared.shot==self.generation_shot && prepared.node==self.generation_node && prepared.inputs.authored_prompt==self.prompt => {
+                            if self.ui.regen.is_some() && self.ui.submit_draft.as_deref()==Some(&token) {
+                                self.ui.submit_draft=None;
+                                if self.regen_matches() {
+                                    match self.submit_prepared(prepared) { Ok(_)=>self.close_regen(),Err(e)=>self.notice=e }
+                                } else {self.close_regen();}
+                                continue;
+                            }
                             self.prepared=Some(prepared);self.confirm=true;
                             self.notice="Reference images checked. Review the frozen request before submitting.".into();
                         }
@@ -1192,12 +1238,20 @@ impl App {
                 self.page = Page::Storyboard;
                 self.ui.storyboard_view = interface::StoryboardView::Generations;
                 self.ui.shot_media = interface::ShotMedia::Video;
-                self.ui.output_filter = interface::OutputFilter::Videos;
                 self.notice = "Video ready in the shot preview".into();
                 return;
             }
         }
-        match std::process::Command::new("xdg-open").arg(path).spawn() {
+        match std::process::Command::new(if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        })
+        .arg(path)
+        .spawn()
+        {
             Ok(_) => self.notice = "Opened generated output in your media viewer".into(),
             Err(e) => self.notice = format!("Could not open output: {e}"),
         }
@@ -1323,33 +1377,87 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.label("Project name");
-        ui.add(egui::TextEdit::singleline(&mut self.pm().name).desired_width(f32::INFINITY));
-        ui.label("Production notes");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.pm().notes)
-                .desired_rows(5)
-                .desired_width(f32::INFINITY),
-        );
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Import project JSON").clicked() {
-                self.import_project();
-            }
-            if ui.button("Export project JSON").clicked() {
-                self.export_project();
-            }
-        });
-        ui.separator();
-        let previous = self.w.backend;
-        ui.label("Generation backend");
-        egui::ComboBox::from_id_salt("backend")
-            .width(ui.available_width())
-            .selected_text(self.w.backend.label())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.w.backend, Backend::BflStudio, "BFL Studio MCP");
-                ui.selectable_value(&mut self.w.backend, Backend::Easel, "Easel");
+        use interface::{form_input, input_label, settings_section, INPUT_INSET};
+        settings_section(ui, "Project", "Name and project exchange", |ui| {
+            let label = input_label(ui, "Project name");
+            ui.add(form_input(&mut self.pm().name))
+                .labelled_by(label.id);
+            ui.add_space(5.);
+            let label = input_label(ui, "Production notes");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.pm().notes)
+                    .margin(INPUT_INSET)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(label.id);
+            ui.add_space(4.);
+            ui.add_enabled_ui(self.file_task.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Import project JSON").clicked() {
+                        self.import_project();
+                    }
+                    if ui.button("Export project JSON").clicked() {
+                        self.export_project();
+                    }
+                });
             });
+        });
+        settings_section(ui, "Generation", "Where generation runs", |ui| {
+            self.generation_settings(ui)
+        });
+        settings_section(ui, "Local data", "Workspace storage and display", |ui| {
+            if ui
+                .checkbox(&mut self.ui.reduce_motion, "Reduce motion")
+                .changed()
+            {
+                if self
+                    .store
+                    .set_reduced_motion(self.ui.reduce_motion)
+                    .is_err()
+                {
+                    self.notice = "Could not save the motion preference.".into();
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Local workspace");
+                if ui.button("Copy folder path").clicked() {
+                    ui.ctx().copy_text(self.root.display().to_string());
+                    self.notice = "Workspace folder path copied.".into();
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(self.root.display().to_string())
+                        .small()
+                        .weak(),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(24.);
+        if ui.button("Back to workspace").clicked() {
+            self.ui.settings_open = false;
+        }
+        ui.add_space(18.);
+    }
+
+    fn generation_settings(&mut self, ui: &mut egui::Ui) {
+        let previous = self.w.backend;
+        interface::input_label(ui, "Generation backend");
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 42.;
+            egui::ComboBox::from_id_salt("backend")
+                .width(ui.available_width())
+                .selected_text(self.w.backend.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.w.backend, Backend::BflStudio, "BFL Studio MCP");
+                    ui.selectable_value(&mut self.w.backend, Backend::Easel, "Easel");
+                });
+        });
+        if cfg!(windows) {
+            ui.small(platform::WINDOWS_STUDIO);
+        }
         if previous != self.w.backend {
             self.models.clear();
             self.model = self.w.backend.default_model(&self.kind).into();
@@ -1357,22 +1465,26 @@ impl App {
             self.anchor_asset_id = None;
         }
         if self.w.backend == Backend::BflStudio {
+            if ui.button("Studio sign-in for Agent").clicked() {
+                self.open_agent_settings();
+            }
             ui.label(
-                "Uses the agent's connected BFL Studio MCP. No browser session or copied cookies.",
+                "Generation uses the external Studio agent for reviewed requests. The in-app Studio connection reads the model catalog only.",
             );
             ui.label(
                 "Create anchor images and videos with FLUX 3.1; FLUX 3 Max also supports text-only video.",
             );
             ui.label("Generate queues a frozen request. A connected agent must process it; Storycraft does not start an unattended agent worker.");
         } else {
-            ui.label("Easel base URL");
-            ui.text_edit_singleline(&mut self.w.easel);
-            ui.label("Bearer token (memory only; optionally EASEL_API_KEY)");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.token)
-                    .password(true)
-                    .desired_width(420.),
-            );
+            ui.add_space(5.);
+            let label = interface::input_label(ui, "Easel server URL");
+            ui.add(interface::form_input(&mut self.w.easel))
+                .labelled_by(label.id);
+            ui.add_space(5.);
+            let label = interface::input_label(ui, "Bearer token · this session only");
+            ui.add(interface::form_input(&mut self.token).password(true))
+                .labelled_by(label.id);
+            ui.small("You can also set EASEL_API_KEY before launching Storycraft.");
         }
         if ui
             .button(if self.w.backend == Backend::BflStudio {
@@ -1385,55 +1497,77 @@ impl App {
             self.discover_models();
         }
         ui.label("Audio default: Suno. Audio generation is not connected yet.");
-        ui.label(format!("Local data: {}", self.root.display()));
-        ui.small("Each job keeps its backend, submission ID and source shot. Unknown submissions can be recovered without resending.");
+        ui.collapsing("About generation jobs", |ui| {
+            ui.small("Each job keeps its backend, submission ID and source shot. Unknown submissions can be recovered without resending.");
+        });
     }
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let animation_time = if self.ui.reduce_motion { 0. } else { 0.15 };
+        if ctx.style().animation_time != animation_time {
+            ctx.style_mut(|style| style.animation_time = animation_time);
+        }
+        self.chat.update(&self.store);
+        if self.ui.regen.is_some() && !self.regen_matches() {
+            self.close_regen();
+        }
+        if self
+            .ui
+            .story
+            .panel
+            .as_ref()
+            .is_some_and(|panel| !panel.matches(self))
+        {
+            self.ui.story.panel = None;
+            self.show_inspector = Some(false);
+        }
         self.events();
         self.poll();
         self.control_tick();
         let dt = self.last_frame.elapsed().as_secs_f64();
         self.last_frame = Instant::now();
         self.header(ctx);
+        self.close_hidden_card_video(ctx.screen_rect().width() < 900.);
         if !matches!(self.page, Page::Sequencer) {
             self.play = false;
         }
-        if matches!(self.page, Page::Generate | Page::Storyboard)
-            || (self.page == Page::Canvas
-                && self.design.view != design_library::DesignView::Library)
-        {
+        if self.ui.regen.is_some() && !self.regen_matches() {
+            self.close_regen();
+        }
+        if !self.ui.settings_open && self.has_inspector() {
             self.inspector(ctx);
         }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(16, 16, 16))
-                    .inner_margin(egui::Margin::same(20)),
-            )
-            .show(ctx, |ui| {
-                if self.ui.settings_open {
-                    ui.disable();
-                }
-                if ctx.screen_rect().width() < 900.
-                    && self.show_inspector == Some(true)
-                    && matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard)
-                {
-                    return;
-                }
-                match self.page {
-                    Page::Canvas => self.canvas(ui),
-                    Page::Generate => self.library(ui, true),
-                    Page::Library => self.library(ui, false),
-                    Page::Storyboard => self.storyboard(ui),
-                    Page::Sequencer => self.sequencer(ui, dt),
-                    Page::Settings => {
-                        egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+        if !self.ui.settings_open {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(interface::BACKGROUND)
+                        .inner_margin(egui::Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    if self.ui.settings_open {
+                        ui.disable();
                     }
-                    Page::Prompts => self.prompt_library(ui),
-                }
-            });
+                    if ctx.screen_rect().width() < 900.
+                        && self.show_inspector == Some(true)
+                        && self.has_inspector()
+                    {
+                        return;
+                    }
+                    match self.page {
+                        Page::Canvas => self.canvas(ui),
+                        Page::Generate => self.library(ui, true),
+                        Page::Library => self.library(ui, false),
+                        Page::Storyboard => self.storyboard(ui),
+                        Page::Sequencer => self.sequencer(ui, dt),
+                        Page::Settings => {
+                            egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+                        }
+                        Page::Prompts => self.prompt_library(ui),
+                    }
+                });
+        }
         self.generation_review(ctx);
         self.settings_drawer(ctx);
         if self.last_save.elapsed() > Duration::from_secs(1) {
@@ -1447,6 +1581,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(if self.play { 30 } else { 250 }));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.chat.flush(&self.store);
         self.save();
     }
 }
@@ -1491,13 +1626,12 @@ fn main() -> anyhow::Result<()> {
         }
     }
     std::fs::create_dir_all(root.join("assets"))?;
-    use std::os::unix::fs::OpenOptionsExt;
     let document_owner = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
+        .private_file()
         .open(root.join("workspace-owner.lock"))?;
     document_owner.try_lock().map_err(|_|anyhow::anyhow!("This Storycraft workspace already has a document owner. Connect through its MCP socket."))?;
     let store = store::Store::open(&root.join("workspace.sqlite"))?;
@@ -1508,6 +1642,7 @@ fn main() -> anyhow::Result<()> {
     w.active = w.active.min(w.projects.len() - 1);
     for p in &mut w.projects {
         p.normalize_scenes();
+        p.normalize_black_gaps();
         p.normalize_shot_outputs();
         if p.sessions.is_empty() {
             p.sessions.push("Session 1".into());
@@ -1564,7 +1699,7 @@ fn main() -> anyhow::Result<()> {
                 "storycraft"
             })
             .with_inner_size([1440., 900.])
-            .with_min_inner_size([1000., 650.]),
+            .with_min_inner_size([640., 480.]),
         ..Default::default()
     };
     eframe::run_native(
