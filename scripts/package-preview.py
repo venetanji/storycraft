@@ -18,7 +18,8 @@ with tempfile.TemporaryDirectory() as tmp:
     root = work / "stage" / "Storycraft"
     root.mkdir(parents=True)
     shutil.copy2(source / "target" / target / "release" / name, root / name)
-    for src in ("scripts/storycraft-export.py", "vendor/creative-skills/storyboard/lib/assemble.py","vendor/creative-skills/LICENSE","vendor/creative-skills/PIN.json"):
+    for src in ("scripts/storycraft-mcp.mjs", "scripts/runtime-paths.mjs", "scripts/canvas-plan.mjs",
+                "package.json", "package-lock.json", "scripts/storycraft-export.py", "vendor/creative-skills/storyboard/lib/assemble.py","vendor/creative-skills/LICENSE","vendor/creative-skills/PIN.json"):
         dst = root / "resources" / src
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / src, dst)

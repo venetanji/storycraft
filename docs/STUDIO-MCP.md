@@ -211,3 +211,17 @@ import behavior. It does not authorize provider generation, prove paid model
 acceptance or rendered quality, or resume Thor's frozen production. Any later
 generation requires the user's authorization and a connected agent handling the
 visible pending queue.
+
+### Native character sheets on a Studio canvas
+
+Call `storycraft_canvas_plan` with the native project ID, the destination canvas ID
+and verified Library bindings. Set `bindings.characterSheets[conceptId]` to the
+desired preset, such as `video-pack` or `expressions`. The approved portrait
+feeds a native sheet card. A new reference-mode video using that character
+variant receives the sheet's mention. Previously selected takes retain their
+recorded inputs. Scene cut notes identify local-only title graphics and gaps.
+
+Preview the returned edits with Studio MCP at the current canvas revision, then
+save that preview. Quote the sheet and the intended video before running either.
+Select a sheet output before generating the dependent video. A downstream quote
+also includes connected finishing tools such as upscale.

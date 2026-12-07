@@ -1366,6 +1366,7 @@ mod tests {
         let started = previous;
         let mut visited = std::collections::BTreeSet::new();
         let mut displayed_videos = std::collections::BTreeSet::new();
+        let locators = scene_locator::cues(app.p(), &cut);
         app.play = true;
         while app.play {
             let (clip, _) = cut.at(app.playhead).unwrap();
@@ -1374,7 +1375,7 @@ mod tests {
             let dt = now.duration_since(previous).as_secs_f64();
             previous = now;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| app.sequence_viewer(ui, dt, &cut));
+                egui::CentralPanel::default().show(ctx, |ui| app.sequence_viewer(ui, dt, &cut, &locators));
             });
             if clip
                 .video

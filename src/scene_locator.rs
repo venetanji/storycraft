@@ -39,7 +39,7 @@ pub fn cues(project: &Project, cut: &Timeline) -> Vec<Option<Cue>> {
     let mut previous = None;
     let mut entry_frame = 0;
     cut.clips.iter().map(|clip| {
-        if clip.frames == 0 { return None; }
+        if clip.frames == 0 || clip.black_gap { return None; }
         let scene = shots.get(clip.shot_id.as_str()).copied();
         if scene != previous {
             entry_frame = clip.start_frame;

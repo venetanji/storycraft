@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import net from 'node:net';
+import { canvasPlan } from './canvas-plan.mjs';
 import {dataRoot,mcpSdkDirectory} from './runtime-paths.mjs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -12,6 +13,10 @@ const MAX_RESPONSE = 16 * 1024 * 1024;
 export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
 
 export function command(method, params = {}, socketPath = defaultSocket()) {
+  if (method === 'canvas.plan') {
+    return command('projects.get', {project_id:params.project_id}, socketPath)
+      .then(({project}) => canvasPlan(project, params.canvas_id, params.bindings));
+  }
   return new Promise((resolveCall, rejectCall) => {
     const id = randomUUID();
     let request;
@@ -58,6 +63,7 @@ const schema = (properties = {}, required = []) => ({ type: 'object', properties
 const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
+  ['canvas.plan', 'Build Studio canvas edits from native scene groups, shots and their selected references. Supply verified Library asset bindings for local media. Preview the edits with BFL Studio MCP before saving. This tool never writes to Studio or runs generation.', { ...project, canvas_id: {type:'string',format:'uuid'}, bindings:{type:'object',additionalProperties:true} }, ['project_id','canvas_id']],
   ['ping', 'Inspect the live Storycraft control connection.', {}, []],
   ['workspace.get', 'Read the live workspace document. Runtime bearer tokens are not document fields.', {}, []],
   ['provider.status', 'Read the selected backend and agent-owned Studio MCP routing. This does not claim that the external MCP client is authenticated.', {}, []],
@@ -95,7 +101,7 @@ const definitions = [
   ['generation.mcp_receipt', 'Record a Studio MCP acceptance or recovered result for the existing frozen operation. Retains IDs and provenance; never submits generation. Missing request_id is allowed only for unknown acceptance.', {...mutation,preparation_id:text,provider_operation_id:text,request_id:{type:['string','null']},state:{enum:['queued','running','completed','ready','failed','submission_unknown','cancelled']},output_ids:strings}, ['operation_id','project_id','preparation_id','provider_operation_id','state','output_ids']],
   ['generation.mcp_import', 'Verify and copy a locally downloaded Studio result in the background, then attach it through the native owner. Requires a completed receipt, matching output ID, SHA and bytes; no remote URL or browser.', {...mutation,preparation_id:text,remote_asset_id:text,path:text,sha256:{type:'string',pattern:'^[0-9a-f]{64}$'},bytes:{type:'integer',minimum:1,maximum:536870912}}, ['operation_id','project_id','preparation_id','remote_asset_id','path','sha256','bytes']],
   ['generation.mcp_import_status', 'Read the durable status of an MCP result import. Replaying its same operation never duplicates an asset or selects the take again.', {operation_id:operation}, ['operation_id']],
-  ['generation.prepare', 'Freeze local selected images and one reviewed generation without provider calls. Timed keyframes require a supported keyframe model. Saved Character Sheet options remain inspectable, but the Studio MCP does not advertise that tool.', { ...mutation, shot_id: text, node_id: text, kind: { enum: ['Image', 'Video'] },source_asset_id:text,character_sheet:characterSheet, prompt: text, model: text, resolution: text, aspect_ratio: text, seconds: { type: 'integer', minimum: 1 }, timed_keyframes: { type: 'array', maxItems: 9, items: schema({seconds:{type:'number',exclusiveMinimum:0,maximum:20},asset_id:text},['seconds','asset_id']) } }, ['operation_id', 'project_id', 'kind']],
+  ['generation.prepare', 'Freeze local selected images and one reviewed generation without provider calls. Timed keyframes require a supported keyframe model. For native Studio character sheets use the canvas planner and Studio canvas quote.', { ...mutation, shot_id: text, node_id: text, kind: { enum: ['Image', 'Video'] },source_asset_id:text,character_sheet:characterSheet, prompt: text, model: text, resolution: text, aspect_ratio: text, seconds: { type: 'integer', minimum: 1 }, timed_keyframes: { type: 'array', maxItems: 9, items: schema({seconds:{type:'number',exclusiveMinimum:0,maximum:20},asset_id:text},['seconds','asset_id']) } }, ['operation_id', 'project_id', 'kind']],
   ['generation.status', 'Inspect a preparation, frozen request or submitted job.', { preparation_id: text }, ['preparation_id']],
   ['generation.recover', 'Read an existing submission or retry its completed-output download. Never sends a generation POST.', { preparation_id: text }, ['preparation_id']],
   ['generation.discard', 'Release a local pending or ready preparation without submitting it.', { preparation_id: text }, ['preparation_id']],
@@ -121,7 +127,7 @@ export async function startMcp(socketPath = defaultSocket()) {
   const sdk = mcpSdkDirectory();
   const load = relative => import(pathToFileURL(join(sdk, relative)).href);
   const [{ Server }, { StdioServerTransport }, { ListToolsRequestSchema, CallToolRequestSchema }] = await Promise.all([load('server/index.js'), load('server/stdio.js'), load('types.js')]);
-  const server = new Server({ name: 'storycraft', version: '0.0.1-rc1' }, { capabilities: { tools: {} } });
+  const server = new Server({ name: 'storycraft', version: '0.0.1-rc2' }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, async request => {
     try {
