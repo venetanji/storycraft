@@ -1007,27 +1007,6 @@ impl App {
                                 } else {self.show_outline = Some(!outline);}
                             }
                         }
-                        if page != Page::Settings {
-                            let labeled = width >= 760.;
-                            if ui
-                                .add_enabled_ui(self.file_task.is_none(), |ui| {
-                                    action_row(
-                                        ui,
-                                        Vec2::new(if labeled { 118. } else { 32. }, 32.),
-                                        Icon::Import,
-                                        "Import media",
-                                        labeled.then_some("Import media"),
-                                        false,
-                                        true,
-                                    )
-                                })
-                                .inner
-                                .on_disabled_hover_text("Finish the current file action first.")
-                                .clicked()
-                            {
-                                self.import();
-                            }
-                        }
                     });
                 });
             });
@@ -2543,14 +2522,35 @@ impl App {
 
     pub(super) fn library(&mut self, ui: &mut egui::Ui, session_only: bool) {
         ui.add_space(12.);
-        ui.heading(if session_only {
-            self.p()
-                .sessions
-                .get(self.session)
-                .map(String::as_str)
-                .unwrap_or("Session outputs")
-        } else {
-            "Library"
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(if session_only {
+                self.p()
+                    .sessions
+                    .get(self.session)
+                    .map(String::as_str)
+                    .unwrap_or("Session outputs")
+            } else {
+                "Library"
+            });
+            if !session_only
+                && ui
+                    .add_enabled_ui(self.file_task.is_none(), |ui| {
+                        action_row(
+                            ui,
+                            Vec2::new(118., 32.),
+                            Icon::Import,
+                            "Import media",
+                            Some("Import media"),
+                            false,
+                            true,
+                        )
+                    })
+                    .inner
+                    .on_disabled_hover_text("Finish the current file action first.")
+                    .clicked()
+            {
+                self.import();
+            }
         });
         ui.add_space(12.);
         let session = self
@@ -2639,18 +2639,12 @@ impl App {
                             "No matching assets"
                         },
                         if session_only {
-                            "Use the generator to create an asset, or import a reference."
+                            "Use the generator to create an asset, or import a reference in Library."
                         } else {
                             "Import references and finished media to build your film."
                         },
                         Icon::Image,
                     );
-                    ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 150.).max(0.) / 2.);
-                        if primary(ui, "Import media").clicked() {
-                            self.import();
-                        }
-                    });
                 } else {
                     let columns =
                         ((ui.available_width() + 16.) / 270.).floor().clamp(1., 3.) as usize;
