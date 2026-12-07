@@ -95,11 +95,15 @@ export async function loadFile(path) {
     nodes:finalRecords('put_card','card'),coverage:data.coverage,bindings});
 }
 
-export async function loadStudio(call, id, cached) {
+export async function loadStudio(call, id, cached, outline) {
   const read = args => call('read_canvas',{projectId:id,...args});
-  const first = await read({});
-  if (!Array.isArray(first.nodes) || !Array.isArray(first.scenes) || !Number.isInteger(first.revision)) {
+  const first = outline ?? await read({});
+  if ((first.projectId && first.projectId!==id) || !Array.isArray(first.nodes) || !Array.isArray(first.scenes) || !Number.isInteger(first.revision)) {
     throw Error('Studio returned an incomplete canvas outline.');
+  }
+  if (cached?.id===id && cached.revision===first.revision
+      && cached.cards.length===first.nodes.length && cached.groups.length===first.scenes.length) {
+    return cached;
   }
   function checked(page) {
     if (page.revision != null && page.revision !== first.revision) throw Error('Canvas revision changed during the read. Reload the canvas.');

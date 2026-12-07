@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {workflowCommand,mergeBoardEdits} from './studio-workflow.mjs';
 
 function fixture({count=2,loseReply=false,cacheFails=false,failRead=false}={}) {
@@ -23,7 +27,7 @@ function fixture({count=2,loseReply=false,cacheFails=false,failRead=false}={}) {
     assert.equal(name,'canvas.import_board');if(cacheFails)throw Error('cache unavailable');
     project.board_library.boards[0]=structuredClone(args.board);return {imported:true};
   }
-  async function studio(name,args) {
+  async function studio(name,args,options) {
     calls.push({name,args:structuredClone(args)});
     assert.ok(!['generate','run_canvas'].includes(name),'authoring cannot buy a generation');
     if(name==='read_canvas') {
@@ -33,7 +37,10 @@ function fixture({count=2,loseReply=false,cacheFails=false,failRead=false}={}) {
       return {projectId:'b',revision,node:structuredClone(cards.find(c=>c.id===args.nodeId))};
     }
     if(name==='get_canvas_run')return structuredClone(runs.get(args.runId??'run'));
-    if(name==='get_asset')return {structuredContent:{id:args.assetId,state:'ready',kind:args.assetId==='exact-mp3'?'audio':'image'},content:[{type:'image',mimeType:'image/png',data:'c3ludGhldGlj'}]};
+    if(name==='get_asset') {
+      const asset={id:args.assetId,state:'ready',kind:args.assetId==='exact-mp3'?'audio':'image'};
+      return options?.raw ? {structuredContent:asset,content:[{type:'image',mimeType:'image/png',data:'c3ludGhldGlj'}]} : asset;
+    }
     if(name==='preview_canvas_edits')return {projectId:'b',baseNumber:revision,proposalHash:'exact-proposal',added:[],changed:args.edits.map(e=>e.card?.id??e.id),removed:[]};
     assert.equal(name,'update_canvas');assert.equal(args.baseNumber,revision);assert.equal(args.proposalHash,'exact-proposal');
     for(const e of args.edits)if(e.type==='put_card') {
@@ -41,7 +48,7 @@ function fixture({count=2,loseReply=false,cacheFails=false,failRead=false}={}) {
     } else if(e.type==='select')cards.find(c=>c.id===e.id).selections={video:e.selection};
     revision++;if(loseReply)throw Error('accepted edit, lost response');return {projectId:'b',revision};
   }
-  const deps={local,withStudio:async(work,allowed)=>{opens++;return work((name,args)=>{assert.ok(allowed.includes(name));return studio(name,args);});}};
+  const deps={local,withStudio:async(work,allowed)=>{opens++;return work((name,args,options)=>{assert.ok(allowed.includes(name));return studio(name,args,options);});}};
   const invoke=(method,p={})=>workflowCommand(method,{project_id:'p',canvas_id:'b',...p},deps);
   const edits=()=>[{type:'put_card',card:{...structuredClone(cards.find(c=>c.id==='v0')),prompt:'@klaus waits. Dialogue from @dialogue.',camera:'Wide track.'}}];
   return {project,board,cards,videos,runs,calls,localCalls,deps,invoke,edits,get opens(){return opens;},get peak(){return peak;},set revision(n){revision=n;}};
@@ -125,7 +132,28 @@ test('scene moves preserve relative positions, native media links and selection 
   assert.equal(f.board.revision,1);assert.deepEqual(f.board.groups[0].xy,[100,200]);
 });
 test('a full sync overlaps reads but stops starting network calls after an outage',async()=>{
-  const f=fixture({count:8});await f.invoke('canvas.sync',{operation_id:'sync'});assert.equal(f.opens,1);assert.equal(f.peak,4);
-  const down=fixture({count:8,failRead:true});await assert.rejects(down.invoke('canvas.sync',{operation_id:'sync'}),/read unavailable/);
+  const f=fixture({count:8});f.revision=2;await f.invoke('canvas.sync',{operation_id:'sync'});assert.equal(f.opens,1);assert.equal(f.peak,4);
+  const down=fixture({count:8,failRead:true});down.revision=2;await assert.rejects(down.invoke('canvas.sync',{operation_id:'sync'}),/read unavailable/);
   assert.ok(down.calls.filter(c=>c.name==='read_canvas'&&c.args.nodeId).length<=4);assert.equal(down.localCalls.filter(c=>c.name==='canvas.import_board').length,0);
+});
+test('an unchanged canvas needs only one outline read',async()=>{
+  const f=fixture();await f.invoke('canvas.sync',{operation_id:'fast-sync'});
+  assert.deepEqual(f.calls,[{name:'read_canvas',args:{projectId:'b'}}]);
+});
+test('an agent-created concept adds its current image once without editing takes or prompts',async t=>{
+  const f=fixture();const original=structuredClone(f.project.board_library.boards[0].cards);
+  const dir=await mkdtemp(join(tmpdir(),'studio-reference-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const path=join(dir,'image.png'),image='exact frozen image';await writeFile(path,image);
+  f.project.assets=[{id:'local',path,kind:'Image',sha256:createHash('sha256').update(image).digest('hex'),remote_asset_id:randomUUID()}];
+  f.project.nodes.push({id:'cog',title:'Merchant cog with full crew',concept_kind:'Prop',reference_name:'cog_full_crew',asset:'local'});
+  const args={concept_id:'cog',operation_id:randomUUID(),expected_revision:1};
+  const added=await f.invoke('canvas.add_concept_reference',args);
+  assert.equal(added.cached,true);assert.equal(added.alias,'cog_full_crew');assert.equal(added.revision,2);
+  const cached=f.project.board_library.boards[0].cards;
+  assert.deepEqual(cached.slice(0,-1),original);
+  assert.equal(cached.at(-1).selected_asset,f.project.assets[0].remote_asset_id);
+  assert.equal(cached.at(-1).local_asset,'local');assert.equal(cached.at(-1).local_concept,'cog');
+  assert.equal((await f.invoke('canvas.add_concept_reference',{...args,expected_revision:2})).reference_id,added.reference_id);
+  assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);
+  assert.equal(f.calls.filter(c=>c.name==='read_canvas'&&c.args.nodeId).length,0);
 });

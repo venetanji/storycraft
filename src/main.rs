@@ -467,7 +467,7 @@ impl App {
                 draft.restore(self);
             }
         }
-        self.ui.shot_dock = Some(interface::ShotDockTab::Regenerate);
+        self.open_production_details();
         self.ui.shot_media = if kind == Kind::Image { interface::ShotMedia::Image } else { interface::ShotMedia::Video };
         self.notice.clear();
     }
@@ -496,7 +496,8 @@ impl App {
         self.close_card_video();
         self.close_regen();
         self.ui.shot_search.clear();
-        self.ui.shot_dock = None;
+        self.ui.library_selection = None;
+        self.ui.agent_thread = None;
         self.ui.scene_audio = None;
         self.design = Default::default();
         self.selected = None;
@@ -1758,7 +1759,6 @@ impl eframe::App for App {
             .is_some_and(|panel| !panel.matches(self))
         {
             self.ui.story.panel = None;
-            self.show_inspector = Some(false);
         }
         self.events();
         self.poll();
@@ -1773,7 +1773,7 @@ impl eframe::App for App {
         if self.ui.regen.is_some() && !self.regen_matches() {
             self.park_regen();
         }
-        if !self.ui.settings_open && self.has_inspector() {
+        if !self.ui.settings_open {
             self.inspector(ctx);
         }
         if !self.ui.settings_open {
@@ -1787,14 +1787,6 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     if self.ui.settings_open {
                         ui.disable();
-                    }
-                    if self.page != Page::Storyboard
-                        && ctx.screen_rect().width() < 900.
-                        && !self.split_inspector(ctx.screen_rect().width())
-                        && self.show_inspector == Some(true)
-                        && self.has_inspector()
-                    {
-                        return;
                     }
                     match self.page {
                         Page::Canvas => self.canvas(ui),

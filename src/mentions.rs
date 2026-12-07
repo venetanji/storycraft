@@ -171,7 +171,7 @@ pub(super) fn image_prompt(prompt: &str, names: &[&str]) -> String {
     rewritten
 }
 
-fn insert_mention(text: &mut String, range: Range<usize>, name: &str) -> usize {
+pub(super) fn insert_mention(text: &mut String, range: Range<usize>, name: &str) -> usize {
     let suffix = &text[range.end..];
     let replacement = if suffix.starts_with(char::is_whitespace) {
         format!("@{name}")
@@ -348,12 +348,18 @@ fn suggestion_area(
     (area, frame, inner_width, list_height)
 }
 
+pub(super) enum CanvasPromptReference {
+    Card(String),
+    Concept { id: String, range: Range<usize> },
+}
+
 pub(super) fn canvas_prompt_editor(
     ui: &mut egui::Ui,
     text: &mut String,
     editor_id: egui::Id,
     choices: &[(String, String, String)],
-) -> Option<String> {
+    concepts: &[(String, String, String)],
+) -> Option<CanvasPromptReference> {
     let popup_id = editor_id.with("canvas_mentions");
     let previous = ui.data_mut(|d| d.get_temp::<Suggestions>(popup_id));
     let focused = ui.memory(|m| m.has_focus(editor_id));
@@ -379,11 +385,13 @@ pub(super) fn canvas_prompt_editor(
     let (range, search) = query.unwrap();
     let mut matching: Vec<_> = choices
         .iter()
-        .filter(|(_, name, alias)| {
+        .map(|choice| (choice, false))
+        .chain(concepts.iter().map(|choice| (choice, true)))
+        .filter(|((_, name, alias), _)| {
             alias.to_lowercase().contains(&search) || name.to_lowercase().contains(&search)
         })
         .collect();
-    matching.sort_by_key(|(_, _, alias)| !alias.to_lowercase().starts_with(&search));
+    matching.sort_by_key(|((_, _, alias), _)| (!alias.eq_ignore_ascii_case(&search), !alias.to_lowercase().starts_with(&search)));
     let count = matching.len();
     let mut selected = previous
         .filter(|p| p.search == search)
@@ -401,21 +409,22 @@ pub(super) fn canvas_prompt_editor(
         frame.show(ui, |ui| {
             ui.set_width(width);
             if count == 0 {
-                ui.weak("No matching canvas references.");
+                ui.weak("No matching canvas references. Choose a Studio image on the concept to make it available here.");
                 return;
             }
             ui.small("Attach canvas reference");
             egui::ScrollArea::vertical()
                 .max_height(height)
                 .show(ui, |ui| {
-                    for (index, (id, name, alias)) in matching.into_iter().enumerate() {
+                    for (index, ((id, name, alias), is_concept)) in matching.into_iter().enumerate() {
+                        let label = if is_concept { format!("@{alias} / {name} / Add to canvas") } else { format!("@{alias} / {name}") };
                         let row =
-                            ui.selectable_label(index == selected, format!("@{alias} / {name}"));
+                            ui.selectable_label(index == selected, label);
                         if index == selected && (up || down) {
                             row.scroll_to_me(Some(egui::Align::Center));
                         }
                         if row.clicked() || (accept && index == selected) {
-                            picked = Some((id, alias));
+                            picked = Some((id, alias, is_concept));
                         }
                     }
                 });
@@ -431,7 +440,11 @@ pub(super) fn canvas_prompt_editor(
             },
         )
     });
-    let (id, alias) = picked?;
+    let (id, alias, is_concept) = picked?;
+    ui.data_mut(|d| d.remove::<Suggestions>(popup_id));
+    if is_concept {
+        return Some(CanvasPromptReference::Concept { id: id.clone(), range });
+    }
     let cursor = insert_mention(text, range, alias);
     output
         .state
@@ -441,8 +454,7 @@ pub(super) fn canvas_prompt_editor(
         )));
     output.state.store(ui.ctx(), editor_id);
     output.response.request_focus();
-    ui.data_mut(|d| d.remove::<Suggestions>(popup_id));
-    Some(id.clone())
+    Some(CanvasPromptReference::Card(id.clone()))
 }
 
 impl App {
@@ -501,11 +513,10 @@ impl App {
             })
             .cloned()
             .collect();
+        concepts.reverse();
         concepts.sort_by_key(|node| {
-            !(concept_handle(node)
-                .to_ascii_lowercase()
-                .starts_with(&search)
-                || node.title.to_ascii_lowercase().starts_with(&search))
+            let handle = concept_handle(node).to_ascii_lowercase();
+            (handle != search, !(handle.starts_with(&search) || node.title.to_ascii_lowercase().starts_with(&search)))
         });
         concepts.truncate(8);
         let mut picked = None;
@@ -976,7 +987,7 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            if let Some(id) = canvas_prompt_editor(ui, &mut text, editor_id, &cards)
+                            if let Some(CanvasPromptReference::Card(id)) = canvas_prompt_editor(ui, &mut text, editor_id, &cards, &[])
                             {
                                 bound = Some(id);
                             }

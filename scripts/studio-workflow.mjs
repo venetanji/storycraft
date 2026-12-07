@@ -1,6 +1,7 @@
 import {concurrent} from './studio-batch.mjs';
 import {loadStudio} from './load-studio-board.mjs';
 import {operate} from './studio-node.mjs';
+import {exactBindings} from './desktop-generation.mjs';
 
 const check=(ok,message)=>{if(!ok)throw Error(message);};
 const nonempty=s=>typeof s==='string'&&s.length>0;
@@ -113,8 +114,45 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     check(nonempty(p.operation_id),'A stable operation_id is required.');
     return withStudio(async call=>{
       const loaded=await loadStudio(call,p.canvas_id,board);
-      return cache(local,p,loaded,{project_id:p.project_id,canvas_id:p.canvas_id,revision:loaded.revision,cards:loaded.cards.length});
+      const summary={project_id:p.project_id,canvas_id:p.canvas_id,revision:loaded.revision,cards:loaded.cards.length};
+      return loaded===board&&!p.episode?{...summary,cached:true}:cache(local,p,loaded,summary);
     },['read_canvas']);
+  }
+  if(method==='canvas.add_concept_reference') {
+    const concept=project.nodes.find(n=>n.id===p.concept_id&&n.concept_kind);
+    const assetId=concept?.selected_variant||concept?.asset||concept?.reference_assets?.[0];
+    const asset=project.assets.find(a=>a.id===assetId&&a.kind==='Image');
+    const alias=concept?.reference_name?.trim()?concept.reference_name:
+      (concept?.title??'').replace(/[^a-zA-Z0-9]/gu,'-').toLowerCase().replace(/^-+|-+$/g,'').slice(0,32);
+    check(asset?.sha256&&/^[a-z0-9][a-z0-9_-]{0,31}$/.test(alias??''),'Choose a concept with a selected, Studio-bound image and a valid reference handle.');
+    check(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(p.operation_id??''),'A stable UUID operation_id is required.');
+    return withStudio(async call=>{
+      const outline=await call('read_canvas',{projectId:p.canvas_id});
+      check(outline.projectId===p.canvas_id&&Number.isInteger(outline.revision)&&Array.isArray(outline.nodes),'Incomplete Studio canvas revision.');
+      check(p.expected_revision==null||outline.revision===p.expected_revision,'This canvas changed. Refresh the node before adding a reference.');
+      const [{remote_asset_id:remote}]=await exactBindings(project,{media_refs:[{asset_id:asset.id,path:asset.path,sha256:asset.sha256,kind:'Image'}]},call);
+      const current=await loadStudio(call,p.canvas_id,board,outline);
+      check(current.revision===outline.revision,'Canvas changed during reference review. Refresh before editing.');
+      const existing=current.cards.find(c=>c.alias===alias);
+      check(!existing||(existing.selected_asset===remote&&['image','sheet'].includes(existing.kind)),'That canvas alias already points to different media.');
+      const id=existing?.id??p.operation_id;
+      check(existing||!outline.nodes.some(n=>n.id===id),'The reference operation ID is already in use.');
+      const x=Math.max(0,...current.groups.map(g=>g.xy[0]+g.size[0]))+48;
+      const y=Math.max(0,...current.cards.filter(c=>Math.abs(c.xy[0]-x)<320).map(c=>c.xy[1]+280));
+      const position={x,y};
+      const edits=existing?[]:[{type:'put_card',card:{id,kind:'image',name:concept.title,alias,position,supplied:true,selections:{image:{assetId:remote}}}}];
+      const next=mergeBoardEdits(current,edits,outline.revision+edits.length,[{node_id:id,concept_id:concept.id}]);
+      next.cards.find(c=>c.id===id).local_asset=asset.id;
+      check(Buffer.byteLength(JSON.stringify(next))<240*1024,'Updated canvas exceeds native cache limit.');
+      if(edits.length) {
+        const args={projectId:p.canvas_id,baseNumber:outline.revision,operationId:p.operation_id,edits};
+        const proposal=await call('preview_canvas_edits',args);
+        check(nonempty(proposal.proposalHash),'Studio returned no edit preview.');
+        const result=await call('update_canvas',{...args,proposalHash:proposal.proposalHash});
+        check(result.projectId===p.canvas_id&&result.revision===next.revision,'Inspect the canvas before continuing this reference operation.');
+      }
+      return cache(local,p,next,{projectId:p.canvas_id,reference_id:id,alias,revision:next.revision});
+    },['read_canvas','get_asset','preview_canvas_edits','update_canvas']);
   }
   if(method==='canvas.inspect') {
     bounded(p.node_ids,8,'target nodes');check(new Set(p.node_ids).size===p.node_ids.length,'Duplicate target node.');

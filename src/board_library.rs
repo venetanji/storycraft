@@ -687,9 +687,10 @@ impl App {
             .cards.iter().find(|card| card.id == selected)?.local_shot.as_deref()
     }
 
-    pub(super) fn production_card_inspector(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn selected_canvas_card(&self) -> Option<(&str, &BoardCard)> {
         let state = &self.ui.boards;
         let lib = &self.p().board_library;
+        if state.project != self.p().id { return None; }
         let board = if self.viewing_studio_concepts() {
             lib.concept.as_ref()
         } else {
@@ -697,15 +698,19 @@ impl App {
                 .get(&state.episode)
                 .and_then(|e| e.active.as_ref())
         };
-        let selection = board
+        board
             .filter(|id| *id == &state.view_key)
             .and_then(|id| lib.boards.iter().find(|b| &b.id == id))
             .and_then(|b| {
                 b.cards
                     .iter()
                     .find(|c| Some(&c.id) == state.selected.as_ref())
-                    .map(|c| (b.id.clone(), c.clone()))
-            });
+                    .map(|c| (b.id.as_str(), c))
+            })
+    }
+
+    pub(super) fn production_card_inspector(&mut self, ui: &mut egui::Ui) {
+        let selection = self.selected_canvas_card().map(|(id, card)| (id.to_owned(), card.clone()));
         if let Some((board, card)) = selection {
             self.studio_node_inspector(ui, &board, &card);
         } else {
@@ -1172,7 +1177,7 @@ mod tests {
         let id = "test-board";
         app.page = Page::Storyboard;
         app.ui.storyboard_view = interface::StoryboardView::ProductionCanvas;
-        app.ui.shot_dock = Some(interface::ShotDockTab::Chat);
+        app.ui.agent_open = true;
         let mut board = board(id);
         board.cards[0].kind = "video".into();
         app.pm().assets.push(Asset {
@@ -1214,8 +1219,8 @@ mod tests {
             );
         }
         assert_eq!(app.ui.boards.selected.as_deref(), Some("a"));
-        assert!(app.ui.shot_dock == Some(interface::ShotDockTab::Regenerate));
-        assert_ne!(app.show_inspector, Some(true));
+        assert!(app.show_inspector == Some(true));
+        assert!(app.ui.agent_open);
         assert!(
             app.ui.card_video.is_some(),
             "a click on the graph poster starts inline playback"

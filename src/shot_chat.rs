@@ -771,16 +771,6 @@ fn pinned_context(p: &Project, shot_id: &str, question: &str) -> Result<Value, S
     if question.len() > MAX_PROMPT {
         return Err("Shorten your message before sending.".into());
     }
-    let shot = p
-        .shots
-        .iter()
-        .find(|s| s.id == shot_id)
-        .ok_or("The pinned shot no longer exists.")?;
-    let scene = p
-        .scenes
-        .iter()
-        .find(|s| s.id == shot.scene)
-        .ok_or("The pinned scene no longer exists.")?;
     let nodes = mentions::referenced(p, question)?;
     let scoped = |id: &str| nodes.iter().any(|n| n.id == id);
     let concepts=nodes.iter().map(|n|json!({"id":n.id,"handle":mentions::concept_handle(n),"title":clip(&n.title,300),"backstory":clip(&n.prompt,4000)})).collect::<Vec<_>>();
@@ -789,9 +779,14 @@ fn pinned_context(p: &Project, shot_id: &str, question: &str) -> Result<Value, S
     let links=p.story_links.iter().filter(|e|scoped(&e.from)&&scoped(&e.to)).map(|e|json!({
         "from":e.from,"to":e.to,"relationship":clip(&e.relation,300),"note":clip(&e.note,1500),"source":clip(&e.source,1000)
     })).collect::<Vec<_>>();
-    let context = json!({"project_id":p.id,"scene":{"id":scene.id,"title":clip(&scene.title,300),"description":clip(&scene.description,4000)},
-        "shot":{"id":shot.id,"title":clip(&shot.title,300),"description":clip(&shot.description,6000)},
+    let mut context = json!({"project_id":p.id,"project_title":clip(&p.name,300),
         "mentioned_concepts":concepts,"relationships_between_mentions":links});
+    if !shot_id.is_empty() {
+        let shot = p.shots.iter().find(|s| s.id == shot_id).ok_or("The pinned shot no longer exists.")?;
+        let scene = p.scenes.iter().find(|s| s.id == shot.scene).ok_or("The pinned scene no longer exists.")?;
+        context["scene"] = json!({"id":scene.id,"title":clip(&scene.title,300),"description":clip(&scene.description,4000)});
+        context["shot"] = json!({"id":shot.id,"title":clip(&shot.title,300),"description":clip(&shot.description,6000)});
+    }
     if context.to_string().len() > MAX_CONTEXT {
         return Err("This context is too large. Mention fewer concepts.".into());
     }
@@ -872,7 +867,7 @@ impl App {
             .as_str()
             .and_then(|id| self.w.projects.iter().find(|p| p.id == id))
             .ok_or("Project not found.")?;
-        let shot = params["shot_id"].as_str().ok_or("Supply the shot ID.")?;
+        let shot = params["shot_id"].as_str().filter(|id| !id.is_empty()).ok_or("Supply the shot ID.")?;
         let message = params["message"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
@@ -1177,17 +1172,60 @@ impl App {
             ui.small(self.chat.notice);
         }
     }
+    fn agent_selection(&self) -> Option<Value> {
+        let p = self.p();
+        if self.page == Page::Storyboard && self.is_graph_workspace() || self.viewing_studio_concepts() {
+            if let Some((board, card)) = self.selected_canvas_card() {
+                return Some(json!({"kind":"canvas_node","canvas_id":board,"node_id":card.id,"title":clip(&card.name,300),"asset_id":card.selected_asset,"shot_id":card.local_shot,"concept_id":card.local_concept}));
+            }
+        }
+        match self.page {
+            Page::Canvas => p.nodes.iter().find(|n| Some(&n.id) == self.selected.as_ref()).map(|node| {
+                if node.concept_kind.is_some() {
+                    json!({"kind":"concept","concept_id":node.id,"title":clip(&node.title,300),"handle":mentions::concept_handle(node),"asset_id":node.selected_image_id()})
+                } else {
+                    json!({"kind":"node","node_id":node.id,"title":clip(&node.title,300),"concept_id":node.graph_scope})
+                }
+            }),
+            Page::Library | Page::Generate => p.assets.iter().find(|a| Some(&a.id) == self.ui.library_selection.as_ref())
+                .map(|asset| json!({"kind":"asset","asset_id":asset.id,"title":clip(&asset.name,300),"media_kind":asset.kind})),
+            Page::Storyboard => p.scenes.iter().find(|s| Some(&s.id) == self.selected_scene.as_ref())
+                .map(|scene| json!({"kind":"scene","scene_id":scene.id,"title":clip(&scene.title,300)})),
+            _ => None,
+        }
+    }
+
+    fn desktop_agent_context(&self, shot: &str, question: &str) -> Result<Value, String> {
+        let mut context = pinned_context(self.p(), shot, question)?;
+        if let Some(selection) = self.agent_selection() {
+            context["selection"] = selection;
+        }
+        if context.to_string().len() > MAX_CONTEXT { return Err("This context is too large. Mention fewer concepts.".into()); }
+        Ok(context)
+    }
+
     pub(super) fn shot_chat(&mut self, ui: &mut egui::Ui, project: &str, shot: &mut String) {
-        let pin = (project.into(), shot.clone());
-        let Some(s) = self.p().shots.iter().find(|s| &s.id == shot) else {
+        self.draw_agent_chat(ui, project, &shot.clone(), shot);
+    }
+
+    pub(super) fn workspace_chat(&mut self, ui: &mut egui::Ui, project: &str, shot: &str) {
+        let mut thread = self.ui.agent_thread.clone().unwrap_or_else(|| shot.to_owned());
+        self.draw_agent_chat(ui, project, shot, &mut thread);
+        self.ui.agent_thread = Some(thread);
+    }
+
+    fn draw_agent_chat(&mut self, ui: &mut egui::Ui, project: &str, shot: &str, thread: &mut String) {
+        let pin = (project.into(), thread.clone());
+        if let Some(s) = self.p().shots.iter().find(|s| s.id == shot) {
+            ui.strong(&s.title);
+            ui.small(format!("Pinned to {}", self.p().scene_title(&s.scene)));
+        } else if shot.is_empty() {
+            let selection = self.agent_selection();
+            ui.strong(selection.as_ref().and_then(|v| v["title"].as_str()).unwrap_or(&self.p().name));
+            if selection.is_some() { ui.small(&self.p().name); }
+        } else {
             return;
-        };
-        ui.strong(&s.title);
-        ui.label(
-            RichText::new(format!("Pinned to {}", self.p().scene_title(&s.scene)))
-                .small()
-                .color(interface::MUTED),
-        );
+        }
         ui.separator();
         if self.chat.mode == Mode::External {
             ui.label("External MCP");
@@ -1195,7 +1233,7 @@ impl App {
             if interface::control_button(ui, "Open Settings → Agent").clicked() {
                 self.open_agent_settings();
             }
-            if let Ok(context) = pinned_context(self.p(), shot, "") {
+            if let Ok(context) = self.desktop_agent_context(shot, "") {
                 ui.collapsing("View pinned snapshot", |ui| {
                     ui.label(context.to_string());
                 });
@@ -1239,7 +1277,7 @@ impl App {
             }
         });
         if self.chat.history {
-            self.chat_history(ui, project, shot);
+            self.chat_history(ui, project, thread);
             return;
         }
         if !self.chat.prepare_record(&self.store, &pin) {
@@ -1255,7 +1293,7 @@ impl App {
             .exact_height(footer_height)
             .show_inside(ui, |ui| {
                 ui.separator();
-                self.chat_composer(ui, &pin, composer_height)
+                self.chat_composer(ui, &pin, shot, composer_height)
             })
             .inner;
 
@@ -1328,7 +1366,7 @@ impl App {
             .show(ui, |ui| {
                 if conversation.pairs.is_empty() && active.is_none() && retry_notice.is_none() {
                     ui.weak(
-                        "Discuss the shot’s prompt or continuity. Type @ to mention a concept.",
+                        "Ask about the selection, or type @ to mention a concept.",
                     );
                 }
                 for row in &conversation.pairs {
@@ -1384,7 +1422,7 @@ impl App {
         }
     }
 
-    fn chat_composer(&mut self, ui: &mut egui::Ui, pin: &Pin, height: f32) -> Option<String> {
+    fn chat_composer(&mut self, ui: &mut egui::Ui, pin: &Pin, shot: &str, height: f32) -> Option<String> {
         let own_busy = self.chat.active.as_ref().is_some_and(|a| &a.pin == pin);
         let mut draft = self.chat.records[pin].draft.clone();
         let before = draft.clone();
@@ -1405,7 +1443,7 @@ impl App {
                 .clone_from(&draft);
             self.chat.save(&self.store, pin);
         }
-        let context = pinned_context(self.p(), &pin.1, &draft);
+        let context = self.desktop_agent_context(shot, &draft);
         let problem = self
             .chat
             .configuration_problem()
@@ -1516,6 +1554,9 @@ impl App {
         let entries = history
             .into_iter()
             .filter_map(|(shot_id, chat, title)| {
+                if shot_id.is_empty() {
+                    return Some((shot_id, chat, title, "Project discussion".into()));
+                }
                 let s = self.p().shots.iter().find(|s| s.id == shot_id)?;
                 Some((
                     s.id.clone(),
@@ -1635,7 +1676,7 @@ impl App {
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
                     .hint_text(
-                        RichText::new("Discuss this shot… @ to mention").color(interface::MUTED),
+                        RichText::new("Message Agent… @ to mention").color(interface::MUTED),
                     )
                     .show(ui)
             });
@@ -1656,6 +1697,7 @@ impl App {
             .p()
             .nodes
             .iter()
+            .rev()
             .filter(|n| n.concept_kind.is_some())
             .map(|n| (mentions::concept_handle(n), n.title.clone()))
             .filter(|(h, _)| mentions::valid_handle(h) && h.starts_with(&prefix))
@@ -2233,7 +2275,7 @@ mod tests {
         );
         app.page = Page::Storyboard;
         app.selected_shot = Some(pin.1.clone());
-        app.ui.shot_dock = Some(interface::ShotDockTab::Chat);
+        app.ui.agent_open = true;
         app.chat.mode = Mode::Responses;
         app.chat.responses = profile.clone();
         app.chat.response_settings = profile;
