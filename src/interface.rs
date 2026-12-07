@@ -2292,8 +2292,7 @@ impl App {
                     .as_ref()
                     .and_then(|id| self.p().shots.iter().find(|shot| &shot.id == id))
                 {
-                    ui.add_sized(
-                        [ui.available_width(), 32.],
+                    ui.add(
                         egui::Label::new(RichText::new(&shot.title).size(21.).strong()).truncate(),
                     )
                     .on_hover_text(&shot.title);
@@ -2479,7 +2478,9 @@ impl App {
             });
         let before = preview_id.clone();
         let output = outputs.iter().find(|a| Some(&a.id) == preview_id.as_ref());
-        let viewer_height = (ui.available_height() - 150.).clamp(104., 520.);
+        // Reserve enough room for a complete take thumbnail, its label and
+        // promotion controls before sizing the viewer, not after scrolling.
+        let viewer_height = (ui.available_height() - 212.).clamp(104., 520.);
         ui.add_space(4.);
         ui.separator();
         egui::ScrollArea::vertical().id_salt(("shot_output", &shot.id)).show(ui, |ui| {
@@ -2960,6 +2961,38 @@ mod production_tests {
         let labels = outline_text(&ctx, &mut app);
         assert!(!labels.iter().any(|label| label == "Black gap"));
         assert!(labels.iter().any(|label| label == "Night exterior"));
+    }
+
+    #[test]
+    fn empty_generations_message_stays_below_take_actions() {
+        let (_dir, ctx, mut app) = fixture();
+        app.add_scene();
+        app.add_shot();
+        app.ui.storyboard_view = StoryboardView::Generations;
+        for width in [742., 1536.] {
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 620.))),
+                ..Default::default()
+            };
+            let mut draw = |ctx: &egui::Context| {
+                app.header(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.storyboard(ui));
+            };
+            let _ = ctx.run(input(), &mut draw);
+            let output = ctx.run(input(), draw);
+            let positions = |title: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == title => Some(text.pos.y),
+                    _ => None,
+                })
+            };
+            let takes = positions("Takes").unwrap();
+            let empty = positions("No takes yet. Generate one to preview it here.").unwrap();
+            assert!(
+                empty > takes && empty - takes < 55.,
+                "take section must not leave a blank panel"
+            );
+        }
     }
 
     #[test]

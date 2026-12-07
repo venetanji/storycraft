@@ -1464,8 +1464,11 @@ impl App {
             self.anchor_asset_id = None;
         }
         if self.w.backend == Backend::BflStudio {
+            if ui.button("Studio sign-in for Agent").clicked() {
+                self.open_agent_settings();
+            }
             ui.label(
-                "Uses the agent's connected BFL Studio MCP. No browser session or copied cookies.",
+                "Generation uses the external Studio agent for reviewed requests. The in-app Studio connection reads the model catalog only.",
             );
             ui.label(
                 "Create anchor images and videos with FLUX 3.1; FLUX 3 Max also supports text-only video.",
