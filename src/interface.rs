@@ -4348,6 +4348,21 @@ mod production_tests {
     }
 
     #[test]
+    fn saved_ui_zoom_multiplies_the_native_dpi_scale() {
+        let (dir, _ctx, app) = fixture();
+        assert_eq!(app.store.ui_scale_percent().unwrap(), 100);
+        app.store.set_ui_scale_percent(85).unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.);
+        let frame = ctx.run(input, |_| {});
+        assert_eq!(app.store.ui_scale_percent().unwrap(), 85);
+        assert!((frame.pixels_per_point - 1.7).abs() < 0.001);
+    }
+
+    #[test]
     fn reduced_motion_survives_restart_without_changing_project_json() {
         let (dir, _ctx, app) = fixture();
         let json = serde_json::to_value(&app.w).unwrap();
