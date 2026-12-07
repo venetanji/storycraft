@@ -312,6 +312,7 @@ impl App {
                 true
             };
             field(ui, "Connected inputs");
+            self.workflow_inputs(ui, &node);
             match self
                 .p()
                 .upstream_reference_nodes(&node.id)
@@ -324,7 +325,11 @@ impl App {
                     for input in inputs {
                         ui.horizontal_wrapped(|ui| {
                             if ui.button(&input.title).clicked() {
-                                self.selected = Some(input.id.clone());
+                                if input.concept_kind.is_some() {
+                                    self.open_concept_editor(&input.id);
+                                } else {
+                                    self.selected = Some(input.id.clone());
+                                }
                                 self.selected_edge = None;
                             }
                             ui.label(
@@ -377,6 +382,103 @@ impl App {
             self.concept_images(ui, index);
         }
     }
+    fn workflow_inputs(&mut self, ui: &mut egui::Ui, target: &Node) {
+        let choices: Vec<_> = self
+            .p()
+            .nodes
+            .iter()
+            .filter(|n| canvas::compatible_nodes(self.p(), &n.id, target))
+            .map(|n| {
+                (
+                    n.id.clone(),
+                    n.title.clone(),
+                    self.p()
+                        .edges
+                        .iter()
+                        .any(|(from, to)| from == &n.id && to == &target.id),
+                )
+            })
+            .collect();
+        ui.menu_button(
+            if target.concept_kind.is_some() {
+                "Output generators"
+            } else {
+                "Edit inputs"
+            },
+            |ui| {
+                if choices.is_empty() {
+                    ui.weak("No compatible stages");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(250.)
+                    .show(ui, |ui| {
+                        for (id, name, connected) in choices {
+                            if ui.selectable_label(connected, name).clicked() {
+                                self.checkpoint();
+                                if connected {
+                                    self.pm().disconnect(&id, &target.id);
+                                } else if !self.pm().connect(&id, &target.id) {
+                                    self.notice = "This connection would create a cycle.".into();
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                    });
+            },
+        );
+    }
+
+    fn concept_workflow(&mut self, ui: &mut egui::Ui, node: &Node) {
+        if node.design_role != Some(DesignRole::Output) {
+            if ui.button("Set up workflow").clicked() {
+                self.checkpoint();
+                if let Err(e) = self.pm().ensure_concept_graph(&node.id) {
+                    self.notice = e;
+                }
+            }
+            return;
+        }
+        let stages: Vec<_> = self
+            .p()
+            .nodes
+            .iter()
+            .filter(|n| n.graph_scope.as_ref() == Some(&node.id))
+            .map(|n| (n.id.clone(), n.title.clone()))
+            .collect();
+        for (id, title) in stages {
+            if ui.button(title).clicked() {
+                self.selected = Some(id);
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.menu_button("Add stage", |ui| {
+                for role in [
+                    DesignRole::Generator,
+                    DesignRole::References,
+                    DesignRole::Prompt,
+                    DesignRole::Style,
+                ] {
+                    if ui.button(role.label()).clicked() {
+                        self.checkpoint();
+                        match self.pm().add_design_node(&node.id, role, role.label()) {
+                            Ok(key) => self.selected = Some(key),
+                            Err(e) => self.notice = e,
+                        }
+                        ui.close_menu();
+                    }
+                }
+            });
+            self.workflow_inputs(ui, node);
+            if ui.button("Save category workflow").clicked() {
+                self.checkpoint();
+                match self.pm().save_concept_workflow(&node.id) {
+                    Ok(()) => self.notice = "Category workflow saved.".into(),
+                    Err(e) => self.notice = e,
+                }
+            }
+        });
+    }
+
     pub(super) fn concept_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
         let Some(node) = self.p().nodes.get(index).cloned() else {
             return;
@@ -385,12 +487,17 @@ impl App {
             if let Some(shot_id) = node.shot_id.as_deref() {
                 self.canvas_shot_inspector(ui, &node.id, shot_id);
             } else if matches!(node.design_role,Some(DesignRole::Generator|DesignRole::References|DesignRole::Prompt|DesignRole::Style)) {
+                if let Some(owner) = node.graph_scope.as_deref() {
+                    if ui.button("Back to concept").clicked() { self.open_concept_editor(owner); }
+                }
                 self.design_stage_inspector(ui,index);
             } else if node.concept_kind.is_some() {
-                if self.design.active_scope()!=Some(node.id.as_str())&&ui.button("Open production graph").clicked(){self.open_concept_graph(&node.id);}
+                ui.heading(&node.title);
                 self.concept_fields(ui, index);
-                self.concept_images(ui, index);
-                self.concept_shots(ui, index);
+                ui.collapsing("Reference images", |ui| self.concept_images(ui,index));
+                ui.collapsing("Generation workflow", |ui| self.concept_workflow(ui,&node));
+                ui.collapsing("Relationships", |ui| self.concept_relationships(ui,&node.id));
+                ui.collapsing("Shot bindings", |ui| self.concept_shots(ui,index));
             }
             ui.add_space(18.);
             ui.separator();
@@ -398,7 +505,7 @@ impl App {
             if ui.button("Remove from canvas").on_hover_text("Removes this node and its bindings. Removing a concept also removes its production graph; library assets and generation history are kept.").clicked() {
                 self.checkpoint();
                 self.pm().remove_node(&node.id);
-                self.selected = None;
+                self.selected = node.graph_scope.clone();
                 self.selected_edge = None;
                 self.link_from = None;
             }
@@ -499,7 +606,7 @@ impl App {
         if ids.is_empty() {
             ui.add_space(6.);
             ui.label(if variants {
-                "Generate an output in the graph, or choose an existing library image."
+                "Generate an output in the workflow, or choose an existing library image."
             } else {
                 "Add images or instructions. Empty reference groups are optional."
             });
@@ -853,8 +960,8 @@ impl App {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Open graph").clicked() {
-                    self.open_concept_graph(&concept.id);
+                if ui.button("Edit concept").clicked() {
+                    self.open_concept_editor(&concept.id);
                 }
                 if ui
                     .add_enabled(position > 0, egui::Button::new("Up"))

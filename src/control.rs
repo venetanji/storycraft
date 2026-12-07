@@ -740,7 +740,8 @@ impl App {
                 "canvas" => Page::Canvas,
                 "story_canvas" => {
                     self.design.view = design_library::DesignView::Library;
-                    self.ui.story.record = None;
+                    self.selected = None;
+                    self.selected_edge = None;
                     self.ui.story.graph = true;
                     Page::Canvas
                 }
@@ -762,7 +763,8 @@ impl App {
                 {
                     return Err("Concept not found in active project".into());
                 }
-                self.open_concept_graph(concept);
+                self.open_concept_editor(concept);
+                self.ui.story.canvas.recenter = true;
             }
             if let Some(shot) = params["shot_id"].as_str() {
                 let target = self

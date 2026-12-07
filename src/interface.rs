@@ -133,14 +133,28 @@ pub(super) fn gallery_columns(width: f32, target: f32) -> (usize, f32) {
 pub(super) fn reference_preview(ui: &mut egui::Ui, path: &str, size: Vec2) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect_filled(rect, 4, FIELD);
-    ui.put(
-        rect,
-        egui::Image::from_uri(format!("file://{path}"))
-            .fit_to_exact_size(size)
-            .maintain_aspect_ratio(true)
-            .corner_radius(3),
-    );
+    paint_reference(ui, path, rect);
     response
+}
+
+pub(super) fn paint_reference(ui: &egui::Ui, path: &str, frame: Rect) {
+    let image = egui::Image::from_uri(format!("file://{path}"))
+        .fit_to_exact_size(frame.size())
+        .maintain_aspect_ratio(true)
+        .corner_radius(4);
+    match image.load_for_size(ui.ctx(), frame.size()) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => {
+            let size = image.calc_size(frame.size(), Some(texture.size));
+            let fitted = Rect::from_center_size(frame.center(), size).intersect(frame);
+            egui::paint_texture_at(ui.painter(), fitted, image.image_options(), &texture);
+        }
+        Ok(egui::load::TexturePoll::Pending { .. }) => {
+            if ui.visuals().image_loading_spinners {
+                egui::Spinner::new().paint_at(ui, frame);
+            }
+        }
+        Err(_) => image.paint_at(ui, frame),
+    }
 }
 
 pub(super) fn primary_button(text: &str) -> egui::Button<'_> {
@@ -757,7 +771,18 @@ impl App {
     pub(super) fn has_inspector(&self) -> bool {
         matches!(self.page, Page::Storyboard | Page::Generate)
             || (self.page == Page::Canvas
-                && self.design.view != crate::design_library::DesignView::Library)
+                && (self.design.view == design_library::DesignView::Project
+                    || self.selected.as_ref().is_some_and(|id| {
+                        self.p().nodes.iter().any(|n| {
+                            &n.id == id && (n.concept_kind.is_some() || n.graph_scope.is_some())
+                        })
+                    })))
+    }
+
+    pub(super) fn split_concepts(&self, width: f32) -> bool {
+        self.page == Page::Canvas
+            && self.design.view == design_library::DesignView::Library
+            && width >= 520.
     }
 
     fn inspector_visible(&self, width: f32) -> bool {
@@ -1452,7 +1477,11 @@ impl App {
         let panel = egui::SidePanel::right("inspector");
         let panel = if compact {
             panel
-                .exact_width(ctx.available_rect().width())
+                .exact_width(if self.split_concepts(ctx.screen_rect().width()) {
+                    (ctx.available_rect().width() * 0.48).clamp(230., 320.)
+                } else {
+                    ctx.available_rect().width()
+                })
                 .resizable(false)
         } else {
             panel
@@ -1465,7 +1494,8 @@ impl App {
         };
         panel.frame(panel_frame()).show(ctx, |ui| {
                 if self.ui.settings_open { ui.disable(); }
-                if compact && ui.button("Back to workspace").clicked() {
+                let concepts = self.page == Page::Canvas && self.design.view == design_library::DesignView::Library;
+                if (compact || concepts) && ui.button(if concepts { "Close panel" } else { "Back to workspace" }).clicked() {
                     self.show_inspector = Some(false);
                     return;
                 }
@@ -1481,7 +1511,7 @@ impl App {
                 }
                 egui::ScrollArea::vertical().id_salt("inspector_scroll").show(ui, |ui| {
                     if self.page == Page::Generate { self.composer(ui); return; }
-                    ui.heading("Inspector"); ui.add_space(12.);
+                    if !concepts { ui.heading("Inspector"); ui.add_space(12.); }
                     if let Some((from, to)) = self.selected_edge.clone() {
                         let source = self.p().nodes.iter().find(|n| n.id == from).map(|n| n.title.clone()).unwrap_or_else(|| "Missing source".into());
                         let target = self.p().nodes.iter().find(|n| n.id == to).map(|n| n.title.clone()).unwrap_or_else(|| "Missing target".into());
@@ -2283,9 +2313,7 @@ impl App {
             .and_then(Asset::preview_path)
             .or_else(|| still.and_then(Asset::preview_path))
         {
-            egui::Image::from_uri(format!("file://{}", path.display()))
-                .corner_radius(4)
-                .paint_at(ui, rect);
+            paint_reference(ui, &path.to_string_lossy(), rect);
         } else if target.is_none() {
             paint_icon(
                 ui.painter(),
@@ -3343,6 +3371,119 @@ mod production_tests {
         let store = store::Store::open(&directory.path().join("workspace.sqlite")).unwrap();
         let app = App::with_context(&ctx, directory.path().into(), store, Workspace::default());
         (directory, ctx, app)
+    }
+
+    #[test]
+    fn thumbnails_center_the_complete_image_in_wide_cards() {
+        let (dir, ctx, _app) = fixture();
+        let frame = Rect::from_min_size(Pos2::new(20., 24.), Vec2::new(220., 100.));
+        for (w, h) in [(60, 180), (320, 90), (90, 90)] {
+            let path = dir.path().join(format!("{w}x{h}.png"));
+            image::RgbImage::new(w, h).save(&path).unwrap();
+            let mut painted = None;
+            for _ in 0..100 {
+                let out = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_reference(ui, path.to_str().unwrap(), frame);
+                    });
+                });
+                painted = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Rect(r) if r.brush.is_some() => Some(r.rect),
+                    _ => None,
+                });
+                if painted.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let actual = painted.expect("loaded image painted");
+            assert!(
+                frame.contains_rect(actual),
+                "{w}x{h} painted at {actual:?} inside {frame:?}"
+            );
+            assert!((frame.center() - actual.center()).length() < 0.01);
+            assert!(
+                (actual.aspect_ratio() - w as f32 / h as f32).abs() < 0.001,
+                "{w}x{h} painted at {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_and_graph_cards_open_the_same_right_panel_without_changing_the_document() {
+        for graph in [false, true] {
+            let (_dir, ctx, mut app) = fixture();
+            app.page = Page::Canvas;
+            app.ui.story.graph = graph;
+            let id = app.pm().add_concept(ConceptKind::Character);
+            app.pm()
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == id)
+                .unwrap()
+                .title = "Harbour pilot".into();
+            let saved = serde_json::to_value(app.p()).unwrap();
+            let draw = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(581., 750.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if app.has_inspector() {
+                            app.inspector(ctx);
+                        }
+                        egui::CentralPanel::default().show(ctx, |ui| app.design_library(ui));
+                    },
+                )
+            };
+            let frame = draw(&mut app, vec![]);
+            let point = frame
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) if t.galley.text() == "Harbour pilot" => {
+                        Some(t.pos + Vec2::splat(3.))
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                draw(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(point),
+                        egui::Event::PointerButton {
+                            pos: point,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            assert_eq!(app.selected.as_deref(), Some(id.as_str()));
+            assert_eq!(app.ui.story.graph, graph);
+            let frame = draw(&mut app, vec![]);
+            let pos = |label| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert!(pos("Close panel").x > pos("Concepts").x + 200.);
+            assert!(pos("Name").x > pos("Graph").x);
+            app.toggle_inspector(581.);
+            assert!(!app.inspector_visible(581.));
+            assert_eq!(app.ui.story.graph, graph);
+            assert_eq!(saved, serde_json::to_value(app.p()).unwrap());
+        }
     }
 
     #[test]

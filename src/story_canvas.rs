@@ -91,6 +91,7 @@ struct Card {
     id: String,
     title: String,
     detail: String,
+    kind: Option<ConceptKind>,
     image: Option<String>,
     pos: Pos2,
     note: bool,
@@ -116,14 +117,15 @@ impl App {
                 }
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            let enabled = cfg!(unix)
-                && state.syncing.is_none()
-                && std::env::var_os("STORYCRAFT_OFFLINE_QA").is_none();
+        let enabled = cfg!(unix)
+            && state.syncing.is_none()
+            && std::env::var_os("STORYCRAFT_OFFLINE_QA").is_none();
+        ui.menu_button("Studio", |ui| {
             if ui
                 .add_enabled(enabled, egui::Button::new("Sync to BFL Studio"))
                 .clicked()
             {
+                ui.close_menu();
                 if state.sync_settings.is_none() {
                     state.sync_settings = rfd::FileDialog::new()
                         .add_filter("Studio board settings", &["json"])
@@ -156,10 +158,8 @@ impl App {
                     });
                 }
             }
-            if enabled
-                && state.sync_settings.is_some()
-                && ui.small_button("Change boards").clicked()
-            {
+            if enabled && state.sync_settings.is_some() && ui.button("Change boards").clicked() {
+                ui.close_menu();
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Studio board settings", &["json"])
                     .pick_file()
@@ -167,10 +167,10 @@ impl App {
                     state.sync_settings = Some(path);
                 }
             }
-            if !state.sync_status.is_empty() {
-                ui.small(&state.sync_status);
-            }
         });
+        if !state.sync_status.is_empty() {
+            ui.small(&state.sync_status);
+        }
     }
     pub(super) fn draw_story_canvas(&mut self, ui: &mut egui::Ui) {
         let project_id = self.p().id.clone();
@@ -187,6 +187,7 @@ impl App {
                 title: n.title.clone(),
                 detail: n.concept_kind.unwrap().label().into(),
                 pos: Pos2::new(n.x, n.y),
+                kind: n.concept_kind,
                 image: n
                     .selected_image_id()
                     .and_then(|id| self.p().assets.iter().find(|a| a.id == id))
@@ -201,6 +202,7 @@ impl App {
                 title: n.title.clone(),
                 detail: n.text.clone(),
                 pos: Pos2::new(n.x, n.y),
+                kind: None,
                 image: None,
                 note: true,
             });
@@ -212,12 +214,12 @@ impl App {
                     .desired_width(f32::INFINITY),
             );
         });
-        self.story_canvas_sync_controls(ui);
         let mut fit = false;
         let mut add = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             add = ui.button("Add note").clicked();
             fit = ui.button("Fit canvas").clicked();
+            self.story_canvas_sync_controls(ui);
         });
         let height = ui.available_height().max(0.);
         let (rect, response) = ui.allocate_exact_size(
@@ -313,18 +315,18 @@ impl App {
             );
             painter.rect_filled(
                 card,
-                5,
+                12. * zoom,
                 if c.note {
                     Color32::from_rgb(67, 56, 36)
                 } else if selected {
                     interface::ACTIVE
                 } else {
-                    interface::PANEL
+                    interface::CARD
                 },
             );
             painter.rect_stroke(
                 card,
-                5,
+                12. * zoom,
                 Stroke::new(
                     1.0_f32,
                     if selected {
@@ -342,11 +344,17 @@ impl App {
                     card.min + Vec2::new(8., 60.) * zoom,
                     Vec2::new(CARD.x - 16., CARD.y - 68.) * zoom,
                 );
-                egui::Image::from_uri(format!("file://{path}"))
-                    .corner_radius(4)
-                    .paint_at(&child, frame);
+                interface::paint_reference(&child, path, frame);
             }
             let text = painter.with_clip_rect(rect.intersect(card.shrink(4. * zoom)));
+            if let Some(kind) = c.kind {
+                canvas::concept_icon(
+                    &text,
+                    card.min + Vec2::new(19., 21.) * zoom,
+                    Some(kind),
+                    zoom,
+                );
+            }
             for (y, label, size, color) in [
                 (12., &c.title, 16., Color32::WHITE),
                 (44., &c.detail, 13., interface::MUTED),
@@ -362,7 +370,15 @@ impl App {
                     continue;
                 }
                 text.text(
-                    card.min + Vec2::new(10., y) * zoom,
+                    card.min
+                        + Vec2::new(
+                            if c.kind.is_some() && y == 12. {
+                                34.
+                            } else {
+                                10.
+                            },
+                            y,
+                        ) * zoom,
                     egui::Align2::LEFT_TOP,
                     label,
                     egui::FontId::proportional(size * zoom),
@@ -373,12 +389,10 @@ impl App {
                 if c.note {
                     self.ui.story.canvas.note = Some(c.id.clone());
                 } else {
-                    self.ui.story.focus = c.id.clone();
+                    self.open_concept_editor(&c.id);
+                    self.ui.story.canvas.recenter = true;
                     self.ui.story.canvas.note = None;
                 }
-            }
-            if r.double_clicked() && !c.note {
-                self.ui.story.record = Some((project_id.clone(), c.id.clone()));
             }
             if r.drag_started() {
                 self.checkpoint();

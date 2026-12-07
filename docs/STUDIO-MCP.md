@@ -228,12 +228,13 @@ also includes connected finishing tools such as upscale.
 
 ### Story canvas and notes
 
-In **Concepts → Story canvas**, drag a concept to arrange it or double-click to
-open its record. **Add note** creates a text card you can move, edit and link to a
+In **Concepts → Graph**, drag a concept to arrange it or click to edit it in the
+right panel. The List view opens the same editor. Expand **Generation workflow**
+to edit inputs and generators, including character-sheet stages. **Add note** creates a text card you can move, edit and link to a
 concept. The portable project saves notes, positions and links. Pan by dragging
 the background and zoom with the wheel.
 
-**Sync to BFL Studio** sends a snapshot of this project's story canvas through
+**Studio → Sync to BFL Studio** sends a snapshot of this project's story canvas through
 the external Codex MCP client. Sign in to Studio with canvas read and write
 access first. Select the board settings JSON on first use, or point
 `STORYCRAFT_CANVAS_SETTINGS` to that file. The default connection name is

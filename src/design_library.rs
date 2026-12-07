@@ -5,7 +5,6 @@ pub(super) enum DesignView {
     #[default]
     Library,
     Project,
-    Concept(String),
 }
 
 pub(super) struct DesignState {
@@ -37,30 +36,18 @@ impl Default for DesignState {
     }
 }
 
-impl DesignState {
-    pub fn active_scope(&self) -> Option<&str> {
-        if let DesignView::Concept(id) = &self.view {
-            Some(id)
-        } else {
-            None
-        }
-    }
-}
-
 impl App {
     pub(super) fn design_library(&mut self, ui: &mut egui::Ui) {
-        if let Some((project, concept)) = self.ui.story.record.clone() {
-            if project == self.p().id {
-                self.concept_record(ui, &concept);
-                return;
-            }
-            self.ui.story.record = None;
-        }
         ui.horizontal_wrapped(|ui| {
             ui.heading("Concepts");
             ui.add_space(8.);
             ui.selectable_value(&mut self.ui.story.graph, false, "List");
-            ui.selectable_value(&mut self.ui.story.graph, true, "Story canvas");
+            if ui
+                .selectable_value(&mut self.ui.story.graph, true, "Graph")
+                .changed()
+            {
+                self.ui.story.canvas.recenter = true;
+            }
         });
         if self.ui.story.graph {
             self.story_graph(ui);
@@ -114,7 +101,7 @@ impl App {
                         self.checkpoint();
                         match self.pm().add_concept_in_category(&category.id) {
                             Ok(id) => match self.pm().create_concept_graph(&id, workflow) {
-                                Ok(()) => self.open_concept_graph(&id),
+                                Ok(()) => self.open_concept_editor(&id),
                                 Err(error) => self.notice = error,
                             },
                             Err(error) => self.notice = error,
@@ -163,7 +150,7 @@ impl App {
                                         {
                                             self.notice = error;
                                         }
-                                        self.open_concept_graph(&id);
+                                        self.open_concept_editor(&id);
                                         let generator = self
                                             .p()
                                             .nodes
@@ -375,7 +362,10 @@ impl App {
                                     format!("Open {}", concept.title),
                                 )
                             });
-                            if response.has_focus() || response.hovered() {
+                            if self.selected.as_ref() == Some(&concept.id)
+                                || response.has_focus()
+                                || response.hovered()
+                            {
                                 ui.painter().rect_stroke(
                                     response.rect,
                                     7.,
@@ -384,37 +374,30 @@ impl App {
                                 );
                             }
                             if response.clicked() {
-                                self.ui.story.record =
-                                    Some((self.p().id.clone(), concept.id.clone()));
+                                self.open_concept_editor(&concept.id);
                             }
                         }
                     });
                 }
             });
     }
-    pub(super) fn open_concept_graph(&mut self, concept_id: &str) {
-        let initialized = self
+    pub(super) fn open_concept_editor(&mut self, concept_id: &str) {
+        let Some(node) = self
             .p()
             .nodes
             .iter()
-            .any(|n| n.id == concept_id && n.design_role == Some(DesignRole::Output));
-        if !initialized {
-            self.checkpoint();
-        }
-        match self.pm().ensure_concept_graph(concept_id) {
-            Ok(()) => {
-                self.design.view = DesignView::Concept(concept_id.into());
-                self.selected = Some(concept_id.into());
-                self.selected_edge = None;
-                self.link_from = None;
-                self.pan = Vec2::new(20., 20.);
-                self.zoom = 0.65;
-                self.page = Page::Canvas;
-                self.show_inspector = Some(true);
-                self.design.fit_requested = true;
-            }
-            Err(error) => self.notice = error,
-        }
+            .find(|n| n.id == concept_id && n.concept_kind.is_some())
+        else {
+            return;
+        };
+        self.design.category = self.p().concept_category_id(node).to_owned();
+        self.ui.story.focus = concept_id.into();
+        self.design.view = DesignView::Library;
+        self.page = Page::Canvas;
+        self.selected = Some(concept_id.into());
+        self.selected_edge = None;
+        self.link_from = None;
+        self.show_inspector = Some(true);
     }
     fn saved_concept_import_review(&mut self, ui: &mut egui::Ui) {
         ui.add_space(12.);

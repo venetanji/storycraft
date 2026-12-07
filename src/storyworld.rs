@@ -127,10 +127,8 @@ impl Panel {
 pub(super) struct StoryUi {
     pub panel: Option<Panel>,
     pub graph: bool,
-    pub record: Option<(String, String)>,
     pub(super) focus: String,
     pub(super) canvas: crate::story_canvas::CanvasView,
-    show_relationships: bool,
     link: StoryLink,
     /// Only new drafts are editable here; saved revisions are immutable snapshots.
     edit: Option<(String, String, SceneRevision)>,
@@ -273,128 +271,40 @@ impl App {
         }
     }
 
-    pub(super) fn concept_record(&mut self, ui: &mut egui::Ui, id: &str) {
-        let Some(index) = self
+    pub(super) fn story_graph(&mut self, ui: &mut egui::Ui) {
+        let concepts: Vec<_> = self
             .p()
             .nodes
             .iter()
-            .position(|n| n.id == id && n.concept_kind.is_some())
-        else {
-            self.ui.story.record = None;
-            return;
-        };
-        let node = self.p().nodes[index].clone();
-        ui.horizontal_wrapped(|ui| {
-            if ui.link("Back to concepts").clicked() {
-                self.ui.story.record = None;
-            }
-            ui.heading(&node.title);
-            ui.small(format!("@{}", mentions::concept_handle(&node)));
-        });
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.strong("Media variants");
-            let variants = self
-                .p()
-                .reference_assets_for_node(id)
-                .map(|rows| rows.into_iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
-            if variants.is_empty() {
-                ui.small("No images yet. This record can still be mentioned in a discussion.");
-            }
-            let (columns, width) = interface::gallery_columns(ui.available_width(), 284.);
-            for row in variants.chunks(columns) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 16.;
-                    for asset in row {
-                        ui.vertical(|ui| {
-                            ui.set_width(width);
-                            interface::reference_preview(
-                                ui,
-                                &asset.path,
-                                Vec2::new(width, (width * 0.72).min(280.)),
-                            );
-                            ui.add(
-                                egui::Label::new(RichText::new(&asset.name).strong()).truncate(),
-                            )
-                            .on_hover_text(&asset.name);
-                            if node.selected_image_id() == Some(&asset.id) {
-                                ui.label(
-                                    RichText::new("Default reference")
-                                        .small()
-                                        .color(interface::BLUE),
-                                );
-                            } else if ui.button("Use as default").clicked() {
-                                self.checkpoint();
-                                self.pm().nodes[index].selected_variant = Some(asset.id.clone());
-                            }
-                        });
-                    }
-                });
-            }
-            if ui.small_button("Open generation graph").clicked() {
-                self.open_concept_graph(id);
-            }
-            ui.separator();
-            ui.strong("Backstory / description");
-            ui.add(
-                egui::TextEdit::multiline(&mut self.pm().nodes[index].prompt)
-                    .hint_text("What should the crew and agent know about this concept?")
-                    .desired_width(f32::INFINITY)
-                    .margin(interface::INPUT_INSET)
-                    .desired_rows(3),
-            );
-            if !node.source_prompt_ids.is_empty() {
-                ui.collapsing("Source writing", |ui| {
-                    for p in &self.p().prompts {
-                        if node.source_prompt_ids.contains(&p.id) {
-                            ui.strong(&p.title);
-                            ui.label(&p.text);
-                        }
-                    }
-                });
-            }
-            ui.separator();
-            ui.strong("Relationships");
-            let mut next = None;
-            for e in self
-                .p()
-                .story_links
-                .iter()
-                .filter(|e| e.from == id || e.to == id)
-            {
-                let other = if e.from == id { &e.to } else { &e.from };
-                if let Some(n) = self.p().nodes.iter().find(|n| &n.id == other) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(if e.from == id {
-                            format!("→ {}", e.relation)
-                        } else {
-                            format!("← {}", e.relation)
-                        });
-                        if ui.link(&n.title).clicked() {
-                            next = Some(n.id.clone());
-                        }
-                    });
-                    if !e.note.is_empty() {
-                        ui.small(&e.note);
-                    }
-                    if !e.source.is_empty() {
-                        ui.small(format!("Source: {}", e.source));
+            .filter(|n| n.concept_kind.is_some())
+            .map(|n| (n.id.clone(), n.title.clone()))
+            .collect();
+        if !concepts.is_empty() && !concepts.iter().any(|(id, _)| id == &self.ui.story.focus) {
+            self.ui.story.focus = concepts[0].0.clone();
+        }
+        let current = concepts.iter().find(|(id, _)| id == &self.ui.story.focus);
+        egui::ComboBox::from_id_salt("focus-concept")
+            .selected_text(
+                current
+                    .map(|(_, name)| name.as_str())
+                    .unwrap_or("Find concept"),
+            )
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (id, name) in &concepts {
+                    if ui
+                        .selectable_label(id == &self.ui.story.focus, name)
+                        .clicked()
+                    {
+                        self.open_concept_editor(id);
+                        self.ui.story.canvas.recenter = true;
                     }
                 }
-            }
-            if let Some(next) = next {
-                self.ui.story.record = Some((self.p().id.clone(), next));
-            }
-            if ui.small_button("View in story graph").clicked() {
-                self.ui.story.focus = id.into();
-                self.ui.story.canvas.recenter = true;
-                self.ui.story.record = None;
-                self.ui.story.graph = true;
-            }
-        });
+            });
+        self.draw_story_canvas(ui);
     }
 
-    pub(super) fn story_graph(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn concept_relationships(&mut self, ui: &mut egui::Ui, focus: &str) {
         let concepts: Vec<_> = self
             .p()
             .nodes
@@ -409,23 +319,6 @@ impl App {
                 .map(|(_, n)| n.clone())
                 .unwrap_or_default()
         };
-        if !concepts.is_empty() && !concepts.iter().any(|(id, _)| id == &self.ui.story.focus) {
-            self.ui.story.focus = concepts[0].0.clone();
-        }
-        ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("focus-concept")
-                .selected_text(name(&self.ui.story.focus))
-                .show_ui(ui, |ui| {
-                    for (k, n) in &concepts {
-                        if ui.selectable_value(&mut self.ui.story.focus, k.clone(), n).clicked() { self.ui.story.canvas.recenter = true; }
-                    }
-                });
-            if ui.add_enabled(!concepts.is_empty(), egui::Button::new("Open concept")).clicked() {
-                self.ui.story.record = Some((self.p().id.clone(), self.ui.story.focus.clone()));
-            }
-            ui.toggle_value(&mut self.ui.story.show_relationships, "Relationships");
-        });
-        let focus = self.ui.story.focus.clone();
         let links: Vec<_> = self
             .p()
             .story_links
@@ -434,88 +327,83 @@ impl App {
             .filter(|(_, l)| l.from == focus || l.to == focus)
             .map(|(i, l)| (i, l.clone()))
             .collect();
-        ui.separator();
-        self.draw_story_canvas(ui);
-        if concepts.is_empty() || !self.ui.story.show_relationships { return; }
-        let mut open=true;
-        egui::Window::new("Relationships").id(ui.id().with("story-relationships"))
-            .open(&mut open).default_width(320.).vscroll(true).show(ui.ctx(), |ui| {
-            if links.is_empty() {
-                ui.small("No relationships recorded yet.");
-            }
-            for (i, l) in &links {
-                ui.push_id(i, |ui| {
-                    ui.collapsing(
-                        format!("{} → {} → {}", name(&l.from), l.relation, name(&l.to)),
-                        |ui| {
-                            if !l.note.is_empty() {
-                                ui.label(&l.note);
-                            }
-                            if !l.source.is_empty() {
-                                ui.label(format!("Source: {}", l.source));
-                            } else {
-                                ui.small("No source recorded");
-                            }
-                            if ui.small_button("Remove relationship").clicked() {
-                                self.checkpoint();
-                                self.pm().story_links.retain(|e| e != l);
-                            }
-                        },
-                    );
-                });
-            }
-            ui.collapsing("New relationship", |ui| {
-                let e = &mut self.ui.story.link;
-                if e.from != focus {
-                    *e = StoryLink {
-                        from: focus.clone(),
-                        ..Default::default()
-                    };
-                }
-                egui::ComboBox::from_id_salt("link-to")
-                    .selected_text(if e.to.is_empty() {
-                        "Choose another concept".into()
-                    } else {
-                        name(&e.to)
-                    })
-                    .show_ui(ui, |ui| {
-                        for (k, n) in &concepts {
-                            if k != &focus {
-                                ui.selectable_value(&mut e.to, k.clone(), n);
-                            }
+        if links.is_empty() {
+            ui.small("No relationships recorded yet.");
+        }
+        for (i, l) in &links {
+            ui.push_id(i, |ui| {
+                ui.collapsing(
+                    format!("{} → {} → {}", name(&l.from), l.relation, name(&l.to)),
+                    |ui| {
+                        if !l.note.is_empty() {
+                            ui.label(&l.note);
                         }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut e.relation)
-                        .hint_text("Relationship, e.g. mentors"),
+                        if !l.source.is_empty() {
+                            ui.label(format!("Source: {}", l.source));
+                        } else {
+                            ui.small("No source recorded");
+                        }
+                        let other = if l.from == focus { &l.to } else { &l.from };
+                        if ui.button(format!("Edit {}", name(other))).clicked() {
+                            self.open_concept_editor(other);
+                            self.ui.story.canvas.recenter = true;
+                        }
+                        if ui.button("Remove relationship").clicked() {
+                            self.checkpoint();
+                            self.pm().story_links.retain(|e| e != l);
+                        }
+                    },
                 );
-                ui.add(
-                    egui::TextEdit::multiline(&mut e.note)
-                        .desired_rows(2)
-                        .hint_text("Claim or story note"),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut e.source)
-                        .hint_text("Source / citation (optional)"),
-                );
-                if ui
-                    .add_enabled(
-                        !e.relation.trim().is_empty()
-                            && concepts.iter().any(|(k, _)| k == &e.to && k != &focus),
-                        egui::Button::new("Save relationship"),
-                    )
-                    .clicked()
-                {
-                    let link = e.clone();
-                    if !self.p().story_links.contains(&link) {
-                        self.checkpoint();
-                        self.pm().story_links.push(link);
-                    }
-                    self.ui.story.link = Default::default();
-                }
             });
+        }
+        ui.collapsing("New relationship", |ui| {
+            let e = &mut self.ui.story.link;
+            if e.from != focus {
+                *e = StoryLink {
+                    from: focus.to_owned(),
+                    ..Default::default()
+                };
+            }
+            egui::ComboBox::from_id_salt("link-to")
+                .selected_text(if e.to.is_empty() {
+                    "Choose another concept".into()
+                } else {
+                    name(&e.to)
+                })
+                .show_ui(ui, |ui| {
+                    for (k, n) in &concepts {
+                        if k != focus {
+                            ui.selectable_value(&mut e.to, k.clone(), n);
+                        }
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut e.relation).hint_text("Relationship, e.g. mentors"),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut e.note)
+                    .desired_rows(2)
+                    .hint_text("Claim or story note"),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut e.source).hint_text("Source / citation (optional)"),
+            );
+            if ui
+                .add_enabled(
+                    !e.relation.trim().is_empty()
+                        && concepts.iter().any(|(k, _)| k == &e.to && k != focus),
+                    egui::Button::new("Save relationship"),
+                )
+                .clicked()
+            {
+                let link = e.clone();
+                if !self.p().story_links.contains(&link) {
+                    self.checkpoint();
+                    self.pm().story_links.push(link);
+                }
+                self.ui.story.link = Default::default();
+            }
         });
-        self.ui.story.show_relationships=open;
     }
 }
 

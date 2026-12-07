@@ -407,10 +407,10 @@ impl App {
                                     };
                                 if images.is_empty()
                                     && ui
-                                        .button(format!("@{handle} / Create image in graph"))
+                                        .button(format!("@{handle} / Edit concept images"))
                                         .clicked()
                                 {
-                                    self.open_concept_graph(&concept.id);
+                                    self.open_concept_editor(&concept.id);
                                 }
                                 for (i, image) in images.iter().enumerate() {
                                     ui.horizontal(|ui| {
@@ -443,7 +443,7 @@ impl App {
                                             response.scroll_to_me(Some(egui::Align::Center));
                                         }
                                         if !available {
-                                            response.on_hover_text("Choose a valid lowercase handle and import this image in the concept graph.");
+                                            response.on_hover_text("Choose a valid lowercase handle and import this image in the concept panel.");
                                         }
                                         row += 1;
                                     });
@@ -506,10 +506,10 @@ impl App {
                 }
                 if ui
                     .link(format!("@{}", concept_handle(&concept)))
-                    .on_hover_text("Open the graph that creates this concept")
+                    .on_hover_text("Open the concept editor")
                     .clicked()
                 {
-                    self.open_concept_graph(&concept.id);
+                    self.open_concept_editor(&concept.id);
                 }
                 ui.menu_button("Variant", |ui| {
                     let images: Vec<_> = self
