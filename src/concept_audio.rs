@@ -6,6 +6,7 @@ pub(super) struct State {
     key: String,
     target: Option<(String, String)>,
     draft: elevenlabs::Draft,
+    source_card: Option<(String, String)>,
     pending: Option<(String, String)>,
     result: Option<(String, String, String)>,
     audition: Option<String>,
@@ -18,7 +19,7 @@ pub struct Variant {
     pub alias: String,
 }
 
-fn alias(asset_id: &str) -> Option<String> {
+pub(super) fn alias(asset_id: &str) -> Option<String> {
     let id = uuid::Uuid::parse_str(asset_id).ok()?.simple().to_string();
     Some(format!("aud-{}", &id[..28]))
 }
@@ -94,6 +95,10 @@ impl Project {
 
 impl App {
     pub(super) fn concept_audio_tools(&mut self, ui: &mut egui::Ui, concept: &str) {
+        self.concept_audio_form(ui, concept, None);
+    }
+
+    pub(super) fn concept_audio_form(&mut self, ui: &mut egui::Ui, concept: &str, source: Option<(&str, &board_library::BoardCard)>) {
         let project = self.p().id.clone();
         let session = self
             .p()
@@ -113,15 +118,23 @@ impl App {
         let variants = node.audio_assets.clone();
         let take_number = variants.len() + 1;
         let target = (project.clone(), concept.to_owned());
-        if self.concept_audio.target.as_ref() != Some(&target) {
+        if source.is_some_and(|(board, card)| self.graph_video_active(board, &card.id)) && self.concept_audio.audition.take().is_some() {
+            self.concept_audio.preview.dismiss_inline();
+        }
+        let source_card = source.map(|(board, card)| (board.to_owned(), card.id.clone()));
+        if self.concept_audio.target.as_ref() != Some(&target) || self.concept_audio.source_card != source_card {
+            self.concept_audio.source_card = source_card;
             self.concept_audio.target = Some(target.clone());
-            self.concept_audio.draft = Default::default();
+            self.concept_audio.draft = source.map(|(board, card)| canvas_audio_editor::seed(self.p(), board, card)).unwrap_or_default();
             self.concept_audio.audition = None;
             self.concept_audio.preview.dismiss_inline();
         }
 
         ui.separator();
         ui.strong("Concept audio");
+        if source.is_some() && ui.add_enabled(self.concept_audio.pending.is_none(), egui::Button::new("Import audio take…")).clicked() {
+            self.import_concept_audio(target.clone(), session.clone());
+        }
         for asset in &audio {
             ui.push_id(&asset.id, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -137,6 +150,10 @@ impl App {
                         )
                         .clicked()
                     {
+                        if !playing && source.is_some() {
+                            self.close_card_video();
+                            self.ui.canvas_media.player.dismiss_inline();
+                        }
                         self.concept_audio.preview.dismiss_inline();
                         self.concept_audio.audition = (!playing).then(|| asset.id.clone());
                     }
@@ -152,6 +169,9 @@ impl App {
                     {
                         ui.ctx().copy_text(format!("@{alias}"));
                     }
+                    if source.is_some() && ui.small_button("Export original…").clicked() {
+                        self.export_original(asset);
+                    }
                 });
                 if self.concept_audio.audition.as_ref() == Some(&asset.id) {
                     self.concept_audio.preview.show_audio(ui, &asset.path);
@@ -159,7 +179,8 @@ impl App {
             });
         }
         egui::CollapsingHeader::new("Generate audio")
-            .id_salt(("concept-audio", concept))
+            .id_salt(("concept-audio", concept, source.map(|(_, card)| &card.id)))
+            .default_open(source.is_some())
             .show(ui, |ui| {
                 let state = &mut self.concept_audio;
                 let draft = &mut state.draft;
@@ -205,13 +226,29 @@ impl App {
                 if state.pending.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Generating one ElevenLabs take…");
+                        ui.label("Preparing audio take…");
                     });
                 }
                 if let Some((_, _, result)) = state.result.as_ref().filter(|(p, n, _)| p == &target.0 && n == &target.1) {
                     ui.label(result);
                 }
             });
+    }
+
+    fn import_concept_audio(&mut self, target: (String, String), session: String) {
+        self.concept_audio.pending = Some(target);
+        self.concept_audio.result = None;
+        let root = self.root.clone();
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let result = match rfd::AsyncFileDialog::new().add_filter("Audio", &["mp3", "wav", "flac"]).pick_file().await {
+                Some(file) => tokio::task::spawn_blocking(move || {
+                    canvas_audio_editor::import_audio(file.path(), &root, &session)
+                }).await.unwrap_or_else(|_| Err("Audio import was interrupted.".into())),
+                None => Err("Audio import cancelled.".into()),
+            };
+            let _ = tx.send(Event::ConceptAudioFinished(result));
+        });
     }
 
     pub(super) fn finish_concept_audio(&mut self, result: Result<Asset, String>) {

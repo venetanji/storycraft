@@ -307,7 +307,7 @@ session's tool catalog; the connected provider schemas were used directly.
 
 Open **Concepts → Graph** and choose the canvas for the project's concepts. The
 native story graph remains available in the same picker. Under **Production → Graph**, choose an episode, then link one or more saved canvases.
-Each episode remembers its active canvas. Select a card to edit its Studio node settings in the right panel. **Generate new take** quotes that node. Confirm the displayed credits to run it, then choose **Use on node** beside the desired output. **Open storyboard shot** opens local shot details. The left drawer holds episode, canvas and scene navigation.
+Each episode remembers its active canvas. Select a card to edit its Studio node settings in the right panel. **Regenerate** quotes that node. For supplied footage, choose **Enable regeneration on this node** first. The scope picker also supports downstream nodes and the entire canvas. Confirm the displayed credits to run it, then choose **Use on node** beside the desired output. **Open storyboard shot** opens local shot details. The left drawer holds episode, canvas and scene navigation.
 
 **Load canvas** accepts a Studio canvas URL or ID through the configured Studio
 MCP connection. It also opens an exported canvas plan, story graph manifest or

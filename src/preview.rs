@@ -29,7 +29,7 @@ pub struct Snapshot {
 }
 enum Command {
     Load(PathBuf, u64),
-    LoadAudio(PathBuf, u64),
+    LoadAudio(PathBuf, u64, bool),
     LoadAt {
         path: PathBuf,
         token: u64,
@@ -104,10 +104,11 @@ struct PreparedSource {
     token: u64,
 }
 
-enum Presentation {
+enum Presentation<'a> {
     Standard,
-    Inline,
+    Inline(Option<&'a std::path::Path>),
     Audio,
+    InlineAudio,
     Sequencer,
 }
 
@@ -168,14 +169,32 @@ impl VideoPreview {
         self.show_inner(ui, path, Vec2::new(ui.available_width(), 70.), None, None, Presentation::Audio);
     }
 
-    pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
+    pub fn show_inline_audio(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) {
         self.prepared.clear();
-        self.show_inner(ui, path, bounds, None, None, Presentation::Inline)
+        self.show_inner(ui, path, bounds, None, None, Presentation::InlineAudio);
+    }
+
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
+        self.show_inline_with_poster(ui, path, bounds, None)
+    }
+
+    pub fn show_inline_with_poster(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &str,
+        bounds: Vec2,
+        poster: Option<&std::path::Path>,
+    ) -> egui::Rect {
+        self.prepared.clear();
+        self.show_inner(ui, path, bounds, None, None, Presentation::Inline(poster))
             .picture_rect
     }
 
     pub fn dismiss_inline(&mut self) {
         self.pause();
+        self.worker = None;
+        self.texture = None;
+        self.snapshot.frame = None;
         self.source = None;
     }
     #[allow(dead_code)] // Retained for callers that provide source transport directly.
@@ -285,9 +304,9 @@ impl VideoPreview {
         max_size: Vec2,
         control: Option<PlaybackControl<'_>>,
         transport: Option<Transport>,
-        presentation: Presentation,
+        presentation: Presentation<'_>,
     ) -> ControlledPreview {
-        let inline = matches!(presentation, Presentation::Inline);
+        let inline = matches!(presentation, Presentation::Inline(_));
         let sequencer = matches!(presentation, Presentation::Sequencer);
         self.last_shown = Instant::now();
         self.hidden_paused = false;
@@ -360,8 +379,8 @@ impl VideoPreview {
                             position: 0.,
                             playing: true,
                         }
-                    } else if matches!(presentation, Presentation::Audio) {
-                        Command::LoadAudio(path, self.token)
+                    } else if matches!(presentation, Presentation::Audio | Presentation::InlineAudio) {
+                        Command::LoadAudio(path, self.token, matches!(presentation, Presentation::InlineAudio))
                     } else {
                         Command::Load(path, self.token)
                     }
@@ -428,7 +447,7 @@ impl VideoPreview {
             max_size.x.min(ui.available_width()).max(1.),
             max_size.y.max(1.),
         );
-        let rect = if inline || sequencer {
+        let rect = if inline || sequencer || matches!(presentation, Presentation::InlineAudio) {
             let (rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 4., Color32::BLACK);
@@ -444,7 +463,9 @@ impl VideoPreview {
                 );
                 fitted
             } else {
-                if transport.is_none() {
+                if let Presentation::Inline(Some(poster)) = presentation {
+                    crate::video_posters::paint(ui, rect, poster);
+                } else if transport.is_none() && !matches!(presentation, Presentation::InlineAudio) {
                     if let Some(path) = self.source.as_deref() {
                         paint_loading_poster(ui, rect, path);
                     }
@@ -663,7 +684,8 @@ fn run(
                 Ok(load @ (Command::Load(..) | Command::LoadAudio(..) | Command::LoadAt { .. })) => {
                     needs_video_frame = !matches!(load, Command::LoadAudio(..));
                     let (path, token, position, playing) = match load {
-                        Command::Load(path, token) | Command::LoadAudio(path, token) => (path, token, 0., false),
+                        Command::Load(path, token) => (path, token, 0., false),
+                        Command::LoadAudio(path, token, playing) => (path, token, 0., playing),
                         Command::LoadAt {
                             path,
                             token,
@@ -1034,6 +1056,8 @@ mod tests {
         );
         preview.dismiss_inline();
         assert!(matches!(commands.try_recv().unwrap(), Command::Pause(true)));
+        assert!(matches!(commands.try_recv().unwrap(), Command::Stop));
+        assert!(preview.worker.is_none());
     }
 
     #[test]
@@ -1428,12 +1452,17 @@ mod tests {
             .arg(&path)
             .status().unwrap().success());
         let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
-        worker.tx.send(Command::LoadAudio(path, 1)).unwrap();
+        worker.tx.send(Command::LoadAudio(path.clone(), 1, false)).unwrap();
         let loaded = wait(&worker, |s| s.token == 1 && !s.loading && s.duration > 0.9);
         assert!(loaded.paused && loaded.frame.is_none());
         worker.tx.send(Command::Pause(false)).unwrap();
         let playing = wait(&worker, |s| s.token == 1 && s.position > 0.1);
         assert!(playing.frame.is_none());
+        worker.tx.send(Command::LoadAudio(path, 2, true)).unwrap();
+        let inline = wait(&worker, |s| s.token == 2 && !s.paused && s.position > 0.1);
+        assert!(inline.frame.is_none());
+        worker.tx.send(Command::Pause(true)).unwrap();
+        wait(&worker, |s| s.token == 2 && s.paused);
     }
 
     #[test]

@@ -40,13 +40,14 @@ pub(super) enum StoryboardView {
 pub(super) enum CardSurface {
     Library,
     Storyboard(String),
+    Graph { board: String, node: String },
 }
 
 #[derive(PartialEq)]
 pub(super) struct CardVideo {
-    project: String,
-    asset: String,
-    surface: CardSurface,
+    pub(super) project: String,
+    pub(super) asset: String,
+    pub(super) surface: CardSurface,
 }
 
 #[derive(Default)]
@@ -898,25 +899,13 @@ impl App {
         || (self.page == Page::Canvas && self.design.view == design_library::DesignView::Library && self.ui.story.graph)
     }
 
-    fn add_shot_control(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let label =
-            self.selected_scene
-                .as_deref()
-                .and_then(|id| self.p().scenes.iter().find(|scene| scene.id == id))
-                .or_else(|| {
-                    self.p().scenes.iter().find(|scene| {
-                        self.collection.is_empty() || scene.collection == self.collection
-                    })
-                })
-                .map_or_else(
-                    || "Add shot".to_owned(),
-                    |scene| format!("Add shot to {}", scene.title),
-                );
-        let response = action_row(ui, Vec2::splat(28.), Icon::Plus, &label, None, false, true);
-        if response.clicked() {
-            self.add_shot();
-        }
-        response
+    fn add_shot_tile(&mut self, ui: &mut egui::Ui, scene: &Scene, size: Vec2) -> egui::Response {
+        let label=format!("Add shot to {}",scene.title);
+        let response=ui.add_sized(size,egui::Button::new("").fill(FIELD).stroke(Stroke::new(1_f32,BORDER)));
+        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,&label));
+        paint_icon(ui.painter(),response.rect.center(),Icon::Plus,if response.hovered(){TEXT}else{MUTED},1.3);
+        if response.clicked(){self.add_shot_in_scene(&scene.id);}
+        response.on_hover_text(label)
     }
 
     fn outline_open(&self, width: f32) -> bool {
@@ -1175,10 +1164,7 @@ impl App {
                             }
                         }
                         Page::Storyboard => {
-                            ui.horizontal(|ui| {
-                                self.add_shot_control(ui);
-                                ui.label(RichText::new("Shot list").strong());
-                            });
+                            ui.label(RichText::new("Shot list").strong());
                             ui.add_space(4.);
                             self.collection_picker(ui);
                             ui.add(
@@ -2377,16 +2363,21 @@ impl App {
         }
     }
 
-    pub(super) fn close_hidden_card_video(&mut self, compact: bool) {
+    pub(super) fn close_hidden_card_video(&mut self, width: f32) {
         let hidden = self.ui.card_video.as_ref().is_some_and(|playback| {
             self.ui.settings_open
                 || playback.project != self.p().id
                 || match &playback.surface {
                     CardSurface::Library => !matches!(self.page, Page::Library | Page::Generate),
+                    CardSurface::Graph { board, .. } => {
+                        !self.graph_board_visible(board)
+                            || (width < 900. && self.show_inspector == Some(true)
+                                && !self.split_inspector(width) && self.has_inspector())
+                    }
                     CardSurface::Storyboard(_) => {
                         self.page != Page::Storyboard
                             || self.ui.storyboard_view != StoryboardView::Board
-                            || (self.show_inspector == Some(true) && compact)
+                            || (self.show_inspector == Some(true) && width < 900.)
                     }
                 }
         });
@@ -2838,11 +2829,6 @@ impl App {
                     self.ui.story.panel = None;
                     self.show_inspector = Some(false);
                 }
-                if !graph {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.add_shot_control(ui);
-                    });
-                }
             }
         });
         ui.add_space(4.);
@@ -2862,7 +2848,7 @@ impl App {
         let shots = self.visible_shots();
         if shots.is_empty() {
             self.collection_picker(ui);
-            self.add_shot_control(ui);
+            if ui.button("Back to shot list").clicked(){self.ui.storyboard_view=StoryboardView::Board;}
             empty_state(
                 ui,
                 "Plan this scene",
@@ -3372,7 +3358,7 @@ impl App {
                         && Self::approved_shot_video(shot, &assets)
                             .is_some_and(|a| a.id == playing.asset)
                 }),
-                CardSurface::Library => false,
+                CardSurface::Library | CardSurface::Graph { .. } => false,
             })
         {
             self.close_card_video();
@@ -3383,7 +3369,7 @@ impl App {
                 "{} scenes / {} shots / {:.1} seconds",
                 scenes
                     .iter()
-                    .filter(|scene| shots.iter().any(|shot| shot.scene == scene.id))
+                    .filter(|scene| self.selected_scene.as_ref().is_none_or(|id|id==&scene.id))
                     .count(),
                 shots.len(),
                 shots.iter().map(|s| s.duration).sum::<f32>()
@@ -3391,27 +3377,12 @@ impl App {
             .size(13.)
             .color(MUTED),
         );
-        if shots.is_empty() {
-            empty_state(
-                ui,
-                "No shots in this view",
-                "Add a shot, choose another scene, or import a project or script.",
-                Icon::Board,
-            );
-            if let Some(key) = self.selected_scene.clone() {
-                if let Some(index) = self.p().scenes.iter().position(|s| s.id == key) {
-                    ui.label("Scene name");
-                    ui.add(line_edit(&mut self.pm().scenes[index].title));
-                }
-            }
+        if scenes.is_empty() {
+            empty_state(ui,"No scenes in this collection","Add a scene to start its shot list.",Icon::Board);
             return;
         }
-        if self
-            .selected_shot
-            .as_ref()
-            .is_none_or(|id| !shots.iter().any(|s| &s.id == id))
-        {
-            self.selected_shot = Some(shots[0].id.clone());
+        if self.selected_shot.as_ref().is_none_or(|id| !shots.iter().any(|s| &s.id==id)) {
+            self.selected_shot=shots.first().map(|s|s.id.clone());
         }
         egui::ScrollArea::vertical()
             .id_salt("storyboard_cards")
@@ -3422,9 +3393,7 @@ impl App {
                     .max(140.);
                 for scene in scenes {
                     let group: Vec<_> = shots.iter().filter(|s| s.scene == scene.id).collect();
-                    if group.is_empty() {
-                        continue;
-                    }
+                    if self.selected_scene.as_ref().is_some_and(|id|id!=&scene.id){continue;}
                     ui.add_space(12.);
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
@@ -3492,6 +3461,7 @@ impl App {
                                     ui.end_row();
                                 }
                             }
+                            self.add_shot_tile(ui, &scene, Vec2::new(width+24.,width*9./16.+78.));
                         });
                 }
             });
@@ -3801,6 +3771,8 @@ mod production_tests {
         let other_scene = app.add_scene();
         let intended_scene = app.add_scene();
         assert_ne!(other_scene, intended_scene);
+        app.selected_scene=Some(other_scene);
+        let target=app.p().scenes.iter().find(|s|s.id==intended_scene).unwrap().clone();
         let center = std::cell::Cell::new(Pos2::ZERO);
         let mut frame = |events| {
             let _ = ctx.run(
@@ -3810,7 +3782,7 @@ mod production_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        center.set(app.add_shot_control(ui).rect.center());
+                        center.set(app.add_shot_tile(ui,&target,Vec2::new(220.,180.)).rect.center());
                     });
                 },
             );
@@ -3998,7 +3970,7 @@ mod production_tests {
         assert!(matches!(&app.ui.card_video, Some(card)
             if card.asset == "approved" && card.surface == CardSurface::Storyboard("shot".into())));
         app.ui.storyboard_view = StoryboardView::Generations;
-        app.close_hidden_card_video(false);
+        app.close_hidden_card_video(1000.);
         assert!(app.ui.card_video.is_none());
     }
 

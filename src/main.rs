@@ -6,6 +6,7 @@ mod app_runtime;
 mod bfl;
 mod canvas;
 mod canvas_media;
+mod canvas_audio_editor;
 mod character_sheet;
 mod codex_chat;
 mod concept_audio;
@@ -528,20 +529,22 @@ impl App {
             });
         }
     }
+    #[cfg(test)]
     fn add_shot(&mut self) {
-        let n = self.p().shots.len() + 1;
-        let scene = self.ensure_scene();
-        let shot = Shot {
-            id: id(),
-            scene,
-            title: format!("Shot {n:02}"),
-            description: String::new(),
-            duration: 4.,
-            asset: None,
-            ..Default::default()
-        };
-        self.selected_shot = Some(shot.id.clone());
-        self.pm().shots.push(shot);
+        let scene=self.ensure_scene();
+        self.add_shot_in_scene(&scene);
+    }
+
+    fn add_shot_in_scene(&mut self, scene: &str) {
+        let Some(scene_index)=self.p().scenes.iter().position(|s|s.id==scene) else {return};
+        self.checkpoint();
+        let project=self.p();
+        let insert=project.shots.iter().rposition(|s|s.scene==scene).map(|i|i+1)
+            .or_else(||project.shots.iter().position(|s|project.scenes[scene_index+1..].iter().any(|later|later.id==s.scene)))
+            .unwrap_or(project.shots.len());
+        let shot=Shot {id:id(),scene:scene.to_owned(),title:format!("Shot {:02}",project.shots.len()+1),duration:4.,..Default::default()};
+        self.selected_shot=Some(shot.id.clone());
+        self.pm().shots.insert(insert,shot);
         self.save();
     }
     fn import_script(&mut self) {
@@ -1604,7 +1607,7 @@ impl eframe::App for App {
         let dt = self.last_frame.elapsed().as_secs_f64();
         self.last_frame = Instant::now();
         self.header(ctx);
-        self.close_hidden_card_video(ctx.screen_rect().width() < 900.);
+        self.close_hidden_card_video(ctx.screen_rect().width());
         if !matches!(self.page, Page::Sequencer) {
             self.play = false;
         }

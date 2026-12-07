@@ -18,6 +18,10 @@ pub struct NodeRun {
     #[serde(default)]
     pub(super) status: String,
     #[serde(default)]
+    pub(super) mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) steps: Vec<Value>,
+    #[serde(default)]
     pub(super) outputs: Vec<Value>,
 }
 
@@ -39,6 +43,8 @@ struct Editor {
     preview: Option<String>,
     library_id: String,
     recovery_id: String,
+    scope: String,
+    native: bool,
 }
 #[derive(Default)]
 pub(super) struct NodeControls {
@@ -321,6 +327,9 @@ impl App {
                                 };
                                 if let Some(run) = run {
                                     run.run_id = run_id.into();
+                                    if let Some(steps) = r["steps"].as_array() {
+                                        run.steps = steps.clone();
+                                    }
                                     run.status = r["status"].as_str().unwrap_or("submitted").into();
                                     if let Some(outputs) = r["outputs"].as_array() {
                                         run.outputs = outputs.clone();
@@ -360,7 +369,7 @@ impl App {
             if editor.pending.is_none() && editor.next_poll.is_some_and(|t| Instant::now() >= t) {
                 editor.next_poll = None;
                 if let Some(run) = card.runs.last().filter(|r| !r.run_id.is_empty()) {
-                    editor.start(key, json!({"action":"status","runId":run.run_id}), ctx);
+                    editor.start(key, json!({"action":"status","runId":run.run_id,"mode":if run.mode.is_empty(){"node"}else{&run.mode}}), ctx);
                 }
             }
         }
@@ -391,19 +400,89 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let asset = card.local_asset.as_ref().or_else(|| {
+            card.selected_asset.as_ref().and_then(|rid| {
+                self.p()
+                    .assets
+                    .iter()
+                    .find(|a| a.remote_asset_id.as_ref() == Some(rid))
+                    .map(|a| &a.id)
+            })
+        });
+        let shot = card
+            .local_shot
+            .as_ref()
+            .and_then(|id| self.p().shots.iter().position(|s| &s.id == id))
+            .or_else(|| {
+                asset.and_then(|id| {
+                    self.p().shots.iter().position(|s| {
+                        [&s.anchor_asset, &s.video_asset, &s.asset]
+                            .iter()
+                            .any(|v| v.as_ref() == Some(id))
+                    })
+                })
+            });
+        let concept = card
+            .local_concept
+            .as_ref()
+            .and_then(|id| {
+                self.p()
+                    .nodes
+                    .iter()
+                    .position(|n| &n.id == id && n.concept_kind.is_some())
+            })
+            .or_else(|| {
+                asset.and_then(|id| {
+                    self.p()
+                        .nodes
+                        .iter()
+                        .position(|n| n.concept_kind.is_some() && n.asset.as_ref() == Some(id))
+                })
+            });
+        let linked = shot.is_some() || concept.is_some();
         let key_id = (&key.project, board, &card.id);
         let mut request = None;
         let mut media = None;
-        let editor = self.ui.studio_nodes.editors.entry(key.clone()).or_default();
         ui.heading(&card.name);
-        ui.weak(format!("Studio · {}", card.kind));
+        if card.kind == "audio" {
+            self.canvas_audio_editor(ui, board, card);
+        }
+        let editor = self.ui.studio_nodes.editors.entry(key.clone()).or_default();
+        if editor.scope.is_empty() {
+            editor.scope = "node".into();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut editor.native, false, "Canvas controls");
+            if linked && card.kind != "audio" {
+                ui.selectable_value(&mut editor.native, true, "Scene controls");
+            }
+        });
+        if editor.native && linked && card.kind != "audio" {
+            if let Some(index) = shot {
+                ui.allocate_ui(
+                    Vec2::new(
+                        ui.available_width(),
+                        (ui.ctx().screen_rect().height() - 170.).max(320.),
+                    ),
+                    |ui| self.shot_inspector(ui, index),
+                );
+            } else if let Some(index) = concept {
+                self.concept_inspector(ui, index);
+            }
+            return;
+        }
         {
             if !editor.error.is_empty() {
                 ui.colored_label(egui::Color32::LIGHT_RED, &editor.error);
             }
             let busy = editor.pending.is_some();
             if busy {
-                ui.weak(format!("Studio · {}", editor.pending.as_ref().unwrap().0));
+                let action = &editor.pending.as_ref().unwrap().0;
+                ui.weak(if action == "read" {
+                    "Loading node settings…".into()
+                } else {
+                    format!("Studio · {action}")
+                });
             }
             if editor.read.is_none() && !busy && editor.error.is_empty() && !cfg!(test) {
                 request = Some(json!({"action":"read"}));
@@ -414,7 +493,33 @@ impl App {
             ui.add_enabled_ui(!busy,|ui|{
                 if ui.button(if dirty {"Discard edits and reload"}else{"Refresh node"}).clicked(){request=Some(json!({"action":"read"}));}
                 if let Some(read)=read{
-                    ui.collapsing("Node settings",|ui|{
+                    let changes=editor.draft!=read["settings"];
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("Rerun");
+                        egui::ComboBox::from_id_salt((key_id,"scope")).selected_text(match editor.scope.as_str(){"all"=>"Entire canvas","downstream"=>"From this node",_=>"This node"}).show_ui(ui,|ui|{
+                            for (v,label) in [("node","This node"),("downstream","From this node"),("all","Entire canvas")] {
+                                if ui.selectable_value(&mut editor.scope,v.into(),label).changed(){editor.quote=None;}
+                            }
+                        });
+                    });
+                    if editor.scope=="node" && read["generatable"]!=true {
+                        if matches!(card.kind.as_str(),"image"|"video"|"sheet"|"tool") {
+                            if ui.add_enabled(!changes,egui::Button::new("Enable regeneration on this node")).on_hover_text("Keep the current take and enable new takes from this node’s settings.").clicked(){
+                                request=Some(json!({"action":"save","settings":{"supplied":false},"operationId":id(),"expectedRevision":version}));
+                            }
+                        }
+                    } else if let Some(q)=&editor.quote {
+                        let credits=q["maxCredits"].as_f64().unwrap_or(0.);
+                        let steps=q["steps"].as_array().map(Vec::len).unwrap_or(0);
+                        ui.label(format!("{steps} steps · {} waiting",q["waiting"]));
+                        let label=match editor.scope.as_str(){"all"=>"Run entire canvas","downstream"=>"Run from this node",_=>"Regenerate"};
+                        if ui.add_enabled(!changes,interface::primary_button(&format!("{label} · {credits} credits"))).clicked(){
+                            request=Some(json!({"action":"run","mode":editor.scope,"approvedQuote":q,"operationId":id()}));
+                        }
+                    }else if ui.add_enabled(!changes,interface::primary_button(match editor.scope.as_str(){"all"=>"Quote entire canvas","downstream"=>"Quote downstream steps",_=>"Regenerate…"})).clicked(){
+                        request=Some(json!({"action":"quote","mode":editor.scope,"fresh":true}));
+                    }
+                    egui::CollapsingHeader::new("Node settings").id_salt((key_id,"settings")).default_open(true).show(ui,|ui|{
                     if let Some(schema)=read["schema"]["properties"].as_object(){
                         for (k,s) in schema{
                             let mut v=editor.draft.get(k).cloned().unwrap_or(Value::Null);
@@ -429,25 +534,26 @@ impl App {
                         request=Some(json!({"action":"save","expectedRevision":version,"settings":patch,"operationId":id()}));
                     }
                     });
-                    let changes=editor.draft!=read["settings"];
-                    if read["generatable"]==true{
-                        ui.separator();
-                        if let Some(q)=&editor.quote {
-                            let credits=q["maxCredits"].as_f64().unwrap_or(0.);
-                            if ui.button(format!("Generate · {credits} credits")).clicked(){request=Some(json!({"action":"run","approvedQuote":q,"operationId":id()}));}
-                        }else if ui.add_enabled(!changes,egui::Button::new("Generate new take…")).clicked(){request=Some(json!({"action":"quote","fresh":true}));}
-                    }
                     ui.separator();ui.strong("Outputs");
                     let mut outputs=Vec::new();
                     for (i,run) in card.runs.iter().enumerate().rev(){
                         ui.horizontal_wrapped(|ui|{
                             ui.label(format!("Run {} · {}",i+1,run.status));
-                            if !run.run_id.is_empty() && ui.small_button("Check status").clicked(){request=Some(json!({"action":"status","runId":run.run_id}));}
+                            if !run.run_id.is_empty() && ui.small_button("Check status").clicked(){request=Some(json!({"action":"status","runId":run.run_id,"mode":if run.mode.is_empty(){"node"}else{&run.mode}}));}
                         });
                         if run.run_id.is_empty(){
                             ui.label(format!("Operation {}",run.operation));
                             ui.add(interface::line_edit(&mut editor.recovery_id).hint_text("Recover by run ID"));
                             if ui.add_enabled(uuid::Uuid::parse_str(&editor.recovery_id).is_ok(),egui::Button::new("Check run")).clicked(){request=Some(json!({"action":"status","runId":editor.recovery_id}));}
+                        }
+                        if run.steps.len()>1 {
+                            ui.collapsing(format!("{} run steps",run.steps.len()),|ui|{
+                                for step in &run.steps{
+                                    let id=step["nodeId"].as_str().unwrap_or_default();
+                                    let label=inputs.iter().find(|(i,_)|i==id).map(|(_,n)|n.as_str()).unwrap_or(&card.name);
+                                    ui.label(format!("{} · {}",label,step["status"].as_str().unwrap_or_default()));
+                                }
+                            });
                         }
                         for o in &run.outputs{outputs.push((o,Some(run.run_id.as_str())));}
                     }
@@ -488,7 +594,9 @@ impl App {
             .as_deref()
             .filter(|id| self.p().nodes.iter().any(|n| n.id == *id))
         {
-            ui.collapsing("Concept audio", |ui| self.concept_audio_tools(ui, concept));
+            if card.kind != "audio" {
+                ui.collapsing("Concept audio", |ui| self.concept_audio_tools(ui, concept));
+            }
         }
         if let Some(shot) = card
             .local_shot
@@ -525,6 +633,7 @@ impl App {
                 target.runs.push(NodeRun {
                     operation: args["operationId"].as_str().unwrap().into(),
                     status: "Submitting".into(),
+                    mode: args["mode"].as_str().unwrap_or("node").into(),
                     ..Default::default()
                 });
                 if !self.save() {
