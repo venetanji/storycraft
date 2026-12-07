@@ -117,7 +117,7 @@ lines.on('line',line=>{
   await fixture(async(socket,requests)=>{
     const client=new Client({name:'packaged-bulk-qa',version:'1'});
     try {
-      await client.connect(new StdioClientTransport({command:process.execPath,args:[join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture'},stderr:'pipe'}));
+      await client.connect(new StdioClientTransport({command:process.execPath,args:[join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'}));
       const tools=await client.listTools();assert.ok(tools.tools.some(t=>t.name==='storycraft_canvas_inspect'));
       const inspect=await client.callTool({name:'storycraft_canvas_inspect',arguments:{project_id:'project',canvas_id:'board',node_ids:['shot'],previews:[{node_id:'sheet',asset_id:'chosen-sheet'}]}});
       assert.equal(inspect.isError,undefined,JSON.stringify(inspect));assert.equal(inspect.structuredContent.references[0].selections.image.assetId,'chosen-sheet');
