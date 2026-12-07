@@ -63,7 +63,7 @@ pub(super) fn query(text: &str, cursor: usize) -> Option<(Range<usize>, String)>
     Some((start..tail, value.to_ascii_lowercase()))
 }
 
-fn mention_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+pub(super) fn mention_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     text.char_indices().filter_map(move |(start, c)| {
         if c != '@'
             || (start > 0
@@ -114,7 +114,11 @@ pub(super) fn referenced_with_aliases<'a>(
         if attached.contains(&word) {
             continue;
         }
-        let node = resolve_handle(project, word)?;
+        let node = if concept_audio::is_alias(word) {
+            project.concept_audio_reference(word)?.0
+        } else {
+            resolve_handle(project, word)?
+        };
         if !found.iter().any(|n: &&Node| n.id == node.id) {
             found.push(node);
         }
@@ -186,7 +190,13 @@ fn prompt_layout(
             job.append(&text[offset..range.start], 0., normal.clone());
         }
         let mut format = normal.clone();
-        if resolve_handle(project, &text[range.start + 1..range.end]).is_ok() {
+        let name = &text[range.start + 1..range.end];
+        let resolved = if concept_audio::is_alias(name) {
+            project.concept_audio_reference(name).is_ok()
+        } else {
+            resolve_handle(project, name).is_ok()
+        };
+        if resolved {
             format.color = Color32::from_rgb(111, 196, 255);
             format.background = Color32::from_rgb(13, 47, 70);
         } else {
@@ -302,7 +312,11 @@ impl App {
             .filter(|n| {
                 n.concept_kind.is_some()
                     && (concept_handle(n).to_ascii_lowercase().contains(&search)
-                        || n.title.to_ascii_lowercase().contains(&search))
+                        || n.title.to_ascii_lowercase().contains(&search)
+                        || self.p().concept_audio_assets(n).is_ok_and(|assets| assets.iter().any(|asset| {
+                            asset.name.to_ascii_lowercase().contains(&search)
+                                || n.audio_assets.iter().any(|variant| variant.alias.contains(&search))
+                        })))
             })
             .cloned()
             .collect();
@@ -321,6 +335,7 @@ impl App {
                 self.p()
                     .reference_assets_for_node(&n.id)
                     .map_or(0, |images| images.len())
+                    + self.p().concept_audio_assets(n).map_or(0, |audio| audio.len())
             })
             .sum::<usize>();
         let mut selected = previous
@@ -386,7 +401,7 @@ impl App {
                         );
                         return;
                     }
-                    ui.label(RichText::new("Attach concept image").small());
+                    ui.label(RichText::new("Attach concept media").small());
                     egui::ScrollArea::vertical()
                         .id_salt(editor_id.with("suggestions"))
                         .min_scrolled_height(0.)
@@ -405,7 +420,10 @@ impl App {
                                             vec![]
                                         }
                                     };
-                                if images.is_empty()
+                                let audio = self.p().concept_audio_assets(&concept)
+                                    .map(|assets| assets.into_iter().cloned().collect::<Vec<_>>())
+                                    .unwrap_or_default();
+                                if images.is_empty() && audio.is_empty()
                                     && ui
                                         .button(format!("@{handle} / Create image in graph"))
                                         .clicked()
@@ -437,7 +455,7 @@ impl App {
                                                 || response.clicked()
                                                 || (accept && row == selected))
                                         {
-                                            picked = Some((concept.clone(), image.id.clone()));
+                                            picked = Some((concept.clone(), image.id.clone(), handle.clone(), Kind::Image));
                                         }
                                         if row == selected && (move_down || move_up) {
                                             response.scroll_to_me(Some(egui::Align::Center));
@@ -447,6 +465,22 @@ impl App {
                                         }
                                         row += 1;
                                     });
+                                }
+                                for asset in audio {
+                                    let Some(variant) = concept.audio_assets.iter().find(|variant| variant.asset_id == asset.id) else { continue };
+                                    let alias = variant.alias.clone();
+                                    let available = self.p().concept_audio_reference(&alias).is_ok()
+                                        && std::path::Path::new(&asset.path).is_file();
+                                    let response = ui.add_enabled(available,
+                                        egui::Button::new(format!("{} / {} / Audio", concept.title, asset.name))
+                                            .wrap().selected(row == selected));
+                                    if available && (response.clicked() || (accept && row == selected)) {
+                                        picked = Some((concept.clone(), asset.id, alias, Kind::Audio));
+                                    }
+                                    if row == selected && (move_down || move_up) {
+                                        response.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    row += 1;
                                 }
                             }
                         });
@@ -462,17 +496,19 @@ impl App {
                 },
             )
         });
-        if let Some((concept, image)) = picked {
-            if let Some(shot) = shot {
-                self.checkpoint();
-                if let Err(error) = self.pm().bind_concept_variant(&concept.id, shot, &image) {
-                    self.notice = error;
-                    return;
+        if let Some((concept, asset, alias, kind)) = picked {
+            if kind == Kind::Image {
+                if let Some(shot) = shot {
+                    self.checkpoint();
+                    if let Err(error) = self.pm().bind_concept_variant(&concept.id, shot, &asset) {
+                        self.notice = error;
+                        return;
+                    }
+                } else {
+                    self.generation_variants.insert(concept.id.clone(), asset);
                 }
-            } else {
-                self.generation_variants.insert(concept.id.clone(), image);
             }
-            let cursor = insert_mention(text, range, &concept_handle(&concept));
+            let cursor = insert_mention(text, range, &alias);
             output
                 .state
                 .cursor
@@ -707,6 +743,7 @@ mod tests {
                 control_boundaries: Default::default(),
                 controller: None,
                 file_task: None,
+                concept_audio: Default::default(),
             };
             let editor = egui::Id::new("clipped-mention-editor");
             let mut state = egui::text_edit::TextEditState::default();
@@ -885,6 +922,39 @@ mod tests {
                 |data| data.get_temp::<Suggestions>(fixture.editor.with("concept_suggestions"))
             )
             .is_none());
+    }
+
+    #[test]
+    fn native_autocomplete_inserts_the_exact_audio_variant_without_binding_an_image() {
+        let mut fixture = AutocompleteFixture::new();
+        let concept = fixture.concept.clone();
+        let mut aliases = Vec::new();
+        for (index, label) in ["First Voice", "Second Voice"].into_iter().enumerate() {
+            let asset_id = model::id();
+            let alias = format!("aud-{:028}", index + 1);
+            let path = fixture._directory.path().join(format!("{asset_id}.mp3"));
+            std::fs::write(&path, b"UI fixture").unwrap();
+            let project = fixture.app.pm();
+            project.assets.push(Asset {
+                id: asset_id.clone(), name: label.into(), path: path.to_string_lossy().into(),
+                kind: Kind::Audio, ..Default::default()
+            });
+            let node = project.nodes.iter_mut().find(|n| n.id == concept).unwrap();
+            node.asset = None;
+            node.reference_assets.clear();
+            node.audio_assets.push(concept_audio::Variant { asset_id, alias: alias.clone() });
+            aliases.push(alias);
+        }
+        fixture.frame(vec![]);
+        let (output, _) = fixture.frame(vec![]);
+        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => text.galley.text().contains("Second Voice"),
+            _ => false,
+        }));
+        fixture.key(egui::Key::ArrowDown);
+        fixture.key(egui::Key::Enter);
+        assert_eq!(fixture.text, format!("@{} ", aliases[1]));
+        assert!(fixture.app.p().shots[0].concept_variants.is_empty());
     }
 
     #[test]

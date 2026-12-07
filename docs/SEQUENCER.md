@@ -35,6 +35,39 @@ packet padding changes the verified audio length at arbitrary frame boundaries.
 The desktop viewer plays that format; browser compatibility can vary. Existing
 exports without gaps keep their AAC audio.
 
+## Editable FilmCraft export
+
+In **Sequencer → FilmCraft export**, select a shot then choose **Add an audio
+take at the selected shot**. Place the approved Concept take from the library
+as **Approved voice** or **Sound effect**. Set its offset relative to the
+selected shot. A take can continue across cuts and is trimmed to the end of the
+exported cut. Multiple overlapping placements use separate tracks. Placements
+are staged for the current Sequencer scope until you leave that scope or close
+Storycraft.
+
+Choose **Export to FilmCraft…** and select the parent folder. Open the new
+`Storycraft.otio` in FilmCraft, keeping its `media/` folder beside it when
+moving the edit. The export carries selected picture, source trims, intentional
+black gaps and the exact chosen audio files. Shots overlapped by explicitly
+placed approved voice have their first embedded soundtrack copied to a muted
+track you can unmute. That soundtrack plays on the ordinary source audio
+track elsewhere. Sound effects and generation references alone preserve
+the ordinary source audio.
+
+The export uses a 24 fps cut and requires FFmpeg and ffprobe. A short picture
+source is followed by black for the remainder of its slot. The original video
+is bundled alongside any extracted soundtrack. OTIO carries the picture and
+audio edit. Scene locator graphics, grading, compositing and mixer automation
+stay with their original projects.
+
+The synthetic fixture exercises the importer at
+[FilmCraft commit 121dac2](https://github.com/storytold/filmcraft/commit/121dac26d0e09b823260fea4cfd5136353d53688).
+To reproduce the import, copy `tests/fixtures/filmcraft_otio_check.rs` into
+`crates/interchange/examples/` of that FilmCraft checkout. Build it with
+`cargo build --locked -p filmcraft-interchange --example storycraft_otio_check`.
+In Storycraft, set `STORYCRAFT_OTIO_FIXTURE_CHECKER` to that executable's
+absolute path and run `cargo test --locked file_task_exports_portable_edit`.
+
 ## Dialogue replacement
 
 Import a local audio file or have an agent import an audio result via the existing

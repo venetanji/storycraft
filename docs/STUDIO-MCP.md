@@ -99,7 +99,7 @@ Standalone canvas input nodes can carry image, audio or video assets into an
 Omni shot. An explicit `reference_name` binds exactly one selected asset under
 that alias, scoped to the connected shot. The authored prompt is preserved;
 unknown or duplicate aliases fail instead of becoming text-only references.
-Concept appearance and concept design graphs still require images. Image
+Concept appearance references use images. Image
 generation and keyframe-only video models reject attached audio/video guides.
 
 Preparation fingerprints files inside the active workspace's `assets/`, with
@@ -211,6 +211,30 @@ import behavior. It does not authorize provider generation, prove paid model
 acceptance or rendered quality, or resume Thor's frozen production. Any later
 generation requires the user's authorization and a connected agent handling the
 visible pending queue.
+
+### Concept audio takes
+
+From a Concept record or its canvas inspector, open **Concept audio → Generate
+audio**. Enter an ElevenLabs key for this app session. Voice uses Eleven v4.
+Enter a narration voice ID, or leave it blank and start each dialogue line
+with its voice ID followed by a colon. Sound effects use Eleven SFX v3 and
+can take a 0.5–30 second duration. Each **Generate one take** sends one
+request and adds a saved alternate. Open **Audition** to play the saved file.
+A dialogue take is a single mix with optional timestamp annotations.
+
+In a shot prompt type **@** and search by Concept or take name. Pick the
+specific take. The inserted alias stays with that take even when another is
+generated from the same Concept. The review displays the take, media type
+and frozen SHA-256. FLUX 3.1 Omni video accepts these explicit audio
+references in reference mode. A missing file, wrong type, changed bytes,
+incompatible model or missing verified Studio binding blocks the request.
+
+The ElevenLabs key stays in app memory for the session. The external Studio
+agent uses its existing upload and binding route for the reviewed file. For
+`canvas-plan.mjs`, supply the verified remote mapping as
+`bindings.assets[assetId] = { assetId: studioId, sha256 }`. Studio Canvas
+planning accepts the binding only when the supplied hash matches the saved
+take. An ElevenLabs take stays local until explicitly attached and uploaded.
 
 ### Native character sheets on a Studio canvas
 

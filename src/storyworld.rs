@@ -328,6 +328,7 @@ impl App {
                     }
                 });
             }
+            self.concept_audio_tools(ui, id);
             if ui.small_button("Open generation graph").clicked() {
                 self.open_concept_graph(id);
             }

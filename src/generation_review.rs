@@ -45,21 +45,31 @@ impl App {
                         ui.add(egui::Image::from_uri(format!("file://{}",frame.image.path.display())).max_size(Vec2::new(300.,170.)));
                     }
                     if !prepared.inputs.references.is_empty() {
-                        ui.separator(); ui.label(RichText::new("Attached reference images").strong());
+                        ui.separator(); ui.label(RichText::new("Attached references").strong());
                         for (i,reference) in prepared.inputs.references.iter().enumerate() {
                             ui.horizontal(|ui| {
-                                ui.add(egui::Image::from_uri(format!("file://{}",reference.path.display())).fit_to_exact_size(Vec2::new(64.,48.)));
+                                if reference.kind == Kind::Image {
+                                    ui.add(egui::Image::from_uri(format!("file://{}",reference.path.display())).fit_to_exact_size(Vec2::new(64.,48.)));
+                                }
                                 ui.vertical(|ui| {
-                                    ui.label(format!("{}. @{} / {}",i+1,reference.name,reference.role));
+                                    ui.label(format!("{}. @{} / {} / {}", i+1, reference.name, reference.kind.label(), reference.role));
+                                    if reference.kind != Kind::Image {
+                                        if let Some(asset) = self.p().assets.iter().find(|asset| asset.id == reference.asset_id) {
+                                            ui.label(&asset.name);
+                                        }
+                                        if let Some(hash) = &reference.sha256 {
+                                            ui.label(RichText::new(hash).monospace().small());
+                                        }
+                                    }
                                 });
                             });
                         }
-                        ui.label("The request includes these images, in this order.");
+                        ui.label("The request includes these references in this order.");
                     }
                     if request.reference.is_some() { ui.label("One local Easel reference image attached."); }
                     if request.anchor_asset_id.is_some() { ui.label("One BFL Studio library anchor attached as an appearance reference."); }
                     if prepared.inputs.references.is_empty() && prepared.inputs.first_frame.is_none() && request.reference.is_none() && request.anchor_asset_id.is_none() {
-                        ui.label("No reference images attached.");
+                        ui.label("No references attached.");
                     }
                     for note in &prepared.inputs.notes { ui.label(note); }
                     for binding in &prepared.inputs.library_bindings {
@@ -72,7 +82,7 @@ impl App {
                     if request.kind == Kind::Audio { ui.collapsing("Lyrics", |ui| {ui.label(&request.lyrics);}); }
                 });
                 ui.separator();
-                ui.label(if prepared.backend==Backend::BflStudio {"These inputs are frozen. The connected MCP agent uploads and attaches the exact selected images before generating."}else{"These inputs are frozen for this submission. Review again after changing them."});
+                ui.label(if prepared.backend==Backend::BflStudio {"These inputs are frozen. The connected MCP agent uploads and attaches the exact selected media before generating."}else{"These inputs are frozen for this submission. Review again after changing them."});
                 ui.horizontal(|ui| {
                     if ui.button(if prepared.backend==Backend::BflStudio {"Queue for MCP agent"}else{"Submit once"}).clicked() { action=Some(true); }
                     if ui.button("Cancel").clicked() { action=Some(false); }

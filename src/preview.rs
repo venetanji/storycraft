@@ -29,6 +29,7 @@ pub struct Snapshot {
 }
 enum Command {
     Load(PathBuf, u64),
+    LoadAudio(PathBuf, u64),
     LoadAt {
         path: PathBuf,
         token: u64,
@@ -103,6 +104,12 @@ struct PreparedSource {
     token: u64,
 }
 
+enum Presentation {
+    Standard,
+    Inline,
+    Audio,
+}
+
 pub struct VideoPreview {
     worker: Option<Worker>,
     source: Option<PathBuf>,
@@ -153,12 +160,16 @@ impl VideoPreview {
     }
     pub fn show(&mut self, ui: &mut egui::Ui, path: &str, max_size: Vec2) {
         self.prepared.clear();
-        self.show_inner(ui, path, max_size, None, None, false);
+        self.show_inner(ui, path, max_size, None, None, Presentation::Standard);
+    }
+
+    pub fn show_audio(&mut self, ui: &mut egui::Ui, path: &str) {
+        self.show_inner(ui, path, Vec2::new(ui.available_width(), 70.), None, None, Presentation::Audio);
     }
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
         self.prepared.clear();
-        self.show_inner(ui, path, bounds, None, None, true).picture_rect
+        self.show_inner(ui, path, bounds, None, None, Presentation::Inline).picture_rect
     }
 
     pub fn dismiss_inline(&mut self) {
@@ -173,7 +184,7 @@ impl VideoPreview {
         max_size: Vec2,
         control: PlaybackControl<'_>,
     ) -> Snapshot {
-        self.show_inner(ui, path, max_size, Some(control), None, false)
+        self.show_inner(ui, path, max_size, Some(control), None, Presentation::Standard)
             .snapshot
     }
     pub fn show_timeline(
@@ -184,7 +195,7 @@ impl VideoPreview {
         control: PlaybackControl<'_>,
         transport: Transport,
     ) -> ControlledPreview {
-        self.show_inner(ui, path, max_size, Some(control), Some(transport), false)
+        self.show_inner(ui, path, max_size, Some(control), Some(transport), Presentation::Standard)
     }
     /// Keep two future cuts decoded at their trim-in, paused and silent. Retain
     /// matching entries across frames; edits and scoping discard obsolete ones.
@@ -260,8 +271,9 @@ impl VideoPreview {
         max_size: Vec2,
         control: Option<PlaybackControl<'_>>,
         transport: Option<Transport>,
-        inline: bool,
+        presentation: Presentation,
     ) -> ControlledPreview {
+        let inline = matches!(presentation, Presentation::Inline);
         self.last_shown = Instant::now();
         self.hidden_paused = false;
         let path = PathBuf::from(path);
@@ -333,6 +345,8 @@ impl VideoPreview {
                             position: 0.,
                             playing: true,
                         }
+                    } else if matches!(presentation, Presentation::Audio) {
+                        Command::LoadAudio(path, self.token)
                     } else {
                         Command::Load(path, self.token)
                     }
@@ -588,15 +602,17 @@ fn run(
     let mut initial_transport = None;
     let mut sequence = 0;
     let mut buffering_since = Instant::now();
+    let mut needs_video_frame = true;
     loop {
         let mut changed = false;
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 Err(mpsc::TryRecvError::Empty) => break,
-                Ok(load @ (Command::Load(..) | Command::LoadAt { .. })) => {
+                Ok(load @ (Command::Load(..) | Command::LoadAudio(..) | Command::LoadAt { .. })) => {
+                    needs_video_frame = !matches!(load, Command::LoadAudio(..));
                     let (path, token, position, playing) = match load {
-                        Command::Load(path, token) => (path, token, 0., false),
+                        Command::Load(path, token) | Command::LoadAudio(path, token) => (path, token, 0., false),
                         Command::LoadAt {
                             path,
                             token,
@@ -620,7 +636,7 @@ fn run(
                     if !path.is_file() {
                         command(&mpv, &["stop"])?;
                         state.error =
-                            Some("The video file is missing. Download the output again.".into());
+                            Some("The media file is missing. Restore it and try again.".into());
                         state.loading = false;
                         continue;
                     }
@@ -660,7 +676,7 @@ fn run(
                 Ok(event) => event,
                 Err(error) => {
                     // Decoder and asynchronous command errors belong to this file, not the worker.
-                    state.error = Some(format!("Could not preview this video: {error}. Download it again or choose another clip."));
+                    state.error = Some(format!("Could not preview this media: {error}. Restore the file or choose another clip."));
                     state.loading = false;
                     state.frame = None;
                     loaded = false;
@@ -704,7 +720,7 @@ fn run(
                 }
                 Event::Seek => state.seeking = true,
                 Event::EndFile(reason) if reason == libmpv2::mpv_end_file_reason::Error => {
-                    state.error = Some("The media decoder could not open this video.".into());
+                    state.error = Some("The media decoder could not open this file.".into());
                     state.loading = false;
                     loaded = false;
                 }
@@ -712,7 +728,7 @@ fn run(
                 _ => {}
             }
         }
-        if loaded && render.changed() {
+        if loaded && needs_video_frame && render.changed() {
             let target = fit_size(source_size);
             if size != target {
                 size = target;
@@ -729,7 +745,7 @@ fn run(
         }
         if state.token != 0
             && state.error.is_none()
-            && (state.loading || state.seeking || state.frame.is_none())
+            && (state.loading || state.seeking || (needs_video_frame && state.frame.is_none()))
             && buffering_since.elapsed() > Duration::from_secs(8)
         {
             let _ = command(&mpv, &["stop"]);
@@ -737,7 +753,7 @@ fn run(
             state.loading = false;
             state.seeking = false;
             state.error =
-                Some("Video preview did not become ready. Select the clip again to retry.".into());
+                Some("Media preview did not become ready. Select the clip again to retry.".into());
             changed = true;
         }
         if changed {
@@ -1293,6 +1309,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    #[test]
+    fn concept_audio_audition_loads_and_plays_without_a_video_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audition.wav");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=1.0"])
+            .arg(&path)
+            .status().unwrap().success());
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker.tx.send(Command::LoadAudio(path, 1)).unwrap();
+        let loaded = wait(&worker, |s| s.token == 1 && !s.loading && s.duration > 0.9);
+        assert!(loaded.paused && loaded.frame.is_none());
+        worker.tx.send(Command::Pause(false)).unwrap();
+        let playing = wait(&worker, |s| s.token == 1 && s.position > 0.1);
+        assert!(playing.frame.is_none());
+    }
+
     #[test]
     fn real_video_decodes_plays_seeks_and_switches_without_blocking_the_ui() {
         let dir = tempfile::tempdir().unwrap();

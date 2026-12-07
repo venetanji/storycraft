@@ -13,6 +13,8 @@ pub(super) struct Editor {
     export: Option<String>,
     movie: Option<String>,
     history: CutHistory,
+    filmcraft_audio: Vec<filmcraft::Placement>,
+    pub(super) filmcraft_result: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -679,6 +681,7 @@ impl App {
                         });
                 }
                 self.sequence_export_tools(ui);
+                self.filmcraft_export_tools(ui, &cut, clip);
             });
     }
 
@@ -1216,6 +1219,83 @@ impl App {
             }
         }
         ui.weak("The audition replaces this clip’s original audio; the audio file stays in the library.");
+    }
+
+    fn filmcraft_export_tools(&mut self, ui: &mut egui::Ui, cut: &sequence::Timeline, selected: &sequence::Clip) {
+        egui::CollapsingHeader::new("FilmCraft export").show(ui, |ui| {
+            ui.label("Place approved voice or sound effects at a shot in this cut.");
+            let eligible = self.p().assets.iter()
+                .filter(|asset| asset.kind == Kind::Audio)
+                .map(|asset| {
+                    let is_voice = asset.audio_generation.as_ref().is_some_and(|meta| meta.kind == "voice");
+                    (asset.id.clone(), asset.name.clone(), is_voice)
+                }).collect::<Vec<_>>();
+            ui.menu_button("Add an audio take at the selected shot", |ui| {
+                if eligible.is_empty() {
+                    ui.label("Generate Concept audio or import an audio file.");
+                }
+                egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
+                    for (id, name, is_voice) in &eligible {
+                        if ui.button(name).clicked() {
+                            self.sequence_editor.filmcraft_audio.push(filmcraft::Placement {
+                                asset_id: id.clone(),
+                                shot_id: selected.shot_id.clone(),
+                                offset: 0.,
+                                role: if *is_voice { filmcraft::Role::Voice } else { filmcraft::Role::Effect },
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+            let mut remove = None;
+            for (index, placement) in self.sequence_editor.filmcraft_audio.iter_mut().enumerate() {
+                let name = eligible.iter().find(|(id, _, _)| *id == placement.asset_id)
+                    .map_or("Unavailable take", |(_, name, _)| name);
+                let anchor = cut.clips.iter().find(|clip| clip.shot_id == placement.shot_id);
+                let title = anchor.map_or("Shot no longer in cut", |clip| clip.title.as_str());
+                ui.push_id(index, |ui| {
+                    ui.label(format!("{name} / {title}"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut placement.role, filmcraft::Role::Voice, "Approved voice");
+                        ui.selectable_value(&mut placement.role, filmcraft::Role::Effect, "Sound effect");
+                        ui.label("Offset from shot start (s)");
+                        let max = anchor.map_or(0., |clip| (clip.timeline_duration() - 1. / FPS).max(0.));
+                        ui.add(egui::DragValue::new(&mut placement.offset).range(0.0..=max)
+                            .speed(1. / FPS).max_decimals(3));
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(index);
+                        }
+                    });
+                });
+            }
+            if let Some(index) = remove {
+                self.sequence_editor.filmcraft_audio.remove(index);
+            }
+            if ui.add_enabled(self.file_task.is_none(), egui::Button::new("Export to FilmCraft…")).clicked() {
+                match self.filmcraft_export_request() {
+                    Ok(request) => self.begin_file_task("FilmCraft export", file_ui::Target::FilmCraft, request),
+                    Err(error) => self.notice = error,
+                }
+            }
+            if let Some(path) = &self.sequence_editor.filmcraft_result {
+                ui.label(path.display().to_string());
+            }
+        });
+    }
+
+    fn filmcraft_export_request(&self) -> Result<file_tasks::Request, String> {
+        let project = self.p();
+        let audio = self.sequence_editor.filmcraft_audio.iter().map(|placement| {
+            let asset = project.assets.iter()
+                .find(|asset| asset.id == placement.asset_id && asset.kind == Kind::Audio)
+                .ok_or("An audio take is no longer available. Remove its placement or choose another take.")?;
+            Ok::<_, String>((placement.clone(), asset.clone()))
+        }).collect::<Result<Vec<_>, _>>()?;
+        let cut = sequence::Timeline::new(&self.visible_cut(), &project.assets);
+        Ok(file_tasks::Request::ExportFilmCraft(filmcraft::Export {
+            root: self.root.clone(), name: project.name.clone(), cut, audio,
+        }))
     }
 
     fn sequence_export_tools(&mut self, ui: &mut egui::Ui) {

@@ -7,8 +7,10 @@ mod bfl;
 mod canvas;
 mod character_sheet;
 mod codex_chat;
+mod concept_audio;
 mod concept_import;
 mod concepts;
+mod elevenlabs;
 mod continuity;
 mod control;
 mod control_boundary;
@@ -17,6 +19,7 @@ mod control_mcp;
 mod data_dir;
 mod design_library;
 mod file_tasks;
+mod filmcraft;
 mod file_ui;
 mod generation_review;
 mod inputs;
@@ -74,6 +77,7 @@ enum Event {
     ControlPrepared(String, Box<Result<PreparedGeneration, String>>),
     ControlExported(String, Result<serde_json::Value, String>),
     ControlBoundary(String, Result<continuity::BoundaryResult, String>),
+    ConceptAudioFinished(Result<Asset, String>),
     FileFinished(String, Result<Option<file_tasks::Output>, String>),
     McpImported {
         project: String,
@@ -157,6 +161,7 @@ struct App {
     control_boundaries: control_boundary::BoundaryState,
     controller: Option<control::Controller>,
     file_task: Option<file_ui::Pending>,
+    concept_audio: concept_audio::State,
 }
 impl App {
     fn new(
@@ -254,6 +259,7 @@ impl App {
             control_boundaries,
             controller: None,
             file_task: None,
+            concept_audio: Default::default(),
         };
         match control::Controller::start(&app.root, app.tx.clone()) {
             Ok(controller) => app.controller = Some(controller),
@@ -903,6 +909,7 @@ impl App {
     fn events(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
+                Event::ConceptAudioFinished(result) => self.finish_concept_audio(result),
                 Event::FileFinished(token, result) => self.finish_file_task(&token, result),
                 Event::Control(call) => self.handle_control_call(call),
                 Event::ControlBoundary(operation, result) => {
@@ -1598,6 +1605,7 @@ impl eframe::App for App {
             self.last_save = Instant::now();
         }
         self.preview.finish_frame();
+        self.concept_audio.preview.finish_frame();
         ctx.request_repaint_after(Duration::from_millis(if self.play { 30 } else { 250 }));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

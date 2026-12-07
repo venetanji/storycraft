@@ -138,6 +138,8 @@ pub struct Node {
     pub graph_position: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub concept_category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_assets: Vec<crate::concept_audio::Variant>,
 }
 impl Node {
     pub fn selected_image_id(&self) -> Option<&str> {
@@ -179,6 +181,8 @@ pub struct Asset {
     pub video_info: Option<crate::continuity::VideoInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_provenance: Option<crate::continuity::FrameProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_generation: Option<crate::elevenlabs::Metadata>,
 }
 impl Asset {
     pub fn preview_path(&self) -> Option<std::path::PathBuf> {
@@ -605,6 +609,7 @@ impl Project {
             generator_task: None,
             character_sheet_options: None,
             selected_variant: None,
+            audio_assets: Vec::new(),
             graph_position: None,
             concept_category: String::new(),
         });
@@ -1271,6 +1276,9 @@ impl Project {
                 .is_some_and(|p| !p[0].is_finite() || !p[1].is_finite())
             {
                 return Err("Invalid concept output position".into());
+            }
+            if !node.audio_assets.is_empty() {
+                self.concept_audio_assets(node)?;
             }
             if node.selected_variant.as_deref().is_some_and(|id| {
                 !node.reference_asset_ids().contains(&id)

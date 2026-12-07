@@ -390,6 +390,7 @@ impl App {
                 if self.design.active_scope()!=Some(node.id.as_str())&&ui.button("Open production graph").clicked(){self.open_concept_graph(&node.id);}
                 self.concept_fields(ui, index);
                 self.concept_images(ui, index);
+                self.concept_audio_tools(ui, &node.id);
                 self.concept_shots(ui, index);
             }
             ui.add_space(18.);
