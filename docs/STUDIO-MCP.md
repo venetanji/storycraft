@@ -41,9 +41,11 @@ create an exact end-frame constraint. Preserve the authored graph and surface an
 unsupported request rather than silently dropping a required input. Local graph
 validation can impose a smaller bound than the provider maximum.
 
-For direct concept references, turn off **Use this shot's anchor** and clear any
-pinned boundary before preparation; concept bindings and the saved anchor stay
-intact. First-frame-only generation requires a shot without required direct
+In the shot’s **Inspector → Video**, select **Concept references** or
+**Start frame**. Concept references turns off the exact start frame and removes
+the boundary pin, without deleting either source image or changing concept
+bindings. Start frame uses the selected anchor or pinned boundary.
+First-frame-only generation requires a shot without required direct
 concept/graph references. Existing concept-conditioned anchors retain their
 generation provenance, but their input images are not direct video references.
 A serial batch that creates anchors can therefore block at the video task;
