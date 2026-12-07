@@ -144,10 +144,7 @@ impl App {
             return;
         }
         let mut close = false;
-        egui::SidePanel::right("story_context")
-            .exact_width(interface::drawer_width(ctx))
-            .frame(interface::drawer_frame(ctx))
-            .show(ctx, |ui| {
+        interface::workspace_drawer(ctx, "story_context", |ui| {
                 interface::drawer_reveal(ui, self.ui.drawer_opened, self.ui.reduce_motion);
                 close = interface::drawer_title(
                     ui,
@@ -220,7 +217,7 @@ impl App {
                                     .or_default()
                                     .push(saved);
                                 self.ui.story.edit = None;
-                            } else if ui.small_button("Discard edits").clicked() {
+                            } else if interface::control_button(ui, "Discard edits").clicked() {
                                 self.ui.story.edit = None;
                             }
                         } else {

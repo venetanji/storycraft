@@ -218,10 +218,10 @@ fn settings_field(
                         .unwrap_or(id);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(label);
-                        if i > 0 && ui.small_button("Up").clicked() {
+                        if i > 0 && interface::control_button(ui, "Up").clicked() {
                             ids.swap(i - 1, i);
                         }
-                        if ui.small_button("Remove").clicked() {
+                        if interface::control_button(ui, "Remove").clicked() {
                             ids.retain(|x| x != id);
                         }
                     });
@@ -635,7 +635,7 @@ impl App {
                     for (i,run) in card.runs.iter().enumerate().rev(){
                         ui.horizontal_wrapped(|ui|{
                             ui.label(format!("Run {} · {}",i+1,run.status));
-                            if !run.run_id.is_empty() && ui.small_button("Check status").clicked(){request=Some(json!({"action":"status","runId":run.run_id,"mode":if run.mode.is_empty(){"node"}else{&run.mode}}));}
+                            if !run.run_id.is_empty() && interface::control_button(ui, "Check status").clicked(){request=Some(json!({"action":"status","runId":run.run_id,"mode":if run.mode.is_empty(){"node"}else{&run.mode}}));}
                         });
                         if run.run_id.is_empty(){
                             ui.label(format!("Operation {}",run.operation));

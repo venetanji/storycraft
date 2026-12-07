@@ -660,8 +660,7 @@ impl App {
                 if let Some(image) = &current {
                     interface::reference_preview(ui, &image.path, Vec2::new(84., 56.));
                 }
-                if ui
-                    .link(format!("@{}", concept_handle(&concept)))
+                if interface::control_chip(ui, &format!("@{}", concept_handle(&concept)), false)
                     .on_hover_text("Open the concept editor")
                     .clicked()
                 {
