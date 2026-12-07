@@ -200,8 +200,16 @@ fn client(url: &Url) -> Result<reqwest::Client, &'static str> {
         .map_err(|_| "Could not prepare the Responses connection.")
 }
 fn payload(model: &str, input: String) -> Value {
-    json!({"model":model,"instructions":INSTRUCTIONS,"input":input,"tools":[],"tool_choice":"none",
-        "store":false,"stream":true,"max_output_tokens":2048})
+    json!({
+        "model": model,
+        "instructions": INSTRUCTIONS,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": input}]}],
+        "tools": [],
+        "tool_choice": "none",
+        "store": false,
+        "stream": true,
+        "max_output_tokens": 2048
+    })
 }
 fn status_reason(status: StatusCode) -> &'static str {
     match status.as_u16() {
@@ -544,14 +552,16 @@ pub(super) mod tests {
             .unwrap()
             .push(json!({"type":"function_call","name":"commands"}));
         assert!(read_result(&value).unwrap_err().contains("nothing was run"));
-        let mut body = payload("test", "Pinned".into());
+        let body = payload("test", "Pinned".into());
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
         assert_eq!(body["tools"], json!([]));
         assert_eq!(body["tool_choice"], "none");
         assert!(body.get("previous_response_id").is_none());
-        body["model"] = json!("test2");
-        assert_eq!(body["input"], "Pinned");
+        assert_eq!(
+            body["input"],
+            json!([{"role":"user","content":[{"type":"input_text","text":"Pinned"}]}])
+        );
     }
     #[test]
     fn sse_handles_chunk_split_utf8_multiline_and_bounded_buffers() {
@@ -644,7 +654,10 @@ pub(super) mod tests {
             let (headers, input) = read_request(&mut socket);
             assert!(headers.starts_with("post /v1/responses http/1.1\r\n"));
             assert!(headers.contains("authorization: bearer fixture-key"));
-            assert_eq!(input["input"], "pinned scene and shot");
+            assert_eq!(
+                input["input"],
+                json!([{"role":"user","content":[{"type":"input_text","text":"pinned scene and shot"}]}])
+            );
             assert_eq!(input["tools"], json!([]));
             assert_eq!(input["store"], false);
             write!(

@@ -175,16 +175,6 @@ impl App {
             let width = ui.available_width().min(360.);
             interface::frame_preview(ui, Some(&asset), width);
         }
-        ui.horizontal(|ui| {
-            let image = interface::control_chip(ui, "Image", self.kind == Kind::Image).clicked();
-            let video = interface::control_chip(ui, "Video", self.kind == Kind::Video).clicked();
-            if (image && self.kind != Kind::Image) || (video && self.kind != Kind::Video) {
-                self.park_regen();
-                let kind = if image { Kind::Image } else { Kind::Video };
-                self.ui.shot_media = if image { interface::ShotMedia::Image } else { interface::ShotMedia::Video };
-                self.stage_shot_generation(index, kind);
-            }
-        });
         ui.separator();
                 let pending = self.preparing.is_some();
                 let mut valid = false;

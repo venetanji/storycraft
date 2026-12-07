@@ -91,10 +91,13 @@ visible letters do not change. Names in the outline and shot cards align left.
 ## Scene picture, audio, and references
 
 Use **Add to scene** to add a numbered scene’s lettered picture shot, place or
-generate an audio cue, or attach an untimed reference. Generate audio uses the
-existing Concept audio editor. Choose a concept (or create a scene audio
-concept), generate and audition a take, then explicitly place it as Voice or
-SFX at scene start. Move, trim or overlap it in Sequencer. Attaching a scene
+generate an audio cue, or attach an untimed reference. **Generate audio** opens
+**Audio** alongside **Image** and **Video** in the shot/scene Inspector. Set
+the session-only ElevenLabs key in **Settings → General → Generation**.
+Type a title or `@handle` to tag a concept (or create a scene audio concept),
+then generate and audition a take. **Place cue** explicitly adds it as Voice or
+SFX at scene start. Takes remain in the Concept/Library for reuse, including
+as typed audio references. Move, trim or overlap cues in Sequencer. Attaching a scene
 reference never changes the cut or automatically sends the asset to a provider.
 
 The left shot list’s **Shot actions** menu removes a named shot from its scene.

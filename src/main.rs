@@ -1553,7 +1553,8 @@ impl App {
             });
         });
         settings_section(ui, "Generation", "Where generation runs", |ui| {
-            self.generation_settings(ui)
+            self.generation_settings(ui);
+            self.elevenlabs_settings(ui);
         });
         settings_section(ui, "Local data", "Workspace storage and display", |ui| {
             if ui

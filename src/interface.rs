@@ -26,6 +26,7 @@ pub(super) enum ShotMedia {
     Image,
     #[default]
     Video,
+    Audio,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -73,6 +74,7 @@ pub(super) struct UiState {
     pub shot_dock: Option<ShotDockTab>,
     pub parked_regen: std::collections::BTreeMap<(String, String, String), crate::regenerate::ComposerSnapshot>,
     pub scene_audio: Option<String>,
+    pub focus_audio_settings: bool,
     pub submit_draft: Option<String>,
     pub composer: Option<crate::regenerate::ComposerSnapshot>,
     pub regen_seed: Option<crate::regenerate::ComposerSnapshot>,
@@ -1005,7 +1007,7 @@ impl App {
                 }
                 ui.menu_button("Audio cue", |ui| {
                     if control_button(ui, "Generate audio…").clicked() {
-                        self.ui.scene_audio = Some(scene.id.clone());
+                        self.open_scene_audio_generation(&scene.id);
                         ui.close_menu();
                     }
                     ui.separator();
@@ -1031,6 +1033,41 @@ impl App {
                 Icon::Plus, TEXT, 0.70);
             add.response
         }).inner
+    }
+
+    fn select_generation_media(&mut self, media: ShotMedia) {
+        if self.ui.shot_media != media {
+            self.park_regen();
+            self.ui.scene_audio = None;
+            self.ui.shot_media = media;
+        }
+    }
+
+    fn open_scene_audio_generation(&mut self, scene: &str) {
+        self.select_generation_media(ShotMedia::Audio);
+        self.ui.scene_audio = Some(scene.to_owned());
+        self.open_production_details();
+    }
+
+    fn generation_media_picker(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let width = ((ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.).max(0.);
+            for (mode, label) in [(ShotMedia::Image, "Image"), (ShotMedia::Video, "Video"), (ShotMedia::Audio, "Audio")] {
+                if ui.add_sized([width, CONTROL_HEIGHT], egui::Button::new(label)
+                    .selected(self.ui.shot_media == mode)).clicked()
+                {
+                    self.select_generation_media(mode);
+                }
+            }
+        });
+    }
+
+    fn generation_audio_scene(&self, shot: Option<&str>) -> Option<Scene> {
+        self.ui.scene_audio.as_deref()
+            .or_else(|| shot.and_then(|id| self.p().shots.iter().find(|s| s.id == id))
+                .map(|s| s.scene.as_str()))
+            .or(self.selected_scene.as_deref())
+            .and_then(|id| self.p().scenes.iter().find(|s| s.id == id)).cloned()
     }
 
     fn scene_audio_picker(&mut self, ui: &mut egui::Ui, scene: &Scene) {
@@ -1101,44 +1138,12 @@ impl App {
         use crate::sequence::AudioScope;
         let scope = AudioScope::Scene(scene.id.clone());
         let cues = self.p().edit_audio.iter().filter(|a| a.scope == scope).cloned().collect::<Vec<_>>();
-        if !cues.is_empty() || self.ui.scene_audio.as_ref() == Some(&scene.id) {
+        if !cues.is_empty() {
             ui.add_space(8.);
             ui.strong("Audio cues");
         }
         for cue in cues {
             self.scene_cue_row(ui, &cue);
-        }
-        if self.ui.scene_audio.as_ref() == Some(&scene.id) {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Generate a reusable audio take");
-                    if icon_button(ui, Icon::Close, "Close scene audio options", false).clicked() {
-                        self.ui.scene_audio = None;
-                    }
-                });
-                let nodes: Vec<_> = self.p().nodes.iter().filter(|n| n.concept_kind.is_some()).map(|n| (n.id.clone(), n.title.clone())).collect();
-                let key = ui.make_persistent_id(("scene_audio_concept", &scene.id));
-                let mut concept = ui.ctx().data_mut(|d| d.get_temp::<String>(key)).filter(|id| nodes.iter().any(|n| n.0 == *id));
-                egui::ComboBox::from_id_salt(key).selected_text(concept.as_ref().and_then(|id| nodes.iter().find(|n| n.0 == *id)).map_or("Choose a concept", |n| &n.1)).show_ui(ui, |ui| {
-                    for (id, title) in &nodes {
-                        ui.selectable_value(&mut concept, Some(id.clone()), title);
-                    }
-                });
-                if concept.is_none() && control_button(ui, "Create scene audio concept").clicked() {
-                    self.checkpoint();
-                    let id = self.pm().add_concept(ConceptKind::Prop);
-                    if let Some(node) = self.pm().nodes.iter_mut().find(|n| n.id == id) {
-                        node.title = format!("{} audio", scene.title);
-                    }
-                    self.save();
-                    concept = Some(id);
-                }
-                if let Some(concept) = concept {
-                    ui.ctx().data_mut(|d| d.insert_temp(key, concept.clone()));
-                    self.concept_audio_tools(ui, &concept);
-                    self.scene_audio_picker(ui, scene);
-                }
-            });
         }
         if !scene.reference_assets.is_empty() {
             ui.add_space(8.);
@@ -1243,6 +1248,7 @@ impl App {
         let target = self.agent_shot_target().map(str::to_owned);
         let graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
         let project = self.p().id.clone();
+        let audio_scene = self.generation_audio_scene(target.as_deref());
         egui::SidePanel::right("production_tools")
             .exact_width(48.)
             .resizable(false)
@@ -1250,7 +1256,7 @@ impl App {
             .show(ctx, |ui| {
                 for (mode, icon, label, enabled) in [
                     (ShotDockTab::Chat, Icon::Agent, "Agent", target.is_some()),
-                    (ShotDockTab::Regenerate, Icon::Inspector, "Inspector", target.is_some() || graph),
+                    (ShotDockTab::Regenerate, Icon::Inspector, "Inspector", target.is_some() || graph || audio_scene.is_some()),
                 ] {
                     let selected = self.ui.story.panel.is_none() && self.ui.shot_dock == Some(mode);
                     if ui.add_enabled_ui(enabled || selected, |ui| {
@@ -1295,12 +1301,23 @@ impl App {
                 }
                 Some(ShotDockTab::Regenerate) if graph => self.production_card_inspector(ui),
                 Some(ShotDockTab::Regenerate) => {
-                    if let Some(id) = target.as_deref() {
+                    self.generation_media_picker(ui);
+                    ui.separator();
+                    if self.ui.shot_media == ShotMedia::Audio {
+                        if let Some(scene) = self.generation_audio_scene(target.as_deref()) {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("generation_audio", &project, &scene.id))
+                                .show(ui, |ui| self.scene_audio_generation(ui, &scene));
+                        } else {
+                            ui.weak("Select a shot or choose Generate audio from a scene.");
+                        }
+                    } else if let Some(id) = target.as_deref() {
                         if let Some(index) = self.p().shots.iter().position(|shot| shot.id == id) {
                             if !self.regen_matches() {
                                 let kind = match self.ui.shot_media {
                                     ShotMedia::Image => Kind::Image,
                                     ShotMedia::Video => Kind::Video,
+                                    ShotMedia::Audio => unreachable!("Audio uses its own provider form"),
                                 };
                                 self.park_regen();
                                 self.stage_shot_generation(index, kind);
@@ -1660,6 +1677,7 @@ impl App {
                                                         self.park_regen();
                                                         self.close_card_video();
                                                         self.selected_shot = Some(shot.id.clone());
+                                                        self.ui.scene_audio = None;
                                                         self.selected_scene = Some(scene.id.clone());
                                                         self.ui.storyboard_view = StoryboardView::Generations;
                                                         if width < 900. {
@@ -3418,8 +3436,8 @@ impl App {
                 if self.ui.shot_dock != Some(ShotDockTab::Regenerate)
                     && control_button(ui, "Regenerate…").clicked()
                 {
-                    self.ui.shot_media = ShotMedia::Video;
-                    self.ui.shot_dock = Some(ShotDockTab::Regenerate);
+                    self.select_generation_media(ShotMedia::Video);
+                    self.open_production_details();
                 }
             });
             let mut requests = self.p().jobs.iter().rev().filter(|job|
@@ -3704,6 +3722,7 @@ impl App {
             self.park_regen();
         }
         self.selected_shot = Some(shot.id.clone());
+        self.ui.scene_audio = None;
         self.ui.shot_media = media;
         self.open_production_details();
     }
@@ -4234,6 +4253,27 @@ mod production_tests {
         assert!(!app.inspector_visible(740.));
         app.toggle_inspector(740.);
         assert!(app.inspector_visible(740.));
+    }
+
+    #[test]
+    fn scene_audio_opens_in_the_shared_inspector_without_a_selected_shot() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Storyboard;
+        app.selected_shot = None;
+        app.pm().scenes.push(Scene { id: "tavern".into(), title: "Tavern".into(), ..Default::default() });
+        app.open_scene_audio_generation("tavern");
+        assert_eq!(app.generation_audio_scene(None).unwrap().id, "tavern");
+        let frame = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(950., 660.))),
+            ..Default::default()
+        }, |ctx| app.production_dock(ctx));
+        let contains = |label: &str| frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text() == label));
+        for label in ["Image", "Video", "Audio", "Tavern", "New scene audio concept"] {
+            assert!(contains(label), "missing {label}");
+        }
+        assert!(!contains("ElevenLabs API key"));
+        assert!(app.p().jobs.is_empty());
     }
 
     #[test]

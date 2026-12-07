@@ -299,7 +299,7 @@ mod tests {
             "Audition",
             "Copy @ reference",
             "Import audio take…",
-            "Generate one take",
+            "Generate audio take",
             "Describe the sound",
         ] {
             assert!(
