@@ -1624,7 +1624,11 @@ mod tests {
             let (headers, request) = read_request(&mut socket);
             assert!(headers.starts_with("post /v1/responses http/1.1\r\n"));
             assert_eq!(request["model"], "fixture-model");
-            let input: Value = serde_json::from_str(request["input"].as_str().unwrap()).unwrap();
+            let message = &request["input"][0];
+            assert_eq!(message["role"], "user");
+            let content = &message["content"][0];
+            assert_eq!(content["type"], "input_text");
+            let input: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
             assert_eq!(input["question"], expected);
             assert_eq!(input["pinned_context"]["shot"]["id"], "pinned-shot");
             if reject {
