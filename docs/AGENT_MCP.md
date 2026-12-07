@@ -2,7 +2,7 @@
 
 ## Choose the connection
 
-The desktop **Agent** uses the provider configured in **Settings > Agent**. Open a shot to get its discussion and scoped context. The desktop Agent receives the same [production techniques](../.agents/skills/storycraft/references/production.md) as external agents. Its current Codex and Responses modes draft and discuss text. In **External MCP** mode, use the Storycraft MCP connection from your own agent to inspect and edit the live project.
+The desktop **Agent** uses the provider configured in **Settings > Agent**. Open a shot to get its discussion and scoped context. The desktop Agent receives the same [production techniques](../.agents/skills/storycraft/references/production.md) as external agents. With the private bridge open, Responses API mode can discover and execute Storycraft tools. In **External MCP** mode, your other agent calls the live project tools directly.
 
 External agents can load the [Storycraft skill](../.agents/skills/storycraft/SKILL.md) or read the same techniques with `storycraft_agent_reference`. Pass `topic: "workflows"` to retrieve this longer guide when needed. The private bridge forwards project commands to the open native document. See [connection and workspace selection](OPERATIONS.md#mcp-and-automation). Read the actual tool schema before a write. Examples below use dotted command names. Typed MCP tool names replace periods with underscores and add `storycraft_`.
 
@@ -28,4 +28,6 @@ Use focused queries before `projects.get` or `workspace.get`. Share stable IDs, 
 
 ## Connect the desktop Agent to MCP
 
-The external bridge and desktop Agent are separate execution paths in this build. The integration target is a shared Agent session reachable from desktop chat and from MCP, with the existing Storycraft and connected Studio tools available to it. Discover tool schemas on demand, keep tool results scoped to the current task, and use the existing preparation, authorization, recovery, and import contracts. A round-trip test should send a message through MCP, create or inspect a concept in the native document, and observe the same result in the desktop transcript.
+With Responses API selected, ask the desktop Agent to perform work on the pinned shot or concept. The Agent discovers relevant schemas as it needs them, and calls the same private MCP tools available to external clients. A confirmed generation submitted from the desktop Agent uses the native Studio worker and its existing recovery and import flow.
+
+External MCP clients can talk to the same Agent with `storycraft_agent_send`. Supply the project ID, shot ID, message, and a stable operation ID. Poll `storycraft_agent_status` with that operation ID for the reply and state. The reply is saved in the shot's discussion. Reusing the operation ID for the same message returns its current status. It does not send the message twice. If the app stopped mid-turn, inspect any tool receipts before starting a new turn.

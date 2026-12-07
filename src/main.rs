@@ -1,6 +1,7 @@
 mod platform;
 use platform::PrivateOptions;
 mod agent_responses;
+mod agent_mcp;
 mod api;
 mod app_runtime;
 mod bfl;

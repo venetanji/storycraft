@@ -116,6 +116,8 @@ const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
   ['agent.reference', 'Read shared production techniques or the detailed Storycraft MCP workflows.', {topic:{enum:['production','workflows']}}, []],
+  ['agent.send', 'Send a message to the desktop Responses Agent on a shot. Reuse operation_id to check the same message without sending it again.', {...mutation,shot_id:text,message:{type:'string',maxLength:6000}}, ['project_id','shot_id','operation_id','message']],
+  ['agent.status', 'Read the desktop Agent reply and status for a previously sent MCP operation.', {operation_id:operation}, ['operation_id']],
   ['canvas.quote_batch','Quote 1-8 independent canvas nodes concurrently through one Studio connection. Does not generate.',{...project,targets:{type:'array',minItems:1,maxItems:8,items:schema({canvas_id:text,node_id:text},['canvas_id','node_id'])},concurrency:{type:'integer',minimum:1,maximum:8}},['project_id','targets']],
   ['canvas.run_batch','Save an approved batch before dispatching its nodes concurrently. Reusing the batch operation never resubmits accepted or unknown entries.',{...mutation,approved_batch:{type:'object'},confirm:{const:true}},['project_id','operation_id','approved_batch','confirm']],
   ['canvas.batch_status','Return one durable batch summary. Refresh only due runs, in parallel with shared connection and 30-120 second backoff. Optional verified run IDs reconcile unknown acceptance without submitting.',{...project,batch_id:text,recoveries:{type:'array',maxItems:8,items:schema({provider_operation_id:text,run_id:text},['provider_operation_id','run_id'])}},['project_id','batch_id']],
@@ -185,6 +187,42 @@ export const tools = [
 ];
 const byName = new Map(definitions.map(([method]) => [`storycraft_${method.replaceAll('.', '_')}`, method]));
 
+// The desktop Agent uses the same tool catalog and dispatch as stdio clients.
+export async function agentTool(request, socket) {
+  const catalog = tools.filter(t => t.name !== 'storycraft_command' && !t.name.startsWith('storycraft_agent_'))
+    .map(t => t.name === 'storycraft_generation_submit'
+      ? {...t, description: 'Submit one confirmed preparation through the native generation worker and return its status.'}
+      : t);
+  if (request.name === 'find_storycraft_tools') {
+    const query = request.args.query;
+    if (typeof query !== 'string' || !query.trim()) throw Error('Specify a tool name or a short workflow query.');
+    const words = query.toLowerCase().replaceAll('storycraft_', '').split(/[^a-z0-9]+/).filter(Boolean);
+    const ranked = catalog.map(tool => {
+      const name = tool.name.toLowerCase();
+      const text = name + ' ' + tool.description.toLowerCase();
+      return { tool, score: words.every(word => text.includes(word))
+        ? words.filter(word => name.includes(word)).length + 1 : 0 };
+    });
+    return ranked.filter(x => x.score).sort((a, b) => b.score - a.score)
+      .slice(0, 6).map(x => x.tool);
+  }
+  if (request.name !== 'call_storycraft_tool') throw Error('Unknown Agent function.');
+  const { tool, arguments: args } = request.args;
+  const entry = catalog.find(entry => entry.name === tool);
+  if (!entry) throw Error('Discover the exact Storycraft tool name first.');
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('Tool arguments must be an object.');
+  const params = {...args};
+  if (entry.inputSchema.required.includes('project_id') && params.project_id == null) {
+    params.project_id = request.project_id;
+  }
+  if (entry.inputSchema.required.includes('operation_id') && params.operation_id == null) {
+    params.operation_id = request.operation_id;
+  }
+  let method = byName.get(tool);
+  if (method === 'generation.submit') method = 'generation.submit_desktop';
+  return command(method, params, socket);
+}
+
 export async function startMcp(socketPath = defaultSocket()) {
   const sdk = mcpSdkDirectory();
   const load = relative => import(pathToFileURL(join(sdk, relative)).href);
@@ -215,6 +253,23 @@ async function main() {
     if (!args[1]) throw new Error('--call needs a method and optional JSON params');
     const result = await command(args[1], args[2] ? JSON.parse(args[2]) : {}, socket);
     process.stdout.write(JSON.stringify(result) + '\n');
+    return;
+  }
+  if (args[0] === '--agent-tool' && args.length === 1) {
+    let input = '';
+    for await (const chunk of process.stdin) {
+      input += chunk;
+      if (Buffer.byteLength(input) > MAX_REQUEST) throw Error('Agent tool request exceeds 256 KiB');
+    }
+    let output;
+    try {
+      output = { result: await agentTool(JSON.parse(input), socket) };
+    } catch (error) {
+      output = { error: error.message };
+    }
+    const encoded = JSON.stringify(output);
+    process.stdout.write(Buffer.byteLength(encoded) <= 32000 ? encoded
+      : JSON.stringify({ error: 'Tool output was too large for chat. Use a narrower read or inspect the operation by ID.' }));
     return;
   }
   if (args.length) throw new Error('Usage: storycraft-mcp.mjs [--socket PATH] [--call METHOD JSON]');
