@@ -1455,7 +1455,9 @@ impl App {
                         j.status_label()
                     };
                     ui.horizontal_wrapped(|ui| {
-                        if !j.terminal() || downloading {
+                        if !self.ui.reduce_motion
+                            && interface::library_job_state(&j, downloading).0 == interface::LibraryJobState::Running
+                        {
                             ui.spinner();
                         }
                         ui.label(
