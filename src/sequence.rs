@@ -1,6 +1,92 @@
 use crate::model::{Asset, Kind, Shot};
 
 pub const FPS: f64 = 24.;
+pub const MAX_EDIT_FRAME: u64 = 24 * 60 * 60 * 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AudioRole {
+    Voice,
+    Effect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AudioScope {
+    Scene(String),
+    Collection(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AudioPlacement {
+    pub id: String,
+    pub scope: AudioScope,
+    pub asset_id: String,
+    pub sha256: String,
+    pub role: AudioRole,
+    pub start: u64,
+    pub source_frames: u64,
+    pub frames: u64,
+}
+
+impl AudioPlacement {
+    pub fn end(&self) -> u64 {
+        self.start + self.frames
+    }
+}
+
+pub fn validate_audio(project: &crate::model::Project) -> anyhow::Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    let mut revisions = std::collections::HashMap::new();
+    for clip in &project.edit_audio {
+        if clip.id.is_empty()
+            || !ids.insert(&clip.id)
+            || revisions
+                .insert(&clip.asset_id, &clip.sha256)
+                .is_some_and(|prior| prior != &clip.sha256)
+            || clip.start >= MAX_EDIT_FRAME
+            || !(1..=MAX_EDIT_FRAME).contains(&clip.source_frames)
+            || !(1..=clip.source_frames).contains(&clip.frames)
+            || clip.sha256.len() != 64
+            || !clip.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !project
+                .assets
+                .iter()
+                .any(|asset| asset.id == clip.asset_id && asset.kind == Kind::Audio)
+            || matches!(&clip.scope, AudioScope::Scene(id) if !project.scenes.iter().any(|scene| &scene.id == id))
+        {
+            anyhow::bail!("Invalid saved audio placement");
+        }
+    }
+    Ok(())
+}
+
+pub fn cut_frames(cut: &Timeline) -> u64 {
+    cut.clips
+        .last()
+        .map_or(0, |clip| clip.start_frame + clip.frames)
+}
+
+/// Use the closest picture boundary, choosing the earlier one on a tie.
+pub fn nearest_boundary(cut: &Timeline, at: f64) -> usize {
+    cut.clips
+        .iter()
+        .map(|clip| clip.start_frame)
+        .chain(std::iter::once(cut_frames(cut)))
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a as f64 - at).abs().total_cmp(&(*b as f64 - at).abs()))
+        .map_or(0, |(index, _)| index)
+}
+
+pub fn snapped_audio_start(cut: &Timeline, at: f64, within: f64) -> u64 {
+    let boundary = nearest_boundary(cut, at);
+    let end = cut_frames(cut);
+    let cut_frame = cut.clips.get(boundary).map_or(end, |clip| clip.start_frame);
+    let frame = if cut_frame < end && (cut_frame as f64 - at).abs() <= within {
+        cut_frame
+    } else {
+        at.round().max(0.) as u64
+    };
+    frame.min(end.saturating_sub(1)).min(MAX_EDIT_FRAME - 1)
+}
 
 pub fn frames(seconds: f64) -> u64 {
     // Match Python's per-clip export rounding, including exact half-frame ties.
