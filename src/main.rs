@@ -213,6 +213,8 @@ impl App {
         let control_generations = control_generation::GenerationState::load(&root);
         let control_boundaries = control_boundary::BoundaryState::load(&root);
         let reduce_motion = store.reduced_motion().unwrap_or(false);
+        let ui_scale_percent = store.ui_scale_percent().unwrap_or(100);
+        ctx.set_zoom_factor(f32::from(ui_scale_percent) / 100.);
         let mut app = Self {
             #[cfg(target_os = "linux")]
             wayland_pinch: None,
@@ -1557,6 +1559,28 @@ impl App {
             self.elevenlabs_settings(ui);
         });
         settings_section(ui, "Local data", "Workspace storage and display", |ui| {
+            let current = (ui.ctx().zoom_factor() * 100.).round() as u16;
+            let scale_label = |percent| {
+                if percent == 100 { "System (100%)".to_owned() } else { format!("{percent}%") }
+            };
+            interface::input_label(ui, "UI scale");
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("workspace_ui_scale")
+                .selected_text(scale_label(current))
+                .show_ui(ui, |ui| {
+                    for percent in [80, 85, 90, 100, 110, 125] {
+                        if ui.selectable_label(current == percent, scale_label(percent)).clicked() {
+                            chosen = Some(percent);
+                        }
+                    }
+                });
+            if let Some(scale) = chosen {
+                match self.store.set_ui_scale_percent(scale) {
+                    Ok(()) => ui.ctx().set_zoom_factor(f32::from(scale) / 100.),
+                    Err(_) => self.notice = "Could not save the UI scale.".into(),
+                }
+            }
+            ui.weak("Adjusts Storycraft relative to your system display scale.");
             if ui
                 .checkbox(&mut self.ui.reduce_motion, "Reduce motion")
                 .changed()
