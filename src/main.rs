@@ -1584,10 +1584,6 @@ impl App {
                 .wrap(),
             );
         });
-        ui.add_space(24.);
-        if ui.button("Back to workspace").clicked() {
-            self.ui.settings_open = false;
-        }
         ui.add_space(18.);
     }
 
