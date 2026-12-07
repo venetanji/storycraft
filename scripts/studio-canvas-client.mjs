@@ -5,10 +5,10 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-export async function withStudioCanvas(server, work) {
+export async function withStudioCanvas(server, work, {readOnly=false}={}) {
   if (!/^[a-zA-Z0-9_-]+$/.test(server)) throw Error('Invalid Studio connection name');
   const origin='https://bfl-studio.preview.bfl.ai';
-  const allowed=['read_canvas','preview_canvas_edits','update_canvas'];
+  const allowed=readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas'];
   const cwd=await mkdtemp(join(tmpdir(),'storycraft-canvas-'));
   const cfg=`mcp_servers={${server}={url="${origin}/mcp",enabled_tools=${JSON.stringify(allowed)}}}`;
   const proc=spawn('codex',['-c',cfg,'app-server','--listen','stdio://'],{cwd,stdio:['pipe','pipe','ignore']});
@@ -50,7 +50,7 @@ export async function withStudioCanvas(server, work) {
     const threadId=session.thread.id;
     const status=await rpc('mcpServerStatus/list',{threadId,serverName:server,detail:'toolsAndAuthOnly',limit:100});
     const info=status.data.find(s=>s.name===server);
-    if(!info || !allowed.every(n=>info.tools?.[n])) throw Error('Sign in to the configured BFL Studio MCP connection with canvas read and write access.');
+    if(!info || !allowed.every(n=>info.tools?.[n])) throw Error('The configured BFL Studio MCP connection must expose '+allowed.join(', ')+'.');
     return await work(async (name,args)=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);
       const reply=await rpc('mcpServer/tool/call',{threadId,server,tool:name,arguments:args});

@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy2(source / "target" / target / "release" / name, root / name)
     for src in ("scripts/storycraft-mcp.mjs", "scripts/runtime-paths.mjs", "scripts/canvas-plan.mjs",
                 "scripts/story-graph-canvas.mjs", "scripts/story-graph-sync.mjs",
-                "scripts/studio-canvas-client.mjs", "scripts/sync-story-canvas.mjs",
+                "scripts/load-studio-board.mjs", "scripts/studio-canvas-client.mjs", "scripts/sync-story-canvas.mjs",
                 "package.json", "package-lock.json", "scripts/storycraft-export.py", "vendor/creative-skills/storyboard/lib/assemble.py","vendor/creative-skills/LICENSE","vendor/creative-skills/PIN.json"):
         dst = root / "resources" / src
         dst.parent.mkdir(parents=True, exist_ok=True)
