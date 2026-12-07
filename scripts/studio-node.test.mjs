@@ -67,3 +67,39 @@ test('ambiguous writes never replay',async()=>{
   await assert.rejects(operate(ambiguous,{...base,action:'save',settings:{name:'Wind'},expectedRevision:7,operationId:'op'}),/timeout/);
   assert.equal(writes,1);
 });
+
+test('all and downstream replay only the approved mode, target, fresh flag and credit ceiling',async()=>{
+  for (const mode of ['all','downstream']) {
+    const {call,calls}=fixture();
+    const approvedQuote=await operate(call,{...base,action:'quote',mode,fresh:true});
+    assert.equal(approvedQuote.mode,mode);
+    const args={...base,action:'run',mode,approvedQuote,operationId:'stable-op'};
+    await operate(call,args);
+    const [,request]=calls.at(-1);
+    assert.equal(request.mode,mode);assert.equal(request.fresh,true);
+    if (mode==='all') assert.equal(Object.hasOwn(request,'target'),false);
+    else assert.equal(request.target,'node:video');
+    await assert.rejects(operate(call,{...args,mode:'node'}),/does not match/);
+    await assert.rejects(operate(call,{...args,approvedQuote:{...approvedQuote,maxCredits:100}}),/does not match/);
+  }
+});
+test('whole-run progress and outputs remain attributable to individual nodes',async()=>{
+  const wrapped=fixture();
+  const call=async(name,args)=>{
+    const result=await wrapped.call(name,args);
+    if (name==='get_canvas_run') result.run.state='running';
+    return result;
+  };
+  const s=await operate(call,{...base,action:'status',runId:'run',mode:'downstream'});
+  assert.equal(s.status,'running');assert.equal(s.nodeStatus,'ready');
+  assert.deepEqual(s.outputs.map(o=>o.assetId),['take1','take2']);
+  assert.equal(s.steps.find(step=>step.nodeId==='other').outputs[0].assetId,'wrong');
+  const all=await operate(call,{...base,nodeId:'unexecuted',action:'status',runId:'run',mode:'all'});
+  assert.deepEqual(all.outputs,[]);assert.equal(all.status,'running');
+});
+test('supplied video becomes editable generator without changing selection, geometry or inputs',async()=>{
+  const {call}=fixture(true);
+  const s=await operate(call,{...base,action:'save',expectedRevision:7,operationId:'op',settings:{supplied:false}});
+  assert.equal(s.generatable,true);assert.equal(s.selected,'take1');
+  assert.deepEqual(s.node.position,{x:40,y:30});assert.deepEqual(s.node.inputs,['ref']);
+});

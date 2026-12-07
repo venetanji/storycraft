@@ -178,7 +178,9 @@ pub(super) struct BoardUi {
     source: String,
     view_key: String,
     pub(super) focus_shot: Option<String>,
+    pub(super) focus_node: Option<String>,
     selected: Option<String>,
+    cached_outputs: BTreeMap<String, CachedOutput>,
     pan: Vec2,
     zoom: f32,
     load: Option<std::sync::mpsc::Receiver<Result<Board, String>>>,
@@ -186,7 +188,54 @@ pub(super) struct BoardUi {
     status: String,
 }
 
+struct CachedOutput {
+    checked: Instant,
+    original: Option<(Kind, PathBuf)>,
+    image: Option<PathBuf>,
+}
+
 impl BoardUi {
+    fn card_image(
+        &mut self,
+        root: &std::path::Path,
+        card: &BoardCard,
+        asset: Option<&Asset>,
+    ) -> Option<PathBuf> {
+        asset.and_then(Asset::preview_path).or_else(|| {
+            if card.kind != "sheet" {
+                return None;
+            }
+            let cached = self.cached_output(root, card.selected_asset.as_deref()?);
+            cached
+                .original
+                .as_ref()
+                .filter(|(kind, _)| *kind == Kind::Image)
+                .map(|(_, path)| path.clone())
+                .or_else(|| cached.image.clone())
+        })
+    }
+
+    fn cached_output(&mut self, root: &std::path::Path, remote: &str) -> &CachedOutput {
+        if self
+            .cached_outputs
+            .get(remote)
+            .is_none_or(|entry| entry.checked.elapsed() > Duration::from_secs(1))
+        {
+            let original = crate::canvas_media::graph_cached(root, remote, "original");
+            let image = crate::canvas_media::graph_cached(root, remote, "preview")
+                .and_then(|(kind, path)| (kind == Kind::Image).then_some(path));
+            self.cached_outputs.insert(
+                remote.into(),
+                CachedOutput {
+                    checked: Instant::now(),
+                    original,
+                    image,
+                },
+            );
+        }
+        &self.cached_outputs[remote]
+    }
+
     pub(super) fn open_episode(&mut self, project: &str, episode: Option<&str>) {
         if self.project != project {
             *self = Self {
@@ -539,26 +588,16 @@ impl App {
     }
 }
 
-fn preview_path(project: &Project, card: &BoardCard) -> Option<std::path::PathBuf> {
-    let asset = card
-        .local_asset
-        .as_deref()
-        .and_then(|id| project.assets.iter().find(|a| a.id == id))
-        .or_else(|| {
-            card.selected_asset.as_deref().and_then(|id| {
-                project
-                    .assets
-                    .iter()
-                    .find(|a| a.remote_asset_id.as_deref() == Some(id))
-            })
-        });
-    if let Some(asset) = asset {
-        return asset.preview_path();
+fn card_asset<'a>(project: &'a Project, card: &BoardCard) -> Option<&'a Asset> {
+    if card.kind == "sheet" {
+        let remote = card.selected_asset.as_deref()?;
+        return crate::canvas_media::native_asset(project, remote, None)
+            .filter(|a| a.kind == Kind::Image);
     }
-    if card.selected_asset.is_some() {
-        return None;
+    if let Some(remote) = card.selected_asset.as_deref() {
+        return crate::canvas_media::native_asset(project, remote, card.local_asset.as_deref());
     }
-    let id = card
+    let linked = card
         .local_shot
         .as_deref()
         .and_then(|id| project.shots.iter().find(|s| s.id == id))
@@ -573,8 +612,11 @@ fn preview_path(project: &Project, card: &BoardCard) -> Option<std::path::PathBu
                 .as_deref()
                 .and_then(|id| project.nodes.iter().find(|n| n.id == id))
                 .and_then(|n| n.asset.as_ref())
-        })?;
-    project.assets.iter().find(|a| &a.id == id)?.preview_path()
+        });
+    card.local_asset
+        .iter()
+        .chain(linked)
+        .find_map(|id| project.assets.iter().find(|a| &a.id == id))
 }
 
 fn fit(view: &mut BoardUi, screen: Rect, bounds: Rect) {
@@ -588,6 +630,25 @@ fn fit(view: &mut BoardUi, screen: Rect, bounds: Rect) {
 }
 
 impl App {
+    pub(super) fn graph_video_active(&self, board: &str, node: &str) -> bool {
+        self.ui.card_video.as_ref().is_some_and(|v| {
+            v.project == self.p().id
+                && matches!(&v.surface,
+                interface::CardSurface::Graph { board: b, node: n } if b == board && n == node)
+        })
+    }
+
+    pub(super) fn graph_board_visible(&self, board: &str) -> bool {
+        let library = &self.p().board_library;
+        (self.viewing_studio_concepts() && library.concept.as_deref() == Some(board))
+            || (self.page == Page::Storyboard
+                && self.ui.storyboard_view == interface::StoryboardView::ProductionCanvas
+                && library
+                    .episodes
+                    .get(&self.ui.boards.episode)
+                    .and_then(|slot| slot.active.as_deref())
+                    == Some(board))
+    }
     pub(super) fn viewing_studio_concepts(&self) -> bool {
         self.page == Page::Canvas
             && self.design.view == design_library::DesignView::Library
@@ -631,6 +692,7 @@ impl App {
         let view = &mut self.ui.boards;
         let new_board = view.view_key != id;
         if new_board {
+            view.cached_outputs.clear();
             view.view_key = id.into();
             view.selected = None;
             view.zoom = 1.;
@@ -640,14 +702,26 @@ impl App {
             .cards
             .iter()
             .map(|c| {
-                let path = preview_path(project, c);
-                let height = path
-                    .as_ref()
-                    .map(|path| interface::canvas_image_size(ui.ctx(), path, 294.).y)
-                    .unwrap_or(if c.text.is_empty() { 42. } else { 140. });
+                let asset = card_asset(project, c);
+                let image = view.card_image(&self.root, c, asset);
+                let height = if let Some(info) = asset
+                    .and_then(|a| a.video_info.as_ref())
+                    .filter(|info| info.width > 0 && info.height > 0)
+                {
+                    294. * info.height as f32 / info.width as f32
+                } else if c.kind == "video" || asset.is_some_and(|a| a.kind == Kind::Video) {
+                    294. * 9. / 16.
+                } else if c.kind == "audio" {
+                    54.
+                } else {
+                    image
+                        .as_ref()
+                        .map(|p| interface::canvas_image_size(ui.ctx(), p, 294.).y)
+                        .unwrap_or(if c.text.is_empty() { 42. } else { 140. })
+                };
                 let rect =
                     Rect::from_min_size(Pos2::new(c.xy[0], c.xy[1]), Vec2::new(294., height + 34.));
-                (c.id.as_str(), (rect, path))
+                (c.id.as_str(), (rect, (asset, image)))
             })
             .collect();
         let groups: Vec<_> = board
@@ -670,6 +744,13 @@ impl App {
         } else {
             None
         };
+        if let Some(node) = view.focus_node.take() {
+            if let Some((rect, _)) = geometry.get(node.as_str()) {
+                view.selected = Some(node);
+                focus = Some(rect.expand(100.));
+                self.show_inspector = Some(true);
+            }
+        }
         if let Some(shot) = view.focus_shot.take() {
             if let Some(c) = board
                 .cards
@@ -750,8 +831,9 @@ impl App {
             }
         }
 
+        let mut playback_visible = false;
         for c in &board.cards {
-            let (rect, path) = &geometry[c.id.as_str()];
+            let (rect, (asset, image)) = &geometry[c.id.as_str()];
             let frame = transform(*rect);
             if !screen.intersects(frame) {
                 continue;
@@ -779,7 +861,102 @@ impl App {
                 interface::TEXT,
             );
             let media = Rect::from_min_max(frame.min + Vec2::new(0., 34. * zoom), frame.max);
-            if let Some(path) = path {
+            let is_video = c.kind == "video" || asset.is_some_and(|a| a.kind == Kind::Video);
+            let is_audio = c.kind == "audio" || asset.is_some_and(|a| a.kind == Kind::Audio);
+            let mut clicked_play = false;
+            if (is_video || is_audio) && media.intersects(screen.intersect(ui.clip_rect())) {
+                let kind = if is_audio { Kind::Audio } else { Kind::Video };
+                let remote = c.selected_asset.as_deref();
+                let local =
+                    asset.filter(|a| a.kind == kind && std::path::Path::new(&a.path).is_file());
+                let cache = remote.map(|id| view.cached_output(&self.root, id));
+                let original = local.map(|a| PathBuf::from(&a.path)).or_else(|| {
+                    let (cached_kind, path) = cache?.original.as_ref()?;
+                    (*cached_kind == kind).then(|| path.clone())
+                });
+                let target = original.as_ref().map(|_| interface::CardVideo {
+                    project: project.id.clone(),
+                    asset: remote
+                        .or_else(|| local.map(|a| a.id.as_str()))
+                        .unwrap_or_default()
+                        .to_owned(),
+                    surface: interface::CardSurface::Graph {
+                        board: id.into(),
+                        node: c.id.clone(),
+                    },
+                });
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt(("graph-media", id, &c.id))
+                        .max_rect(media)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(screen.intersect(media).intersect(ui.clip_rect()));
+                if target.is_some() && self.ui.card_video == target {
+                    playback_visible = true;
+                    let path = original.as_ref().unwrap().to_string_lossy();
+                    if is_audio {
+                        self.preview
+                            .show_inline_audio(&mut child, &path, media.size());
+                    } else {
+                        self.preview.show_inline_with_poster(
+                            &mut child,
+                            &path,
+                            media.size(),
+                            cache.and_then(|entry| entry.image.as_deref()),
+                        );
+                    }
+                } else {
+                    let poster = if is_audio {
+                        None
+                    } else {
+                        local
+                            .and_then(|a| crate::video_posters::for_asset(&child, a, media))
+                            .or_else(|| cache.and_then(|entry| entry.image.clone()))
+                            .or_else(|| {
+                                crate::video_posters::for_video(ui.ctx(), original.as_deref()?)
+                            })
+                    };
+                    if let Some(path) = poster {
+                        crate::video_posters::paint(&child, media, &path);
+                    } else if original.is_none() {
+                        clipped.text(
+                            media.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Media unavailable locally",
+                            font(12.),
+                            interface::MUTED,
+                        );
+                    }
+                    if let Some(target) = target {
+                        let play = child.interact(
+                            child.clip_rect(),
+                            child.id().with("play"),
+                            egui::Sense::click(),
+                        );
+                        let radius = (16. * zoom).min(media.height() * 0.4);
+                        clipped.circle_filled(
+                            media.center(),
+                            radius,
+                            Color32::from_black_alpha(180),
+                        );
+                        interface::paint_icon(
+                            &clipped,
+                            media.center(),
+                            interface::Icon::Play,
+                            interface::TEXT,
+                            zoom,
+                        );
+                        clicked_play = !pinch && play.on_hover_text("Play in place").clicked();
+                        if clicked_play {
+                            self.preview.dismiss_inline();
+                            self.ui.card_video = Some(target);
+                            playback_visible = true;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            } else if let Some(path) = image {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(media));
                 child.set_clip_rect(media.intersect(screen));
                 interface::paint_canvas_image(&child, &path.to_string_lossy(), media);
@@ -801,7 +978,12 @@ impl App {
                     interface::MUTED,
                 );
             }
-            if !pinch && click.clicked() {
+            if !pinch && (click.clicked() || clicked_play) {
+                if !clicked_play && self.ui.card_video.as_ref().is_some_and(|video|
+                    matches!(&video.surface, interface::CardSurface::Graph { node, .. } if node != &c.id)) {
+                    self.ui.card_video = None;
+                    self.preview.dismiss_inline();
+                }
                 view.selected = Some(c.id.clone());
                 self.show_inspector = Some(true);
                 if self.page == Page::Storyboard {
@@ -820,12 +1002,160 @@ impl App {
             }
             click.on_hover_text(format!("{} · {}", c.kind, c.name));
         }
+        if !playback_visible
+            && self
+                .ui
+                .card_video
+                .as_ref()
+                .is_some_and(|video| matches!(video.surface, interface::CardSurface::Graph { .. }))
+        {
+            self.close_card_video();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sheet_uses_its_exact_cached_image_even_when_the_card_has_a_local_portrait() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = uuid::Uuid::new_v4().to_string();
+        let mut project = Project::new("Sheets");
+        let portrait = dir.path().join("actor.png");
+        std::fs::write(&portrait, b"portrait").unwrap();
+        project.assets.push(Asset {
+            id: "actor".into(),
+            kind: Kind::Image,
+            path: portrait.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let card = BoardCard {
+            kind: "sheet".into(),
+            selected_asset: Some(remote.clone()),
+            local_asset: Some("actor".into()),
+            ..Default::default()
+        };
+        let server =
+            std::env::var("STORYCRAFT_CANVAS_SERVER").unwrap_or_else(|_| "bfl-studio".into());
+        let cache = dir.path().join("canvas-media").join(server).join(&remote);
+        std::fs::create_dir_all(&cache).unwrap();
+        for (mode, name) in [("preview", "preview.png"), ("original", "output.png")] {
+            let path = cache.join(name);
+            std::fs::write(&path, b"sheet").unwrap();
+            std::fs::write(
+                cache.join(format!("{mode}.json")),
+                serde_json::json!({
+                    "assetId":remote, "file":name, "kind":"image", "bytes":5
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let asset = card_asset(&project, &card);
+            assert!(asset.is_none());
+            assert_eq!(
+                BoardUi::default().card_image(dir.path(), &card, asset),
+                Some(path)
+            );
+        }
+    }
+
+    #[test]
+    fn graph_video_poster_click_selects_the_node_and_plays_inside_it_until_culled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph-video.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=64x96:r=24",
+                "-t",
+                "2",
+                "-c:v",
+                "mpeg4",
+                "-threads",
+                "1"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        let id = "test-board";
+        let mut board = board(id);
+        board.cards[0].kind = "video".into();
+        app.pm().assets.push(Asset {
+            id: "file".into(),
+            kind: Kind::Video,
+            path: path.to_string_lossy().into_owned(),
+            remote_asset_id: Some("first".into()),
+            ..Default::default()
+        });
+        app.pm().board_library.boards.push(board);
+        app.ui.boards.view_key = id.into();
+        app.ui.boards.zoom = 1.;
+        let point = Pos2::new(190., 110.);
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 640.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.draw_imported_board(ui, id));
+                },
+            )
+        };
+        draw(&mut app, vec![]);
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.ui.boards.selected.as_deref(), Some("a"));
+        assert_eq!(app.show_inspector, Some(true));
+        assert!(
+            app.ui.card_video.is_some(),
+            "a click on the graph poster starts inline playback"
+        );
+        let start = Instant::now();
+        loop {
+            draw(&mut app, vec![]);
+            if app
+                .preview
+                .position_for(path.to_str().unwrap())
+                .is_some_and(|p| p > 0.1)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "graph playback did not advance"
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        app.ui.boards.pan = Vec2::splat(2000.);
+        draw(&mut app, vec![]);
+        assert!(app.ui.card_video.is_none());
+        assert!(app.preview.position_for(path.to_str().unwrap()).is_none());
+    }
+
     fn board(id: &str) -> Board {
         serde_json::from_value(serde_json::json!({"id":id,"title":"Test","revision":2,"groups":[],"cards":[{"id":"a","name":"Actor","kind":"image","xy":[100,40],"selected_asset":"first","local_asset":"file","local_shot":"shot"}]})).unwrap()
     }

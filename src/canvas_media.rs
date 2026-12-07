@@ -19,6 +19,7 @@ pub(super) fn paint_kind(painter: &egui::Painter, center: Pos2, kind: &str, zoom
 #[derive(Default)]
 pub(super) struct State {
     pub player: preview::VideoPreview,
+    graph_active: bool,
     selection: Option<(String, String, String)>,
     cached: Option<(Kind, PathBuf)>,
     poster: Option<PathBuf>,
@@ -26,22 +27,38 @@ pub(super) struct State {
     error: Option<(PathBuf, String)>,
 }
 
-fn native_asset<'a>(project: &'a Project, remote: &str, local: Option<&str>) -> Option<&'a Asset> {
-    let bound = |a: &&Asset| {
-        a.remote_asset_id.as_deref() == Some(remote)
-            || (Some(a.id.as_str()) == local && a.remote_asset_id.is_none())
-            || project.nodes.iter().any(|node| {
-                node.bfl_library.iter().any(|binding| {
-                    binding.status == "mcp_bound"
-                        && binding.variant_asset_id == a.id
-                        && binding.asset_id.as_deref() == Some(remote)
-                })
-            })
-    };
+pub(super) fn native_asset<'a>(
+    project: &'a Project,
+    remote: &str,
+    local: Option<&str>,
+) -> Option<&'a Asset> {
+    let playable = |a: &&Asset| a.kind != Kind::Text && Path::new(&a.path).is_file();
+    if let Some(local) = local {
+        if let Some(asset) = project.assets.iter().find(|a| {
+            a.id == local
+                && a.remote_asset_id.as_deref().is_none_or(|id| id == remote)
+                && playable(a)
+        }) {
+            return Some(asset);
+        }
+    }
     project
         .assets
         .iter()
-        .find(|a| bound(a) && a.kind != Kind::Text && Path::new(&a.path).is_file())
+        .find(|a| a.remote_asset_id.as_deref() == Some(remote) && playable(a))
+        .or_else(|| {
+            project
+                .nodes
+                .iter()
+                .flat_map(|n| &n.bfl_library)
+                .filter(|b| b.status == "mcp_bound" && b.asset_id.as_deref() == Some(remote))
+                .find_map(|b| {
+                    project
+                        .assets
+                        .iter()
+                        .find(|a| a.id == b.variant_asset_id && playable(a))
+                })
+        })
 }
 
 #[derive(serde::Deserialize)]
@@ -82,6 +99,25 @@ fn cached(dir: &Path, asset: &str, mode: &str) -> Option<(Kind, PathBuf)> {
         _ => return None,
     };
     Some((kind, path))
+}
+
+pub(super) fn graph_cached(root: &Path, asset: &str, mode: &str) -> Option<(Kind, PathBuf)> {
+    if !matches!(mode, "original" | "preview") || uuid::Uuid::parse_str(asset).is_err() {
+        return None;
+    }
+    let server = std::env::var("STORYCRAFT_CANVAS_SERVER").unwrap_or_else(|_| "bfl-studio".into());
+    if server.is_empty()
+        || !server
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    cached(
+        &root.join("canvas-media").join(server).join(asset),
+        asset,
+        mode,
+    )
 }
 
 impl State {
@@ -162,7 +198,13 @@ impl App {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         let dir = self.root.join("canvas-media").join(&server).join(asset_id);
+        let playing_in_graph = self.graph_video_active(board_id, node_id);
         let state = &mut self.ui.canvas_media;
+        if playing_in_graph && !state.graph_active {
+            state.player.dismiss_inline();
+            state.player = Default::default();
+        }
+        state.graph_active = playing_in_graph;
         let key = (board_id.to_owned(), node_id.to_owned(), asset_id.to_owned());
         let changed = state.selection.as_ref() != Some(&key);
         let finished = state.poll();
@@ -181,6 +223,9 @@ impl App {
         let size = Vec2::new(width, (width * 0.75).clamp(100., 360.));
         if let Some((kind, path)) = local.as_ref().or(state.cached.as_ref()) {
             match kind {
+                Kind::Audio | Kind::Video if playing_in_graph => {
+                    ui.weak("Playing on canvas");
+                }
                 Kind::Image => {
                     ui.add(
                         egui::Image::from_uri(format!("file://{}", path.display())).max_size(size),

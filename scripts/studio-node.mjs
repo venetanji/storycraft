@@ -375,14 +375,25 @@ function targetKind(node) {
   }
   return node.kind;
 }
+function runMode(mode='node') {
+  check(['node','downstream','all'].includes(mode),'Unknown Studio run scope.');
+  return mode;
+}
 async function getRun(call,r) {
   const detail=await call('get_canvas_run',{projectId:r.projectId,runId:r.runId});
   check(detail.projectId===r.projectId && detail.run?.id===r.runId,'Studio returned another run.');
-  const step=detail.run.steps?.find(s=>s.key.split(':')[0]===r.nodeId);
-  check(step,'This run contains no step for the requested node.');
-  const kind=step.key.split(':')[1];
-  const outputs=(step.outputIds??[]).map(assetId=>({assetId,kind,requestId:step.requestId}));
-  return {projectId:r.projectId,nodeId:r.nodeId,runId:r.runId,status:step.state,outputs,detail};
+  const mode=runMode(r.mode);
+  const steps=(detail.run.steps??[]).map(step=>{
+    const [nodeId,kind]=step.key.split(':');
+    const outputs=(step.outputIds??[]).map(assetId=>({assetId,kind,nodeId,requestId:step.requestId}));
+    return {key:step.key,nodeId,kind,status:step.state,outputs};
+  });
+  const matching=steps.filter(step=>step.nodeId===r.nodeId);
+  check(matching.length || mode!=='node','This run contains no step for the requested node.');
+  const runStatus=detail.run.state;
+  const nodeStatus=matching[0]?.status??null;
+  return {projectId:r.projectId,nodeId:r.nodeId,runId:r.runId,mode,runStatus,nodeStatus,
+    status:mode==='node'?nodeStatus:runStatus,outputs:matching.flatMap(step=>step.outputs),steps,detail};
 }
 
 async function read(call,r,withRun=false) {
@@ -411,6 +422,9 @@ async function read(call,r,withRun=false) {
 
 function mergeSettings(node,patch) {
   check(patch && typeof patch==='object' && !Array.isArray(patch) && Object.keys(patch).length,'Provide the settings to change.');
+  if (node.supplied && patch.supplied===false) {
+    check(['image','video','sheet','tool'].includes(node.kind),'This node kind requires supplied material.');
+  }
   const card={...node};
   for (const [key,value] of Object.entries(patch)) {
     check(Object.hasOwn(schemas[node.kind]??{},key),'Unsupported setting for '+node.kind+': '+key);
@@ -424,22 +438,25 @@ export async function operate(call,r) {
   const state=await read(call,r,['read','select'].includes(r.action));
   if (r.action==='read') return state;
   const {projectId,nodeId,revision,node}=state;
-  const target=nodeId+':'+targetKind(node);
+  const mode=runMode(r.mode ?? (r.action==='run' ? r.approvedQuote?.mode : undefined));
+  const target=mode==='all'?null:nodeId+':'+targetKind(node);
+  const providerScope=mode==='all'?{mode}:{mode,target};
   if (r.action==='quote') {
-    check(state.generatable,'This node takes supplied material or text.');
+    check(mode==='all' || (mode==='downstream' && ['image','sheet','video','audio','tool'].includes(node.kind)) || state.generatable,'This node takes supplied material or text.');
     const fresh=r.fresh??false;
-    const detail=await call('quote_canvas',{projectId,target,mode:'node',fresh});
+    const detail=await call('quote_canvas',{projectId,...providerScope,fresh});
     check(detail.projectId===projectId && detail.revision===revision && typeof detail.quote==='string' && Number.isFinite(detail.credits),'Studio returned an incomplete or stale quote.');
-    return {projectId,nodeId,revision,target,fresh,quote:detail.quote,maxCredits:detail.credits,detail};
+    return {projectId,nodeId,revision,mode,target,fresh,quote:detail.quote,maxCredits:detail.credits,
+      readyCredits:detail.readyCredits,waiting:detail.waiting,steps:detail.steps??[],detail};
   }
   check(r.operationId,'A durable operationId is required.');
   if (r.action==='run') {
     const q=r.approvedQuote;
-    check(q && q.projectId===projectId && q.nodeId===nodeId && q.revision===revision && q.target===target && typeof q.quote==='string' && typeof q.fresh==='boolean' && Number.isFinite(q.maxCredits),'Approved quote does not match this node and revision.');
-    const detail=await call('run_canvas',{projectId,target,mode:'node',fresh:q.fresh,quote:q.quote,maxCredits:q.maxCredits,operationId:r.operationId});
+    check(q && q.projectId===projectId && q.nodeId===nodeId && q.revision===revision && (q.mode??'node')===mode && q.target===target && q.quote===q.detail?.quote && q.maxCredits===q.detail?.credits && typeof q.quote==='string' && typeof q.fresh==='boolean' && Number.isFinite(q.maxCredits),'Approved quote does not match this node and revision.');
+    const detail=await call('run_canvas',{projectId,...providerScope,fresh:q.fresh,quote:q.quote,maxCredits:q.maxCredits,operationId:r.operationId});
     const runId=detail.runId??detail.run?.id;
     check(runId,'Studio returned no run ID; reconcile the operation before submitting again.');
-    return {projectId,nodeId,runId,status:detail.run?.state??detail.state,detail};
+    return {projectId,nodeId,mode,target,runId,status:detail.run?.state??detail.state,detail};
   }
   check(revision===r.expectedRevision,'The canvas revision changed. Refresh before saving.');
   let edit;

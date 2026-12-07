@@ -781,6 +781,11 @@ impl App {
             if page != Page::Settings {
                 self.page = page;
             }
+            if params["page"]=="production_canvas" {
+                if let Some(id)=params["node_id"].as_str() {
+                    self.ui.boards.focus_node=Some(id.into());
+                }
+            }
             if let Some(concept) = params["concept_id"].as_str() {
                 if !self
                     .p()
@@ -1229,7 +1234,7 @@ fn mutate_document(
                 record.status=status;
                 if !outputs.is_empty(){record.outputs.clone_from(outputs);}
             } else {
-                card.runs.push(crate::studio_node::NodeRun {operation:string(params,"operation_id")?,run_id:run.clone(),status,outputs:outputs.clone()});
+                card.runs.push(crate::studio_node::NodeRun {operation:string(params,"operation_id")?,run_id:run.clone(),status,outputs:outputs.clone(),..Default::default()});
             }
             Ok(json!({"run_id":run,"node_id":node}))
         }
