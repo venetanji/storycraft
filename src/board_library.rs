@@ -709,11 +709,20 @@ impl App {
         }
     }
 
+    fn show_graph_card_details(&mut self) {
+        if self.page == Page::Storyboard {
+            self.open_production_details();
+        } else {
+            self.show_inspector = Some(true);
+        }
+    }
+
     pub(super) fn draw_imported_board(&mut self, ui: &mut egui::Ui, id: &str) {
         let project = &self.w.projects[self.w.active];
         let Some(board) = project.board_library.boards.iter().find(|b| b.id == id) else {
             return;
         };
+        let mut show_details = false;
         let view = &mut self.ui.boards;
         let new_board = view.view_key != id;
         if new_board {
@@ -773,7 +782,7 @@ impl App {
             if let Some((rect, _)) = geometry.get(node.as_str()) {
                 view.selected = Some(node);
                 focus = Some(rect.expand(100.));
-                self.show_inspector = Some(true);
+                show_details = true;
             }
         }
         if let Some(shot) = view.focus_shot.take() {
@@ -784,7 +793,7 @@ impl App {
             {
                 view.selected = Some(c.id.clone());
                 focus = Some(geometry[c.id.as_str()].0.expand(100.));
-                self.show_inspector = Some(true);
+                show_details = true;
                 self.ui.shot_media = if c.kind == "image" {
                     interface::ShotMedia::Image
                 } else {
@@ -1010,9 +1019,8 @@ impl App {
                     self.preview.dismiss_inline();
                 }
                 view.selected = Some(c.id.clone());
-                self.show_inspector = Some(true);
+                show_details = true;
                 if self.page == Page::Storyboard {
-                    self.show_inspector = Some(true);
                     if c.local_shot.is_some() {
                         self.ui.shot_media = if c.kind == "image" {
                             interface::ShotMedia::Image
@@ -1026,6 +1034,9 @@ impl App {
                 }
             }
             click.on_hover_text(format!("{} · {}", c.kind, c.name));
+        }
+        if show_details {
+            self.show_graph_card_details();
         }
         if !playback_visible
             && self
@@ -1113,6 +1124,9 @@ mod tests {
         let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
         let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
         let id = "test-board";
+        app.page = Page::Storyboard;
+        app.ui.storyboard_view = interface::StoryboardView::ProductionCanvas;
+        app.ui.shot_dock = Some(interface::ShotDockTab::Chat);
         let mut board = board(id);
         board.cards[0].kind = "video".into();
         app.pm().assets.push(Asset {
@@ -1154,7 +1168,8 @@ mod tests {
             );
         }
         assert_eq!(app.ui.boards.selected.as_deref(), Some("a"));
-        assert_eq!(app.show_inspector, Some(true));
+        assert!(app.ui.shot_dock == Some(interface::ShotDockTab::Regenerate));
+        assert_ne!(app.show_inspector, Some(true));
         assert!(
             app.ui.card_video.is_some(),
             "a click on the graph poster starts inline playback"
