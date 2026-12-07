@@ -18,6 +18,65 @@ fn set_reference_order(node: &mut Node, ids: Vec<String>) {
     }
 }
 
+pub(super) fn append_reference_image(node: &mut Node, image: String) {
+    let mut ids: Vec<_> = node
+        .reference_asset_ids()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    ids.push(image);
+    set_reference_order(node, ids);
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum ConceptTab {
+    #[default]
+    Details,
+    Variants,
+    Workflow,
+}
+
+#[derive(Clone, Default)]
+struct Combination {
+    name: String,
+    search: String,
+    inputs: Vec<String>,
+}
+
+fn create_combination(
+    project: &mut Project,
+    source: &Node,
+    draft: &Combination,
+) -> Result<(String, String), String> {
+    let name = draft.name.trim();
+    if name.is_empty() || draft.inputs.is_empty() {
+        return Err("Name the combination and select another concept.".into());
+    }
+    let inputs = std::iter::once(&source.id).chain(&draft.inputs);
+    for id in inputs.clone() {
+        if project.selected_concept_variant(id, None)?.is_none() {
+            return Err("Choose an image variant for each source concept first.".into());
+        }
+    }
+    let category = project.concept_category_id(source).to_owned();
+    let output = project.add_concept_in_category(&category)?;
+    project.nodes.last_mut().unwrap().title = name.into();
+    project.create_concept_graph(&output, ConceptWorkflow::Blank)?;
+    let generator = project.add_design_node(&output, DesignRole::Generator, "Combine concepts")?;
+    let stage = project.nodes.last_mut().unwrap();
+    stage.x = 370.;
+    stage.y = 240.;
+    for id in inputs {
+        if !project.connect(id, &generator) {
+            return Err("Could not connect the selected concepts.".into());
+        }
+    }
+    if !project.connect(&generator, &output) {
+        return Err("Could not connect the combination output.".into());
+    }
+    Ok((output, generator))
+}
+
 fn move_binding(
     edges: &mut [(String, String)],
     concept: &str,
@@ -551,14 +610,7 @@ Original authored prompt (if available):
                 }
                 self.design_stage_inspector(ui,index);
             } else if node.concept_kind.is_some() {
-                ui.heading(&node.title);
-                self.concept_image_actions(ui, &node);
-                self.concept_fields(ui, index);
-                ui.collapsing("Reference images", |ui| self.concept_images(ui,index));
-                ui.collapsing("Generation workflow", |ui| self.concept_workflow(ui,&node));
-                ui.collapsing("Relationships", |ui| self.concept_relationships(ui,&node.id));
-                ui.collapsing("Shot bindings", |ui| self.concept_shots(ui,index));
-                self.concept_audio_tools(ui, &node.id);
+                self.concept_output_inspector(ui, index, &node);
             }
             ui.add_space(18.);
             ui.separator();
@@ -571,6 +623,163 @@ Original authored prompt (if available):
                 self.link_from = None;
             }
         });
+    }
+
+    fn concept_output_inspector(&mut self, ui: &mut egui::Ui, index: usize, node: &Node) {
+        ui.heading(&node.title);
+        let tab_id = ui.make_persistent_id(("concept-tab", &self.p().id));
+        let mut tab = ui
+            .data(|data| data.get_temp::<ConceptTab>(tab_id))
+            .unwrap_or_default();
+        let mut added = false;
+        ui.horizontal_wrapped(|ui| {
+            added = self.add_image_menu(ui, node, "Add variant");
+            self.combine_concept_menu(ui, node);
+        });
+        ui.horizontal_wrapped(|ui| {
+            let variants = format!(
+                "Variants ({})",
+                self.p().nodes[index].reference_asset_ids().len()
+            );
+            for (value, label) in [
+                (ConceptTab::Details, "Details"),
+                (ConceptTab::Variants, variants.as_str()),
+                (ConceptTab::Workflow, "Workflow"),
+            ] {
+                if interface::control_chip(ui, label, tab == value).clicked() {
+                    tab = value;
+                }
+            }
+        });
+        if added {
+            tab = ConceptTab::Variants;
+        }
+        ui.data_mut(|data| data.insert_temp(tab_id, tab));
+        ui.separator();
+        match tab {
+            ConceptTab::Details => {
+                self.concept_image_actions(ui, node);
+                self.concept_fields(ui, index);
+                ui.collapsing("Relationships", |ui| {
+                    self.concept_relationships(ui, &node.id)
+                });
+                ui.collapsing("Shot bindings", |ui| self.concept_shots(ui, index));
+                self.concept_audio_tools(ui, &node.id);
+            }
+            ConceptTab::Variants => {
+                if let Some(image) = node.selected_image_id() {
+                    if interface::control_button(ui, "Generate similar…").clicked() {
+                        if let Err(error) = self.prepare_concept_image_variation(&node.id, image) {
+                            self.notice = error;
+                        }
+                    }
+                }
+                self.concept_images(ui, index);
+                self.concept_library_controls(ui, index);
+            }
+            ConceptTab::Workflow => {
+                self.concept_workflow(ui, node);
+                self.concept_source_history(ui, index);
+            }
+        }
+    }
+
+    fn combine_concept_menu(&mut self, ui: &mut egui::Ui, node: &Node) {
+        let id = ui.make_persistent_id(("combine-concepts", &self.p().id));
+        let has_image = self
+            .p()
+            .selected_concept_variant(&node.id, None)
+            .ok()
+            .flatten()
+            .is_some();
+        ui.add_enabled_ui(has_image, |ui| {
+            ui.menu_button("Combine concepts", |ui| {
+                ui.set_width(274.);
+                let mut draft = ui
+                    .data(|data| data.get_temp::<Combination>(id))
+                    .unwrap_or_else(|| Combination {
+                        name: format!("{} combination", node.title),
+                        ..Default::default()
+                    });
+                ui.label("New concept name");
+                ui.add(interface::line_edit(&mut draft.name).desired_width(f32::INFINITY));
+                ui.label(format!("First reference · {}", node.title));
+                ui.add(
+                    interface::line_edit(&mut draft.search)
+                        .hint_text("Find another concept")
+                        .desired_width(f32::INFINITY),
+                );
+                let search = draft.search.to_lowercase();
+                egui::ScrollArea::vertical()
+                    .max_height(166.)
+                    .show(ui, |ui| {
+                        let mut found = false;
+                        for source in &self.p().nodes {
+                            if source.id == node.id || source.concept_kind.is_none() {
+                                continue;
+                            }
+                            let handle = mentions::concept_handle(source);
+                            if !draft.inputs.contains(&source.id)
+                                && !source.title.to_lowercase().contains(&search)
+                                && !handle.to_lowercase().contains(&search)
+                            {
+                                continue;
+                            }
+                            found = true;
+                            let ready = self
+                                .p()
+                                .selected_concept_variant(&source.id, None)
+                                .ok()
+                                .flatten()
+                                .is_some();
+                            let selected = draft.inputs.contains(&source.id);
+                            let response = ui.add_enabled(
+                                ready || selected,
+                                egui::Button::new(&source.title).selected(selected).wrap(),
+                            );
+                            if response
+                                .on_disabled_hover_text("This concept needs an image variant.")
+                                .clicked()
+                            {
+                                if selected {
+                                    draft.inputs.retain(|id| id != &source.id);
+                                } else {
+                                    draft.inputs.push(source.id.clone());
+                                }
+                            }
+                        }
+                        if !found {
+                            ui.weak("No matching concepts.");
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        !draft.name.trim().is_empty() && !draft.inputs.is_empty(),
+                        interface::primary_button("Create combination"),
+                    )
+                    .clicked()
+                {
+                    let mut project = self.p().clone();
+                    match create_combination(&mut project, node, &draft) {
+                        Ok((output, generator)) => {
+                            self.checkpoint();
+                            *self.pm() = project;
+                            self.ui.story.graph = false;
+                            self.open_concept_editor(&output);
+                            self.selected = Some(generator);
+                            self.save();
+                            ui.data_mut(|data| data.remove::<Combination>(id));
+                            ui.close_menu();
+                            return;
+                        }
+                        Err(error) => self.notice = error,
+                    }
+                }
+                ui.data_mut(|data| data.insert_temp(id, draft));
+            });
+        })
+        .response
+        .on_disabled_hover_text("Add an image variant before combining this concept.");
     }
 
     fn concept_fields(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -769,64 +978,71 @@ Original authored prompt (if available):
             ui.add_space(6.);
             ui.colored_label(Color32::from_rgb(231, 166, 155), error);
         }
-        ui.add_space(8.);
-        ui.menu_button("Add library image", |ui| {
+        if node.concept_kind.is_none() {
+            ui.add_space(8.);
+            self.add_image_menu(ui, &node, "Add image");
+        }
+    }
+
+    fn add_image_menu(&mut self, ui: &mut egui::Ui, node: &Node, label: &str) -> bool {
+        let mut added = false;
+        ui.menu_button(label, |ui| {
+            ui.set_width(274.);
+            if interface::control_button(ui, "Import image…").clicked() {
+                self.import_image_for_node(&node.id);
+                added = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            let search_id = ui.make_persistent_id(("variant-search", &self.p().id, &node.id));
+            let mut search = ui
+                .data(|data| data.get_temp::<String>(search_id))
+                .unwrap_or_default();
+            if ui
+                .add(
+                    interface::line_edit(&mut search)
+                        .hint_text("Find a Library image")
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                ui.data_mut(|data| data.insert_temp(search_id, search.clone()));
+            }
+            let search = search.to_lowercase();
+            let existing = node.reference_asset_ids();
             let images: Vec<_> = self
                 .p()
                 .assets
                 .iter()
-                .filter(|a| a.kind == Kind::Image && !ids.contains(&a.id))
-                .cloned()
+                .rev()
+                .filter(|a| {
+                    a.kind == Kind::Image
+                        && !existing.contains(&a.id.as_str())
+                        && a.name.to_lowercase().contains(&search)
+                })
+                .map(|a| (a.id.clone(), a.name.clone()))
                 .collect();
             if images.is_empty() {
-                ui.label("No unused images. Import an image below.");
+                ui.weak("No matching Library images.");
             }
             egui::ScrollArea::vertical()
-                .max_height(240.)
+                .max_height(210.)
                 .show(ui, |ui| {
-                    for asset in images {
-                        if ui.add(egui::Button::new(&asset.name).wrap()).clicked() {
-                            let mut current: Vec<_> = self.p().nodes[index]
-                                .reference_asset_ids()
-                                .into_iter()
-                                .map(str::to_owned)
-                                .collect();
-                            current.push(asset.id);
-                            self.checkpoint();
-                            set_reference_order(&mut self.pm().nodes[index], current);
+                    for (image, name) in images {
+                        if ui.add(egui::Button::new(name).wrap()).clicked() {
+                            if let Some(index) = self.p().nodes.iter().position(|n| n.id == node.id)
+                            {
+                                self.checkpoint();
+                                append_reference_image(&mut self.pm().nodes[index], image);
+                                self.save();
+                                added = true;
+                            }
                             ui.close_menu();
                         }
                     }
                 });
         });
-        if ui
-            .button("Import media...")
-            .on_hover_text(
-                "Choose an image. Imported images are added to this concept and the asset library.",
-            )
-            .clicked()
-        {
-            let before = self.p().assets.len();
-            self.import();
-            if self.p().assets.len() > before {
-                if let Some(asset) = self.p().assets.last().cloned() {
-                    if asset.kind == Kind::Image {
-                        let mut current: Vec<_> = self.p().nodes[index]
-                            .reference_asset_ids()
-                            .into_iter()
-                            .map(str::to_owned)
-                            .collect();
-                        current.push(asset.id);
-                        self.checkpoint();
-                        set_reference_order(&mut self.pm().nodes[index], current);
-                    } else {
-                        self.notice =
-                            "Imported to the library. Choose an image for concept references."
-                                .into();
-                    }
-                }
-            }
-        }
+        added
     }
 
     fn concept_shots(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -1099,6 +1315,54 @@ Original authored prompt (if available):
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combining_cog_and_crew_keeps_original_variants_and_links_selected_images() {
+        let mut project = Project::new("Klaus");
+        let cog = project.add_concept(ConceptKind::Prop);
+        let crew = project.add_concept(ConceptKind::Character);
+        for (node, image) in [(&cog, "ship"), (&crew, "crew")] {
+            project.assets.push(Asset {
+                id: image.into(),
+                kind: Kind::Image,
+                ..Default::default()
+            });
+            let concept = project.nodes.iter_mut().find(|n| &n.id == node).unwrap();
+            append_reference_image(concept, image.into());
+        }
+        let source = project.nodes[0].clone();
+        let (output, generator) = create_combination(
+            &mut project,
+            &source,
+            &Combination {
+                name: "Crewed cog".into(),
+                inputs: vec![crew.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inputs = project.upstream_reference_nodes(&generator).unwrap();
+        assert_eq!(
+            inputs.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+            [cog.as_str(), crew.as_str()]
+        );
+        assert_eq!(inputs[0].selected_image_id(), Some("ship"));
+        assert_eq!(inputs[1].selected_image_id(), Some("crew"));
+        assert_eq!(
+            project.upstream_reference_nodes(&output).unwrap()[0].id,
+            generator
+        );
+        assert_eq!(
+            project
+                .selected_concept_variant(&output, None)
+                .unwrap()
+                .map(|a| &a.id),
+            None
+        );
+        assert_eq!(project.nodes[0].reference_asset_ids(), ["ship"]);
+        assert!(project.jobs.is_empty());
+        project.validate_canvas().unwrap();
+    }
 
     #[test]
     fn removing_primary_promotes_next_image_without_losing_order() {

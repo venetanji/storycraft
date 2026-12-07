@@ -666,6 +666,12 @@ impl App {
             .map(bfl::Client::Easel)
     }
     fn import(&mut self) {
+        self.import_media(None);
+    }
+    fn import_image_for_node(&mut self, node: &str) {
+        self.import_media(Some(node.into()));
+    }
+    fn import_media(&mut self, image_node: Option<String>) {
         let session = self
             .p()
             .sessions
@@ -674,13 +680,15 @@ impl App {
             .cloned()
             .unwrap_or_else(|| "Imported media".into());
         self.begin_file_task(
-            "Import media",
+            if image_node.is_some() { "Import image" } else { "Import media" },
             file_ui::Target::Media {
                 project: self.p().id.clone(),
+                image_node: image_node.clone(),
             },
             file_tasks::Request::ImportMedia {
                 root: self.root.clone(),
                 session,
+                image_only: image_node.is_some(),
             },
         );
     }

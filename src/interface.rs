@@ -2080,9 +2080,8 @@ impl App {
                         if self.p().nodes[index].concept_kind.is_some() || self.p().nodes[index].shot_id.is_some() || self.p().nodes[index].design_role.is_some() {
                             let node_id=self.p().nodes[index].id.clone();
                             self.concept_inspector(ui,index);
-                            if self.p().nodes.get(index).is_some_and(|node|node.id==node_id) {
+                            if self.p().nodes.get(index).is_some_and(|node|node.id==node_id && node.concept_kind.is_none()) {
                                 self.concept_source_history(ui,index);
-                                self.concept_library_controls(ui,index);
                             }
                             return;
                         }

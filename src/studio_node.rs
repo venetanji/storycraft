@@ -527,6 +527,15 @@ impl App {
             .or_else(|| card.selected_asset.clone());
         let key_id = (&key.project, board, &card.id);
         let mut request = None;
+        let studio_concepts = self.viewing_studio_concepts();
+        if let Some(index) = concept.filter(|_| studio_concepts) {
+            if interface::control_button(ui, "Edit linked concept").clicked() {
+                let id = self.p().nodes[index].id.clone();
+                self.ui.story.graph = false;
+                self.open_concept_editor(&id);
+                return;
+            }
+        }
         scroll.show(ui, |ui| {
         if let Some(asset_id) = preview.as_deref() {
             let local = (card.selected_asset.as_deref() == Some(asset_id))
@@ -707,7 +716,7 @@ impl App {
                 }
             });
         }
-        if let Some(index) = concept {
+        if let Some(index) = concept.filter(|_| !studio_concepts) {
             ui.collapsing("Linked concept", |ui| self.concept_inspector(ui, index));
         }
         if let Some(shot) = card
