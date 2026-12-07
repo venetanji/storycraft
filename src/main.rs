@@ -348,6 +348,8 @@ impl App {
                 .into();
     }
     fn stage_shot_generation(&mut self, index: usize, kind: Kind) {
+        self.close_regen();
+        self.ui.composer = Some(regenerate::ComposerSnapshot::capture(self));
         self.ui.story.panel = None;
         let shot = self.p().shots[index].clone();
         let anchor = self
@@ -1615,7 +1617,7 @@ fn main() -> anyhow::Result<()> {
                 "storycraft"
             })
             .with_inner_size([1440., 900.])
-            .with_min_inner_size([1000., 650.]),
+            .with_min_inner_size([640., 480.]),
         ..Default::default()
     };
     eframe::run_native(

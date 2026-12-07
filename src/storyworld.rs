@@ -140,6 +140,7 @@ impl Panel {
 pub(super) struct StoryUi {
     pub panel: Option<Panel>,
     pub graph: bool,
+    pub record: Option<(String, String)>,
     focus: String,
     link: StoryLink,
     /// Only new drafts are editable here; saved revisions are immutable snapshots.
@@ -217,6 +218,112 @@ impl App {
         }
     }
 
+    pub(super) fn concept_record(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(index) = self
+            .p()
+            .nodes
+            .iter()
+            .position(|n| n.id == id && n.concept_kind.is_some())
+        else {
+            self.ui.story.record = None;
+            return;
+        };
+        let node = self.p().nodes[index].clone();
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("‹ Concepts").clicked() {
+                self.ui.story.record = None;
+            }
+            ui.heading(&node.title);
+            ui.small(format!("@{}", mentions::concept_handle(&node)));
+        });
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label("Backstory / description");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.pm().nodes[index].prompt)
+                    .hint_text("What should the crew and agent know about this concept?")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4),
+            );
+            if !node.source_prompt_ids.is_empty() {
+                ui.collapsing("Source writing", |ui| {
+                    for p in &self.p().prompts {
+                        if node.source_prompt_ids.contains(&p.id) {
+                            ui.strong(&p.title);
+                            ui.label(&p.text);
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            ui.strong("Media variants");
+            let variants = self
+                .p()
+                .reference_assets_for_node(id)
+                .map(|rows| rows.into_iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            if variants.is_empty() {
+                ui.small("No images yet. This record can still be mentioned in a discussion.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                for a in variants {
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Image::from_uri(format!("file://{}", a.path))
+                                .fit_to_exact_size(Vec2::new(104., 66.)),
+                        );
+                        ui.add(egui::Label::new(&a.name).truncate());
+                        if node.selected_image_id() == Some(&a.id) {
+                            ui.small("Default reference");
+                        } else if ui.small_button("Use as default").clicked() {
+                            self.checkpoint();
+                            self.pm().nodes[index].selected_variant = Some(a.id);
+                        }
+                    });
+                }
+            });
+            if ui.small_button("Open generation graph").clicked() {
+                self.open_concept_graph(id);
+            }
+            ui.separator();
+            ui.strong("Relationships");
+            let mut next = None;
+            for e in self
+                .p()
+                .story_links
+                .iter()
+                .filter(|e| e.from == id || e.to == id)
+            {
+                let other = if e.from == id { &e.to } else { &e.from };
+                if let Some(n) = self.p().nodes.iter().find(|n| &n.id == other) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(if e.from == id {
+                            format!("→ {}", e.relation)
+                        } else {
+                            format!("← {}", e.relation)
+                        });
+                        if ui.link(&n.title).clicked() {
+                            next = Some(n.id.clone());
+                        }
+                    });
+                    if !e.note.is_empty() {
+                        ui.small(&e.note);
+                    }
+                    if !e.source.is_empty() {
+                        ui.small(format!("Source: {}", e.source));
+                    }
+                }
+            }
+            if let Some(next) = next {
+                self.ui.story.record = Some((self.p().id.clone(), next));
+            }
+            if ui.small_button("View in story graph").clicked() {
+                self.ui.story.focus = id.into();
+                self.ui.story.record = None;
+                self.ui.story.graph = true;
+            }
+        });
+    }
+
     pub(super) fn story_graph(&mut self, ui: &mut egui::Ui) {
         let concepts: Vec<_> = self
             .p()
@@ -248,7 +355,7 @@ impl App {
                     }
                 });
             if ui.button("Open concept").clicked() {
-                self.open_concept_graph(&self.ui.story.focus.clone());
+                self.ui.story.record = Some((self.p().id.clone(), self.ui.story.focus.clone()));
             }
         });
         let focus = self.ui.story.focus.clone();

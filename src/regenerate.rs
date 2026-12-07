@@ -1,6 +1,49 @@
 //! A request-scoped editor. Closing it invalidates an in-flight freeze; only the
 //! explicit action for that frozen request may submit a job.
 use super::*;
+pub(super) struct ComposerSnapshot {
+    kind: Kind,
+    prompt: String,
+    model: String,
+    aspect_ratio: String,
+    resolution: String,
+    seconds: u32,
+    reference: Option<PathBuf>,
+    anchor: Option<String>,
+    shot: Option<String>,
+    node: Option<String>,
+    variants: std::collections::BTreeMap<String, String>,
+}
+impl ComposerSnapshot {
+    pub fn capture(a: &App) -> Self {
+        Self {
+            kind: a.kind.clone(),
+            prompt: a.prompt.clone(),
+            model: a.model.clone(),
+            aspect_ratio: a.aspect_ratio.clone(),
+            resolution: a.resolution.clone(),
+            seconds: a.seconds,
+            reference: a.reference.clone(),
+            anchor: a.anchor_asset_id.clone(),
+            shot: a.generation_shot.clone(),
+            node: a.generation_node.clone(),
+            variants: a.generation_variants.clone(),
+        }
+    }
+    fn restore(self, a: &mut App) {
+        a.kind = self.kind;
+        a.prompt = self.prompt;
+        a.model = self.model;
+        a.aspect_ratio = self.aspect_ratio;
+        a.resolution = self.resolution;
+        a.seconds = self.seconds;
+        a.reference = self.reference;
+        a.anchor_asset_id = self.anchor;
+        a.generation_shot = self.shot;
+        a.generation_node = self.node;
+        a.generation_variants = self.variants;
+    }
+}
 impl App {
     pub(super) fn regen_matches(&self) -> bool {
         self.ui.regen.as_ref().is_some_and(|(p, s)| {
@@ -20,6 +63,9 @@ impl App {
             self.confirm = false;
             self.ui.submit_draft = None;
             self.generation_variants.clear();
+            if let Some(saved) = self.ui.composer.take() {
+                saved.restore(self);
+            }
         }
     }
     pub(super) fn regeneration_drawer(&mut self, ctx: &egui::Context) {
@@ -145,7 +191,7 @@ impl App {
                         "The private MCP bridge is unavailable. No Studio request can be queued."
                     });
                 } else {
-                    ui.small("Creates an alternate. Your cut and trim stay unchanged.");
+                    ui.small(if self.w.backend==Backend::BflStudio{"Once queued, your external Studio agent uploads these exact inputs. Existing video cuts keep their trim."}else{"Submits these inputs once to Easel. Existing video cuts keep their trim."});
                 }
                 if ui
                     .add_enabled(
@@ -169,6 +215,82 @@ impl App {
         // Let an open @ autocomplete consume Escape before the drawer.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.close_regen();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shot_drawer_paints_final_action_on_screen_at_both_sizes_and_discards_request() {
+        for (width, height) in [(1280., 720.), (720., 600.)] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = egui::Context::default();
+            let mut p = Project::new("Review fixture");
+            p.scenes.push(Scene {
+                id: "scene".into(),
+                title: "Morning".into(),
+                ..Default::default()
+            });
+            p.shots.push(Shot {
+                id: "shot".into(),
+                scene: "scene".into(),
+                title: "Harbour".into(),
+                description: "At dawn".into(),
+                duration: 2.,
+                ..Default::default()
+            });
+            let mut app = App::with_context(
+                &ctx,
+                dir.path().into(),
+                store::Store::open(&dir.path().join("state.sqlite")).unwrap(),
+                Workspace {
+                    projects: vec![p],
+                    ..Default::default()
+                },
+            );
+            app.prompt = "Separate unfinished standalone prompt".into();
+            let before = serde_json::to_value(app.p()).unwrap();
+            app.stage_shot_generation(0, Kind::Video);
+            app.prompt = "Another direction".into();
+            app.generation_variants
+                .insert("draft-only".into(), "other".into());
+            let run = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                ..Default::default()
+            };
+            let _ = ctx.run(run(), |ctx| {
+                app.header(ctx);
+                app.inspector(ctx);
+            });
+            let out = ctx.run(run(), |ctx| {
+                app.header(ctx);
+                app.inspector(ctx);
+            });
+            let button = out
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        (t.galley.text() == "Generate new take")
+                            .then(|| t.visual_bounding_rect().intersect(s.clip_rect))
+                    } else {
+                        None
+                    }
+                })
+                .expect("drawer action should be painted");
+            assert!(
+                button.is_positive() && ctx.screen_rect().contains_rect(button),
+                "{button:?}"
+            );
+            app.close_regen();
+            assert_eq!(app.prompt, "Separate unfinished standalone prompt");
+            assert!(app.generation_variants.is_empty());
+            assert_eq!(serde_json::to_value(app.p()).unwrap(), before);
+            app.stage_shot_generation(0, Kind::Video);
+            assert_eq!(app.prompt, "At dawn");
+            assert!(app.p().jobs.is_empty());
         }
     }
 }

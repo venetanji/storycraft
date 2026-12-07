@@ -37,6 +37,7 @@ pub(super) struct UiState {
     pub story: crate::storyworld::StoryUi,
     pub regen: Option<(String, String)>,
     pub submit_draft: Option<String>,
+    pub composer: Option<crate::regenerate::ComposerSnapshot>,
     pub shot_media: ShotMedia,
     pub storyboard_view: StoryboardView,
     pub output_filter: OutputFilter,

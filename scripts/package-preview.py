@@ -38,4 +38,26 @@ with tempfile.TemporaryDirectory() as tmp:
                             env={**os.environ, "STORYCRAFT_DATA_DIR": str(work/"fresh"),"STORYCRAFT_OFFLINE_QA":"1"},
                             text=True, capture_output=True, check=True)
     assert "Preview fixture: 0 scenes, 0 shots" in result.stdout, result.stdout
+    if target.endswith("linux-gnu"):
+        # Wait for a mapped native window, not merely a running process. In Xvfb
+        # this uses software OpenGL and disposable, offline workspace data.
+        gui_env = {**os.environ, "STORYCRAFT_DATA_DIR": str(work / "gui-workspace"),
+                   "STORYCRAFT_QA_WINDOW":"1", "STORYCRAFT_OFFLINE_QA":"1",
+                   "LIBGL_ALWAYS_SOFTWARE":"1", "WINIT_UNIX_BACKEND":"x11"}
+        subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x720x24",
+                        "sh", "-eu", "-c", """
+                            "$1" --import-project "$2"
+                            "$1" & pid=$!
+                            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+                            for i in $(seq 1 120); do
+                                kill -0 "$pid" || exit 1
+                                if xdotool search --onlyvisible --name '^Storycraft QA$' >/dev/null; then
+                                    echo "Extracted editor window mapped with offline project."
+                                    exit 0
+                                fi
+                                sleep .25
+                            done
+                            echo 'No mapped Storycraft window' >&2; exit 1
+                        """, "native-window-smoke", str(binary), str(fixture)],
+                       cwd=work, env=gui_env, check=True, timeout=45)
     print(result.stdout, file, sep="\n")

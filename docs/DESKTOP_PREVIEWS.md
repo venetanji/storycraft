@@ -10,7 +10,7 @@ In **Actions → Desktop previews**, open the run for your commit and download i
 
 Windows is a **local editor preview**. The private Unix agent bridge is not available; no TCP fallback is opened and Studio jobs cannot be queued. On Linux/macOS a separately connected agent processes Studio jobs. A preview build does not configure that agent. Timeline export also needs Python 3 and FFmpeg. No tokens are needed for offline project loading, editorial work or CI.
 
-CI exercises an extracted executable against a fresh project file. This checks dependency loading and the document entry point, not a human graphics, audio or live generation test.
+CI exercises an extracted executable against a fresh project file. This checks dependency loading and the document entry point. On Linux it also opens the fixture in the extracted application under Xvfb and waits for a visible window. Neither check is a human graphics, audio or live generation test.
 
 ### Try the reviewed workflow offline
 

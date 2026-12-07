@@ -29,7 +29,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libmpv-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev ffmpeg
+          sudo apt-get install -y libmpv-dev libgl1-mesa-dev libxkbcommon-dev libwayland-dev ffmpeg xvfb xauth xdotool
       - if: runner.os == 'macOS'
         run: |
           brew install mpv ffmpeg coreutils

@@ -49,6 +49,13 @@ impl DesignState {
 
 impl App {
     pub(super) fn design_library(&mut self, ui: &mut egui::Ui) {
+        if let Some((project, concept)) = self.ui.story.record.clone() {
+            if project == self.p().id {
+                self.concept_record(ui, &concept);
+                return;
+            }
+            self.ui.story.record = None;
+        }
         ui.heading("Concepts");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.ui.story.graph, false, "List");
@@ -290,10 +297,10 @@ impl App {
                             }
                             ui.add_space(6.);ui.add(egui::Label::new(RichText::new(&concept.title).strong()).truncate());
                             ui.add(egui::Label::new(RichText::new(format!("{} variants / @{}",concept.reference_asset_ids().len(),crate::mentions::concept_handle(concept))).small().color(Color32::from_gray(170))).truncate()).on_hover_text(format!("@{}",crate::mentions::concept_handle(concept)));
-                            ui.label(RichText::new("Open production graph").color(Color32::from_rgb(110,185,233)));
+                            ui.label(RichText::new("Open concept").color(Color32::from_rgb(110,185,233)));
                         });
                     });
-                    if ui.interact(card.response.rect,egui::Id::new(("concept_graph_card",&concept.id)),egui::Sense::click()).clicked(){self.open_concept_graph(&concept.id);}
+                    if ui.interact(card.response.rect,egui::Id::new(("concept_graph_card",&concept.id)),egui::Sense::click()).clicked(){self.ui.story.record=Some((self.p().id.clone(),concept.id.clone()));}
                     if (i+1)%columns==0 {ui.end_row();}
                 }
             });
