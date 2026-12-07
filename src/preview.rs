@@ -87,6 +87,7 @@ impl Actions {
 pub struct ControlledPreview {
     pub snapshot: Snapshot,
     pub actions: Actions,
+    rect: egui::Rect,
 }
 /// Per-shot key: two cuts of the same file can start on different frames.
 #[derive(Clone, PartialEq)]
@@ -152,7 +153,17 @@ impl VideoPreview {
     }
     pub fn show(&mut self, ui: &mut egui::Ui, path: &str, max_size: Vec2) {
         self.prepared.clear();
-        self.show_inner(ui, path, max_size, None, None);
+        self.show_inner(ui, path, max_size, None, None, false);
+    }
+
+    pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
+        self.prepared.clear();
+        self.show_inner(ui, path, bounds, None, None, true).rect
+    }
+
+    pub fn dismiss_inline(&mut self) {
+        self.pause();
+        self.source = None;
     }
     #[allow(dead_code)] // Retained for callers that provide source transport directly.
     pub fn show_controlled(
@@ -162,7 +173,7 @@ impl VideoPreview {
         max_size: Vec2,
         control: PlaybackControl<'_>,
     ) -> Snapshot {
-        self.show_inner(ui, path, max_size, Some(control), None)
+        self.show_inner(ui, path, max_size, Some(control), None, false)
             .snapshot
     }
     pub fn show_timeline(
@@ -173,7 +184,7 @@ impl VideoPreview {
         control: PlaybackControl<'_>,
         transport: Transport,
     ) -> ControlledPreview {
-        self.show_inner(ui, path, max_size, Some(control), Some(transport))
+        self.show_inner(ui, path, max_size, Some(control), Some(transport), false)
     }
     /// Keep two future cuts decoded at their trim-in, paused and silent. Retain
     /// matching entries across frames; edits and scoping discard obsolete ones.
@@ -249,6 +260,7 @@ impl VideoPreview {
         max_size: Vec2,
         control: Option<PlaybackControl<'_>>,
         transport: Option<Transport>,
+        inline: bool,
     ) -> ControlledPreview {
         self.last_shown = Instant::now();
         self.hidden_paused = false;
@@ -314,7 +326,16 @@ impl VideoPreview {
                         playing: false,
                     }
                 } else {
-                    Command::Load(path, self.token)
+                    if inline {
+                        Command::LoadAt {
+                            path,
+                            token: self.token,
+                            position: 0.,
+                            playing: true,
+                        }
+                    } else {
+                        Command::Load(path, self.token)
+                    }
                 };
                 if self.worker.as_ref().unwrap().tx.send(load).is_err() {
                     self.snapshot.loading = false;
@@ -378,7 +399,22 @@ impl VideoPreview {
             max_size.x.min(ui.available_width()).max(1.),
             max_size.y.max(1.),
         );
-        let rect = if let Some(texture) = &self.texture {
+        let rect = if inline {
+            let (rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 4., Color32::BLACK);
+            if let Some(texture) = &self.texture {
+                let source = texture.size_vec2();
+                let scale = (bounds.x / source.x).min(bounds.y / source.y);
+                painter.image(
+                    texture.id(),
+                    egui::Rect::from_center_size(rect.center(), source * scale),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1., 1.)),
+                    Color32::WHITE,
+                );
+            }
+            rect
+        } else if let Some(texture) = &self.texture {
             let size = texture.size_vec2();
             let scale = (bounds.x / size.x).min(bounds.y / size.y);
             ui.add(
@@ -422,6 +458,7 @@ impl VideoPreview {
         ControlledPreview {
             snapshot: self.snapshot.clone(),
             actions,
+            rect,
         }
     }
     fn apply_mute(&mut self, muted: Option<bool>) {
@@ -906,6 +943,91 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn library_preview_requests_autoplay_once_and_dismiss_pauses_it() {
+        let (mut preview, commands) = ready_preview();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    preview.show_inline(ui, "library-clip.mp4", Vec2::new(320., 180.));
+                });
+            });
+        }
+        let cmd = commands.try_recv().unwrap();
+        assert!(
+            matches!(cmd, Command::LoadAt { path, position: 0., playing: true, .. }
+            if path == PathBuf::from("library-clip.mp4"))
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "card repaint must not restart playback"
+        );
+        preview.dismiss_inline();
+        assert!(matches!(commands.try_recv().unwrap(), Command::Pause(true)));
+    }
+
+    #[test]
+    fn inline_preview_decodes_and_advances_video_within_fixed_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portrait.mp4");
+        assert!(std::process::Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:size=72x128:rate=24",
+                "-t",
+                "1.2",
+                "-threads",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        let path = path.to_str().unwrap();
+        let mut preview = VideoPreview::default();
+        let ctx = egui::Context::default();
+        let started = Instant::now();
+        loop {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = preview.show_inline(ui, path, Vec2::new(320., 180.));
+                    assert!(
+                        (rect.height() - 180.).abs() < 1.,
+                        "portrait playback changed the card height"
+                    );
+                });
+            });
+            if preview
+                .position_for(path)
+                .is_some_and(|position| position > 0.12)
+            {
+                break;
+            }
+            assert!(
+                preview.snapshot.error.is_none(),
+                "{:?}",
+                preview.snapshot.error
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(6),
+                "video did not advance"
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        preview.dismiss_inline();
+        assert!(preview.source.is_none());
     }
 
     #[test]

@@ -438,6 +438,7 @@ impl App {
         }
     }
     fn reset_selection(&mut self) {
+        self.close_card_video();
         self.close_regen();
         self.ui.shot_search.clear();
         self.design = Default::default();
@@ -1527,6 +1528,7 @@ impl eframe::App for App {
         let dt = self.last_frame.elapsed().as_secs_f64();
         self.last_frame = Instant::now();
         self.header(ctx);
+        self.close_hidden_card_video(ctx.screen_rect().width() < 900.);
         if !matches!(self.page, Page::Sequencer) {
             self.play = false;
         }

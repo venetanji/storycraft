@@ -64,3 +64,18 @@ The shot workspace shows the viewer before the take strip and reserves room
 for the take controls below it. Selecting a thumbnail only previews the take;
 **Use in cut** remains the separate editing action. With no media, the empty
 message sits next to the Generate action instead of filling the canvas.
+
+## Asset Library preview
+
+Click a video's poster to play it inside the card. The viewer has play/pause,
+scrub and mute controls; only one Library video plays at a time. Scrolling the
+viewer away pauses it. The **Asset actions** menu holds **Add to storyboard**,
+**Export original**, and **Open original** without crowding the card.
+
+Storyboard cards put the selected video take first, using the anchor as a poster
+if no video thumbnail exists. Click the frame to preview the take in its card
+without entering Generations or changing the cut. Click the shot title to open
+the shot. Shots without a selected video show the anchor or an empty frame.
+Scenes are numbered within their collection; shots are lettered within each
+scene, excluding intentional black gaps. Searching only hides rows, so the
+visible letters do not change. Names in the outline and shot cards align left.
