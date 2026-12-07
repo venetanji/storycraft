@@ -123,6 +123,7 @@ struct App {
     model: String,
     size: String,
     seconds: u32,
+    studio_options: Option<StudioOptions>,
     reference: Option<PathBuf>,
     token: String,
     notice: String,
@@ -218,6 +219,7 @@ impl App {
             model,
             size: "1024x1024".into(),
             seconds: 4,
+            studio_options: None,
             reference: None,
             token: std::env::var("EASEL_API_KEY").unwrap_or_default(),
             notice: "Local workspace ready. No generation runs without confirmation.".into(),
@@ -349,6 +351,7 @@ impl App {
         self.aspect_ratio = generation.aspect_ratio;
         self.resolution = generation.resolution;
         self.seconds = generation.seconds;
+        self.studio_options = generation.studio_options;
         self.generation_shot = shot;
         self.generation_node = node;
         self.page = Page::Generate;
@@ -615,7 +618,9 @@ impl App {
             }
         };
         if self.w.backend == Backend::Easel
-            && (inputs.references.len() > 1 || inputs.first_frame.is_some())
+            && (inputs.references.len() > 1
+                || inputs.first_frame.is_some()
+                || inputs.references.iter().any(|r| r.kind != Kind::Image))
         {
             self.notice="This Easel connection has one image-reference slot. Use BFL Studio for these inputs.".into();
             return;
@@ -643,6 +648,7 @@ impl App {
                 prompt: inputs.effective_prompt.clone(),
                 size: self.size.clone(),
                 seconds: self.seconds,
+                studio_options: self.studio_options.clone(),
                 lyrics: self.lyrics.clone(),
                 reference: self.reference.clone(),
                 submission_id: id(),
@@ -664,7 +670,7 @@ impl App {
         self.preparing = Some(token.clone());
         self.prepared = None;
         self.confirm = false;
-        self.notice = "Checking the selected reference images...".into();
+        self.notice = "Checking the selected reference files...".into();
         let tx = self.tx.clone();
         let root = self.root.clone();
         self.runtime.spawn(async move {

@@ -100,9 +100,21 @@ fn resolve_handle<'a>(project: &'a Project, word: &str) -> Result<&'a Node, Stri
 }
 
 pub(super) fn referenced<'a>(project: &'a Project, prompt: &str) -> Result<Vec<&'a Node>, String> {
+    referenced_with_aliases(project, prompt, &[])
+}
+
+pub(super) fn referenced_with_aliases<'a>(
+    project: &'a Project,
+    prompt: &str,
+    attached: &[&str],
+) -> Result<Vec<&'a Node>, String> {
     let mut found = Vec::new();
     for range in mention_ranges(prompt) {
-        let node = resolve_handle(project, &prompt[range.start + 1..range.end])?;
+        let word = &prompt[range.start + 1..range.end];
+        if attached.contains(&word) {
+            continue;
+        }
+        let node = resolve_handle(project, word)?;
         if !found.iter().any(|n: &&Node| n.id == node.id) {
             found.push(node);
         }
@@ -668,6 +680,7 @@ mod tests {
                 model: "flux-3-1-image".into(),
                 size: String::new(),
                 seconds: 5,
+                studio_options: None,
                 reference: None,
                 token: String::new(),
                 notice: String::new(),

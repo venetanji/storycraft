@@ -24,7 +24,7 @@ retain the last tested implementation when provider behavior changes.
 | Model | Reviewed reference semantics |
 | --- | --- |
 | `flux-3-1-image` | Image inputs use `images: ["asset:<uuid>"]`, maximum ten. Every selected local reference needs an explicit verified Library mapping. |
-| `flux-3-omni` | Video inputs use `references: [{"type":"image","source":"asset:<uuid>","name":"reference_name"}]`, maximum eight, or a separate `start_frame`. Current runtime evidence rejects their combination. The provider also advertises video/audio reference kinds; Storycraft currently binds frozen image inputs. |
+| `flux-3-omni` | `references` entries carry a `type` of `image`, `audio` or `video`, a `source` of `asset:<uuid>`, and an optional `name`; maximum eight. A separate `start_frame` is supported, but current runtime evidence rejects combining it with named references. Storycraft preserves each frozen input's media kind. |
 | `flux-3-video`, `flux-3-max` | Keyframe video uses the model's advertised `mode`/`keyframes` contract, including timed tuples where supported. It cannot silently omit required concept/graph appearance references. |
 
 Omni's `start_frame: "asset:<uuid>"` is separate from `references`. Fresh schema
@@ -92,6 +92,36 @@ The agent must retain accurate Library mappings and receipts. The native app can
 verify their shape and consistency with its frozen hashes; it cannot infer from
 an arbitrary Library UUID that the remote asset contains the intended bytes.
 Use the provider's authenticated upload/asset evidence for that assertion.
+
+### Typed Scene Guides And Saved Controls
+
+Standalone canvas input nodes can carry image, audio or video assets into an
+Omni shot. An explicit `reference_name` binds exactly one selected asset under
+that alias, scoped to the connected shot. The authored prompt is preserved;
+unknown or duplicate aliases fail instead of becoming text-only references.
+Concept appearance and concept design graphs still require images. Image
+generation and keyframe-only video models reject attached audio/video guides.
+
+Preparation fingerprints files inside the active workspace's `assets/`, with
+the existing 32 MiB per-reference bound. Audio accepts MP3/WAV/FLAC, video MP4;
+FFprobe verifies the declared media kind and container. Video references must
+be no longer than 20 seconds. Audio is not subjected to that video-only bound.
+MP4 remains a video reference even when it carries dialogue; it cannot be
+relabeled audio. Actual MP3 Library bindings use `type:"audio"`. The external
+Studio connection's upload capabilities determine whether a new file can be
+uploaded; a verified existing Library audio asset can be bound directly.
+
+Saved shot/prompt `generation.studio_options` can preserve Omni
+`generation_mode` and `prompt_upsampling`, or keyframe-model `generate_audio`.
+These controls travel into the frozen native request and bound provider call.
+Unsupported values or controls for another model fail at binding. Older
+projects retain Fast/Argon and generated-audio defaults, and older image input
+snapshots retain their serialized shape. A pinned first frame still cannot be
+combined with Omni named references.
+
+Generation recreation produces new takes. It does not reproduce stochastic
+acting, timing or lip sync exactly, and it does not reconstruct FilmCraft's
+multitrack edit or mix inside Storycraft.
 
 ## Native Methods
 

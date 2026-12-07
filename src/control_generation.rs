@@ -219,7 +219,11 @@ pub(super) fn build_prepared(
             }
         }
     }
-    if backend == Backend::Easel && (inputs.references.len() > 1 || inputs.first_frame.is_some()) {
+    if backend == Backend::Easel
+        && (inputs.references.len() > 1
+            || inputs.first_frame.is_some()
+            || inputs.references.iter().any(|r| r.kind != Kind::Image))
+    {
         return Err("This Easel connection cannot carry these reference inputs".into());
     }
     let resolution = params["resolution"]
@@ -241,11 +245,16 @@ pub(super) fn build_prepared(
         node: node_id.map(str::to_owned),
         shot: shot_id.map(str::to_owned),
         request: api::Request {
-            kind,
+            kind: kind.clone(),
             model: model.into(),
             prompt: inputs.effective_prompt.clone(),
             size: "1024x1024".into(),
             seconds: seconds as u32,
+            studio_options: if kind == Kind::Video {
+                generation.studio_options.clone()
+            } else {
+                None
+            },
             lyrics: String::new(),
             reference: None,
             submission_id: submission_id.into(),
@@ -514,7 +523,7 @@ impl App {
             self.control_generations.preparations.pop();
             return Err(error);
         }
-        self.notice=format!("Checking {reference_count} selected reference images in the background. The MCP agent will attach their Library IDs.");
+        self.notice=format!("Checking {reference_count} selected reference files in the background. The MCP agent will attach their Library IDs.");
         let root = self.root.clone();
         let tx = self.tx.clone();
         let event_token = token.clone();
