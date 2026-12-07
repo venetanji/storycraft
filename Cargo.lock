@@ -3653,13 +3653,14 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "storycraft"
-version = "0.0.1-rc1"
+version = "0.0.1-rc2"
 dependencies = [
  "anyhow",
  "directories",
  "eframe",
  "egui_extras",
  "image",
+ "libc",
  "libmpv2",
  "libmpv2-sys",
  "reqwest",
@@ -3667,6 +3668,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha1",
  "socket2",
  "tempfile",
  "tokio",

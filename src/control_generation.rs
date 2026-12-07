@@ -1,7 +1,8 @@
 use super::*;
+use crate::platform::PrivateOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{collections::BTreeMap, io::Write, path::Path};
 
 fn detach_unknown(workspace: &mut Workspace, params: &Value) -> Result<Value, String> {
     if params["confirm"] != true {
@@ -55,7 +56,7 @@ pub(super) fn build_prepared(
         let shot = project
             .shots
             .iter()
-            .find(|s| s.id == shot_id)
+            .find(|s| s.id == shot_id && !s.black_gap)
             .ok_or("Shot not found")?;
         let prompt = if kind == Kind::Image {
             &shot.anchor_prompt
@@ -218,7 +219,11 @@ pub(super) fn build_prepared(
             }
         }
     }
-    if backend == Backend::Easel && (inputs.references.len() > 1 || inputs.first_frame.is_some()) {
+    if backend == Backend::Easel
+        && (inputs.references.len() > 1
+            || inputs.first_frame.is_some()
+            || inputs.references.iter().any(|r| r.kind != Kind::Image))
+    {
         return Err("This Easel connection cannot carry these reference inputs".into());
     }
     let resolution = params["resolution"]
@@ -240,11 +245,16 @@ pub(super) fn build_prepared(
         node: node_id.map(str::to_owned),
         shot: shot_id.map(str::to_owned),
         request: api::Request {
-            kind,
+            kind: kind.clone(),
             model: model.into(),
             prompt: inputs.effective_prompt.clone(),
             size: "1024x1024".into(),
             seconds: seconds as u32,
+            studio_options: if kind == Kind::Video {
+                generation.studio_options.clone()
+            } else {
+                None
+            },
             lyrics: String::new(),
             reference: None,
             submission_id: submission_id.into(),
@@ -387,7 +397,7 @@ impl GenerationState {
             let mut file = std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .mode(0o600)
+                .private_file()
                 .open(&temp)?;
             file.write_all(&serde_json::to_vec(self)?)?;
             file.sync_all()?;
@@ -513,7 +523,7 @@ impl App {
             self.control_generations.preparations.pop();
             return Err(error);
         }
-        self.notice=format!("Checking {reference_count} selected reference images in the background. The MCP agent will attach their Library IDs.");
+        self.notice=format!("Checking {reference_count} selected reference files in the background. The MCP agent will attach their Library IDs.");
         let root = self.root.clone();
         let tx = self.tx.clone();
         let event_token = token.clone();
@@ -836,7 +846,7 @@ impl App {
         let shots: Vec<_> = project
             .shots
             .iter()
-            .filter(|s| scenes.contains(s.scene.as_str()))
+            .filter(|s| !s.black_gap && scenes.contains(s.scene.as_str()))
             .collect();
         if shots.is_empty() {
             return Err("No shots in selected scene or collection".into());
@@ -1068,7 +1078,18 @@ impl App {
         }
         let timeline = sequence::Timeline::new(&shots, &project.assets);
         let mut clips = Vec::new();
-        for clip in timeline.clips {
+        let locators = scene_locator::cues(project, &timeline);
+        for (clip, locator) in timeline.clips.into_iter().zip(locators) {
+            if clip.black_gap {
+                if alternate.is_some() {
+                    return Err("Dialogue auditions require a selected video take".into());
+                }
+                clips.push(
+                    json!({"shot_id": clip.shot_id, "title":clip.title, "kind":"BlackGap",
+                    "source_start":0., "duration":clip.timeline_duration()}),
+                );
+                continue;
+            }
             let media = clip
                 .video
                 .or(clip.anchor)
@@ -1078,7 +1099,8 @@ impl App {
             }
             clips.push(json!({"shot_id":clip.shot_id,"title":clip.title,"path":media.path,"kind":media.kind,"source_start":clip.source_start,"duration":clip.duration,
                 "local_export": media.origin == "storycraft:timeline-export",
-                "dialogue_path": alternate.map(|a| &a.path)}));
+                "dialogue_path": alternate.map(|a| &a.path),
+                "scene_locator": if audition.is_none() { locator } else { None }}));
         }
         let export_id = id();
         let output = self
@@ -1086,7 +1108,7 @@ impl App {
             .join("exports")
             .join(&export_id)
             .join("trailer.mp4");
-        let spec = json!({"root":self.root,"output":output,"fps":24,"width":params["width"].as_u64().unwrap_or(1280),"height":params["height"].as_u64().unwrap_or(704),"clips":clips,"assembly_module":concat!(env!("CARGO_MANIFEST_DIR"),"/vendor/creative-skills/storyboard/lib/assemble.py")});
+        let spec = json!({"root":self.root,"output":output,"fps":24,"width":params["width"].as_u64().unwrap_or(1280),"height":params["height"].as_u64().unwrap_or(704),"clips":clips,"assembly_module":crate::platform::resource("vendor/creative-skills/storyboard/lib/assemble.py")});
         let record = ExportRecord {
             id: export_id.clone(),
             operation_id: operation.into(),
@@ -1106,17 +1128,15 @@ impl App {
             let result = async {
                 use std::process::Stdio;
                 use tokio::io::AsyncWriteExt;
-                let mut child = tokio::process::Command::new("python")
-                    .arg(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/scripts/storycraft-export.py"
-                    ))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
+                let mut child =
+                    tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+                        .arg(crate::platform::resource("scripts/storycraft-export.py"))
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true)
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
                 child
                     .stdin
                     .take()

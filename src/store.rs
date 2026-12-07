@@ -6,7 +6,7 @@ pub struct Store(Connection);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let c = Connection::open(path)?;
-        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL);")?;
+        c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS editor_settings(key TEXT PRIMARY KEY, document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS shot_chat(project_id TEXT NOT NULL, shot_id TEXT NOT NULL, chat_id TEXT NOT NULL, title TEXT NOT NULL, touched REAL NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project_id,shot_id,chat_id));")?;
         Ok(Self(c))
     }
     pub fn load(&self) -> Result<Workspace> {
@@ -22,6 +22,65 @@ impl Store {
     }
     pub fn save(&self, w: &Workspace) -> Result<()> {
         self.0.execute("INSERT INTO workspace(id,document) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET document=excluded.document",params![serde_json::to_string(w)?])?;
+        Ok(())
+    }
+    pub fn reduced_motion(&self) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM editor_settings WHERE key='reduce_motion' AND document='true')",
+            [], |r| r.get(0),
+        ).map_err(Into::into)
+    }
+    pub fn set_reduced_motion(&self, reduced: bool) -> Result<()> {
+        self.0.execute("INSERT INTO editor_settings VALUES('reduce_motion',?1) ON CONFLICT(key) DO UPDATE SET document=excluded.document", [if reduced { "true" } else { "false" }])?;
+        Ok(())
+    }
+    pub fn chat_mode(&self) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .0
+            .query_row(
+                "SELECT document FROM editor_settings WHERE key='agent_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn set_chat_mode(&self, mode: &str) -> Result<()> {
+        self.0.execute("INSERT INTO editor_settings VALUES('agent_mode',?1) ON CONFLICT(key) DO UPDATE SET document=excluded.document",[mode])?;
+        Ok(())
+    }
+    pub fn chat(
+        &self,
+        project: &str,
+        shot: &str,
+        chat: Option<&str>,
+    ) -> Result<crate::shot_chat::Conversation> {
+        use rusqlite::OptionalExtension;
+        let row = self.0.query_row(
+                "SELECT document FROM shot_chat WHERE project_id=?1 AND shot_id=?2 AND (?3 IS NULL OR chat_id=?3) ORDER BY touched DESC, rowid DESC LIMIT 1",
+                params![project, shot, chat], |r| r.get::<_, String>(0)
+            ).optional()?;
+        if chat.is_some() && row.is_none() {
+            anyhow::bail!("Discussion not found");
+        }
+        Ok(row
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default())
+    }
+    pub fn chat_history(&self, project: &str) -> Result<Vec<(String, String, String)>> {
+        let mut stmt=self.0.prepare("SELECT shot_id,chat_id,title FROM shot_chat WHERE project_id=?1 ORDER BY touched DESC,rowid DESC LIMIT 60")?;
+        let rows = stmt.query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn save_chat(
+        &self,
+        project: &str,
+        shot: &str,
+        conversation: &crate::shot_chat::Conversation,
+    ) -> Result<()> {
+        self.0.execute("INSERT INTO shot_chat VALUES(?1,?2,?3,?4,unixepoch('subsec'),?5) ON CONFLICT(project_id,shot_id,chat_id) DO UPDATE SET title=excluded.title,touched=excluded.touched,document=excluded.document",params![project,shot,conversation.id,conversation.title(),serde_json::to_string(conversation)?])?;
         Ok(())
     }
 }

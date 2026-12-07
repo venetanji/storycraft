@@ -2,6 +2,10 @@
 
 Storycraft is a native Linux workspace for developing a film shot by shot. Authors connect characters and locations to shots, prepare FLUX requests, compare takes and trim a picture sequence. An external agent runs generation through the authenticated BFL Studio MCP.
 
+[Discuss shots with Codex or an external agent](docs/AGENT_CHAT.md). Chat is separate from generation.
+
+[Download Storycraft RC2](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc2) for Linux x64, Apple silicon or Windows x64. [Desktop requirements](docs/DESKTOP_PREVIEWS.md)
+
 ## See a production
 
 *Klaus Störtebeker* used Storycraft for shot development and FilmCraft for the final cut, titles and sound mix. The production repository contains the prompts, reference roles and a way to refresh the Storycraft picture sequence after a FilmCraft edit. [Explore the Klaus project](https://github.com/venetanji/klaus-storycraft)

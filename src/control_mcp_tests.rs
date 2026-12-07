@@ -972,3 +972,64 @@ fn saved_combined_omni_request_cannot_bind_or_lose_either_frozen_input() {
         anchor.id
     );
 }
+
+#[test]
+fn incoming_studio_video_preserves_an_intervening_trim_and_export_cut_through_restart() {
+    let (dir, mut app, project, shot) = owner();
+    let path = dir.path().join("assets/original.mp4");
+    video(&path);
+    let original = id();
+    let info = crate::continuity::probe(&path).unwrap();
+    let trim = crate::continuity::ShotEdit {
+        asset_id: original.clone(),
+        in_frame: 1,
+        out_frame: 3,
+        fps_num: info.fps_num,
+        fps_den: info.fps_den,
+    };
+    app.pm().assets.push(Asset {
+        id: original.clone(),
+        path: path.to_string_lossy().into_owned(),
+        kind: Kind::Video,
+        video_info: Some(info),
+        ..Default::default()
+    });
+    app.pm().shots[0].video_asset = Some(original.clone());
+    let prepared = prepare(&mut app, json!({"shot_id":shot,"kind":"Video"}));
+    let token = prepared.request.submission_id.clone();
+    app.control_mcp(
+        "generation.mcp_bind",
+        bind_params(&project, &token, json!([])),
+    )
+    .unwrap();
+    app.pm().shots[0].edit = Some(trim.clone());
+    assert!(app.save());
+    let remote = id();
+    complete(&mut app, &project, &token, &remote);
+    let source = dir.path().join("assets/alternate.mp4");
+    video(&source);
+    let params = import_params(&project, &token, &remote, &source);
+    let candidate = attach(&mut app, &params);
+    assert_ne!(original, candidate);
+    app = restart(app, dir.path());
+    let clip = |p: &Project| {
+        crate::sequence::Timeline::new(&p.shots, &p.assets)
+            .clips
+            .remove(0)
+    };
+    assert_eq!(clip(app.p()).video.unwrap().id, original);
+    assert_eq!(clip(app.p()).source_start, trim.start());
+    assert_eq!(clip(app.p()).duration, trim.duration());
+    assert_eq!(
+        app.control_mcp("generation.mcp_import", params).unwrap()["asset_id"],
+        candidate
+    );
+    app.pm().select_shot_output(&shot, &candidate).unwrap();
+    assert!(app.p().shots[0].edit.is_none());
+    app.pm().select_shot_output(&shot, &original).unwrap();
+    assert!(app.save());
+    app = restart(app, dir.path());
+    assert_eq!(app.p().shots[0].edit, Some(trim));
+    assert_eq!(clip(app.p()).video.unwrap().id, original);
+    assert_eq!(app.p().jobs.len(), 1);
+}

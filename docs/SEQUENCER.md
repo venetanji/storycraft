@@ -16,7 +16,24 @@ scrubbing or playing into another shot does not silently change the editing targ
   intact. Nonstructural trims, reordering and take changes retain canvas history.
 - **Export MP4** runs the existing local assembler. Watch the resulting movie in
   the same viewer or save a copy. **Export edit list (JSON)** remains available.
-  A shot without either a selected video or a still blocks movie export.
+  A shot without either a selected video or a still blocks movie export. A
+  **Black gap** is intentional: it has a duration but no media file. It plays as
+  black picture with silence and is shown only in the Sequencer. Black gaps
+  survive edit-list and project export without changing neighboring trims.
+
+## Imported picture gaps
+
+Conform tools can emit an ordered timeline row with `"black_gap": true`, a
+positive duration (at least one output frame), and no source references or
+generation inputs. Storycraft recognizes the old assetless null-source spans
+in the known Klaus FilmCraft conform on open/import. It does not reinterpret
+attached black media, dark footage, or generic unrendered shots as gaps. FilmCraft
+remains the master for the original compositing and layered audio mix.
+
+An MP4 cut with a gap uses H.264 picture and lossless ALAC audio so that no AAC
+packet padding changes the verified audio length at arbitrary frame boundaries.
+The desktop viewer plays that format; browser compatibility can vary. Existing
+exports without gaps keep their AAC audio.
 
 ## Dialogue replacement
 
@@ -57,3 +74,25 @@ Offline validation:
 cargo test --locked sequencer_ui::tests
 python3 -m unittest discover -s tests -v
 ```
+
+## Scene locators: place and date
+
+Select a shot and turn on **Scene locator** above the clip tools. Give the scene
+a **Place** (e.g. *Åsle*) and optionally a **Date** (e.g. *1389* or *Winter
+1393–94*). Every shot in the scene shares these settings. Old projects start
+with locators off; a blank place hides the card. Flashbacks can use their own
+scene IDs and date text, independent of the order they appear in the cut.
+
+The lower-left card uses ivory text, an oxblood rule and a dark backing. It
+appears for the first three seconds of each consecutive scene run in the
+current cut, carrying across short shots without restarting. Re-entering the
+scene after another scene shows the card again. Trims, reordering and scene
+filters recompute when it appears. Scrub to the scene entry to check it.
+
+**Export MP4** composites the card into the new movie with FFmpeg's `drawtext`
+filter; existing media and dialogue-audition renders are untouched. Preview
+and export share placement, timing and colors; exact typefaces depend on the
+native viewer and FFmpeg's installed fonts. The export's `.timeline.json`
+sidecar carries the per-clip `scene_locator` text, entry offset and shown
+frame count for recreating a card in Filmcraft or Effectcraft. The
+full-screen Broken Seal wordmark remains a separate title asset.

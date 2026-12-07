@@ -7,13 +7,11 @@ session-based Generator is unchanged.
 - **Generate**: scene-grouped shot list with name search, the existing central output
   gallery and Image/Video filters, and the generation inspector. Only the settings
   scroll; the generation action and short readiness message stay below the form.
-- **Storyboard**: the outline is closed by default to make room for scene sections
-  and numbered tiles. The Outline toggle still opens it. Selecting a tile now shows
-  the accepted **Info**, **Attributes** and **Shot Concept List** inspector. It keeps
-  shot name, editorial duration and video-prompt editing, actual concept-image
-  bindings and variant thumbnails. Details scroll while **Open Generations** stays
-  reachable below them and opens the same shot in Generate. From Generate, use
-  **Open sequencer** to preview the scene.
+- **Storyboard** opens with the outline closed. The inspector keeps the editable
+  shot name, duration and linked concepts together. Expand **Video prompt** to
+  edit the prompt or **Media details** to inspect takes and anchors.
+  **Open generations** opens the same shot. Use **Browse shots** or the adjacent
+  arrows to navigate, and **Open sequencer** to preview the scene.
 - At smaller widths use the existing Outline and Inspector buttons; the inspector
   remains a full-width view below 900 points. Breadcrumbs lose detail as width
   shrinks rather than pushing the controls out of view.
@@ -43,3 +41,42 @@ implemented by these layout changes. Continue using the existing Sequencer and
 provider setup rather than exposing placeholders. Large retimed takes can exceed
 the MCP import cap: reuse the asynchronous native media-import path in future work,
 with explicit file limits and replay behavior, instead of only raising that cap.
+
+## Navigation and settings
+
+The same icon rail leads to Production, Sequencer, Concepts and Library.
+On narrow windows, the icons retain their tooltips and keyboard focus.
+Settings keeps the current workspace open behind it; **Back** or **Escape**
+returns to it. Agent drawer links open the Agent settings page, not Generation. Forms follow
+the FigCraft layout: aligned labels and fields, a 12-point text inset, and
+42-point single-line controls. At narrow widths, the columns stack.
+**Settings → Local data → Reduce motion** disables the drawer reveal and uses a
+static indicator for pending takes. The preference stays local to this workspace.
+
+Sequencer preloads up to two upcoming video takes at their trim-in while the
+current cut plays. A missing take does not stop the transport. The first clip
+after a cold open or jump can still wait for the decoder; no source media is
+rewritten.
+
+The shot workspace shows the viewer before the take strip and reserves room
+for the take controls below it. Selecting a thumbnail only previews the take;
+**Use in cut** remains the separate editing action. With no media, the empty
+message sits next to the Generate action. Pending requests have their own tiles.
+A Studio request waits for its agent until a receipt reports a queue or generation
+state. Imported candidates are available to preview, and failed or cancelled
+requests show their outcome in the strip.
+
+## Asset Library preview
+
+Click a video's poster to play it inside the card. The viewer has play/pause,
+scrub and mute controls; only one Library video plays at a time. Scrolling the
+viewer away pauses it. The **Asset actions** menu holds **Add to storyboard**,
+**Export original**, and **Open original** without crowding the card.
+
+Storyboard cards put the selected video take first, using the anchor as a poster
+if no video thumbnail exists. Click the frame to preview the take in its card
+without entering Generations or changing the cut. Click the shot title to open
+the shot. Shots without a selected video show the anchor or an empty frame.
+Scenes are numbered within their collection; shots are lettered within each
+scene, excluding intentional black gaps. Searching only hides rows, so the
+visible letters do not change. Names in the outline and shot cards align left.

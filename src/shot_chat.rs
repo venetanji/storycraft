@@ -1,0 +1,1413 @@
+//! Native discussion UI and private, per-shot discussion records. These records
+//! do not participate in production snapshots, project import/export, or MCP.
+use super::*;
+use agent_responses::{Profile, Turn as ResponsesTurn};
+use codex_chat::{bfl_agent, Action, Handle, Outcome, Update};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+type Pin = (String, String);
+
+const MAX_PROMPT: usize = 6000;
+const MAX_CONTEXT: usize = 32000;
+const MAX_PAIRS: usize = 48;
+
+#[derive(Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: String,
+    draft: String,
+    pairs: Vec<Pair>,
+}
+impl Default for Conversation {
+    fn default() -> Self {
+        Self {
+            id: model::id(),
+            draft: String::new(),
+            pairs: vec![],
+        }
+    }
+}
+impl Conversation {
+    pub fn title(&self) -> String {
+        let line = self
+            .pairs
+            .first()
+            .map(|p| p.question.as_str())
+            .unwrap_or(&self.draft)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if line.is_empty() {
+            "New discussion".into()
+        } else {
+            clip(line, 90)
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Pair {
+    question: String,
+    answer: String,
+    state: PairState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
+}
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+enum PairState {
+    Complete,
+    Stopped,
+    Incomplete,
+}
+
+#[derive(Default, PartialEq, Eq, Copy, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Codex,
+    Responses,
+    External,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Preferences {
+    mode: Mode,
+    responses: Profile,
+}
+#[derive(PartialEq, Eq, Default)]
+enum Ready {
+    #[default]
+    Disconnected,
+    Checking,
+    SignedOut,
+    SignedIn,
+}
+struct Active {
+    pin: Pin,
+    id: String,
+    question: String,
+    answer: String,
+    started: bool,
+    stopping: bool,
+    route: Option<String>,
+}
+
+#[derive(Default)]
+enum StudioState {
+    #[default]
+    Idle,
+    Checking,
+    NeedSignIn,
+    Waiting(String),
+    Connected,
+    Reading,
+    Failed(&'static str),
+}
+#[derive(Default)]
+struct StudioCatalog {
+    channel: Option<bfl_agent::Channel>,
+    state: StudioState,
+    ids: Vec<String>,
+    attach_next: bool,
+}
+impl StudioCatalog {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn action(&mut self, operation: bfl_agent::Operation) {
+        if self.channel.is_none() {
+            self.channel = Some(bfl_agent::Channel::start());
+        }
+        self.state = if matches!(operation, bfl_agent::Operation::ReadCatalog) {
+            StudioState::Reading
+        } else {
+            StudioState::Checking
+        };
+        self.ids.clear();
+        self.attach_next = false;
+        if !self.channel.as_ref().is_some_and(|c| c.send(operation)) {
+            self.fail("Could not start the Studio connection.");
+        }
+    }
+    fn fail(&mut self, error: &'static str) {
+        self.channel.take();
+        self.ids.clear();
+        self.attach_next = false;
+        self.state = StudioState::Failed(error);
+    }
+    fn update(&mut self) {
+        for _ in 0..16 {
+            match self.channel.as_ref().and_then(bfl_agent::Channel::receive) {
+                Some(bfl_agent::Event::NeedSignIn) => self.state = StudioState::NeedSignIn,
+                Some(bfl_agent::Event::Connected) => self.state = StudioState::Connected,
+                Some(bfl_agent::Event::Authorize(link)) => self.state = StudioState::Waiting(link),
+                Some(bfl_agent::Event::Catalog(ids)) => {
+                    self.ids = ids;
+                    self.state = StudioState::Connected;
+                }
+                Some(bfl_agent::Event::Failed(e)) => {
+                    self.fail(e);
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    fn decorate(&self, mode: Mode, context: &mut Value) {
+        if self.attach_next
+            && mode == Mode::Codex
+            && matches!(self.state, StudioState::Connected)
+            && !self.ids.is_empty()
+        {
+            context["bfl_studio_model_catalog"] =
+                json!({"source":"BFL Studio MCP list_models","model_ids":self.ids});
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Chat {
+    mode: Mode,
+    ready: Ready,
+    runtime: Option<Handle>,
+    studio: StudioCatalog,
+    response_turn: Option<ResponsesTurn>,
+    responses: Profile,
+    response_settings: Profile,
+    response_key: String,
+    records: BTreeMap<Pin, Conversation>,
+    active: Option<Active>,
+    login: Option<(String, String)>,
+    notice: &'static str,
+    mention_index: usize,
+    history: bool,
+}
+impl Chat {
+    pub(super) fn load(store: &store::Store) -> Self {
+        let mut c = Self::default();
+        match store.chat_mode() {
+            Ok(Some(s)) if s == "external" => c.mode = Mode::External,
+            Ok(Some(s)) if s != "codex" => match serde_json::from_str::<Preferences>(&s) {
+                Ok(preference) => {
+                    c.mode = preference.mode;
+                    c.responses = preference.responses;
+                    c.response_settings = c.responses.clone();
+                }
+                Err(_) => c.notice = "Could not read the agent preference.",
+            },
+            Err(_) => c.notice = "Could not read the agent preference.",
+            _ => {}
+        }
+        c
+    }
+    fn prepare_record(&mut self, store: &store::Store, pin: &Pin) -> bool {
+        if !self.records.contains_key(pin) {
+            match store.chat(&pin.0, &pin.1, None) {
+                Ok(c) => {
+                    self.records.insert(pin.clone(), c);
+                }
+                Err(_) => {
+                    self.notice="Could not load this discussion. Storycraft did not open an empty replacement.";
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    fn save(&mut self, store: &store::Store, pin: &Pin) -> bool {
+        let Some(c) = self.records.get(pin) else {
+            return false;
+        };
+        if store.save_chat(&pin.0, &pin.1, c).is_err() {
+            self.notice="Could not save the local discussion. Keep Storycraft open and check workspace storage.";
+            false
+        } else {
+            true
+        }
+    }
+    fn new_chat(&mut self, store: &store::Store, pin: &Pin) {
+        if self.active.is_some() {
+            return;
+        }
+        let new = Conversation::default();
+        if store.save_chat(&pin.0, &pin.1, &new).is_err() {
+            self.notice = "Could not create a new local discussion.";
+            return;
+        }
+        self.records.insert(pin.clone(), new);
+        self.notice = "";
+        self.history = false;
+    }
+    fn open_history(&mut self, store: &store::Store, pin: &Pin, id: &str) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
+        match store.chat(&pin.0, &pin.1, Some(id)) {
+            Ok(c) => {
+                self.records.insert(pin.clone(), c);
+                self.history = false;
+                self.notice = "";
+                true
+            }
+            Err(_) => {
+                self.notice = "Could not open that saved discussion.";
+                false
+            }
+        }
+    }
+    pub(super) fn flush(&mut self, store: &store::Store) {
+        self.response_turn.take();
+        // A message already in flight is not replayed automatically. Its draft was
+        // saved before sending, so process/window exit never loses the writing.
+        if let Some(id) = self.active.as_ref().map(|a| a.id.clone()) {
+            self.apply(
+                store,
+                Update::Finished {
+                    id,
+                    outcome: Outcome::Interrupted,
+                },
+            );
+        }
+    }
+    pub(super) fn update(&mut self, store: &store::Store) {
+        self.studio.update();
+        if let (Some(turn), Some(active)) = (&self.response_turn, &mut self.active) {
+            let snapshot = turn.progress();
+            active.started = snapshot.started;
+            active.answer = snapshot.answer;
+            if let Some(result) = snapshot.finished {
+                let id = active.id.clone();
+                self.response_turn.take();
+                let outcome = result.map_or_else(Outcome::Failed, |_| Outcome::Complete);
+                self.apply(store, Update::Finished { id, outcome });
+            }
+        }
+        for _ in 0..192 {
+            match self.runtime.as_ref().map(|r| r.updates.try_recv()) {
+                Some(Ok(u)) => self.apply(store, u),
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    if let Some(a) = &self.active {
+                        self.apply(
+                            store,
+                            Update::Finished {
+                                id: a.id.clone(),
+                                outcome: Outcome::Failed(
+                                    "The Codex worker closed. No request was retried.",
+                                ),
+                            },
+                        );
+                    }
+                    self.runtime = None;
+                    self.apply(store, Update::Offline);
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    fn apply(&mut self, store: &store::Store, update: Update) {
+        match update {
+            Update::Checking => self.ready = Ready::Checking,
+            Update::Account(signed) => {
+                self.login = None;
+                self.ready = if signed {
+                    Ready::SignedIn
+                } else {
+                    Ready::SignedOut
+                };
+            }
+            Update::Login { url, code } => {
+                self.login = Some((url, code));
+                self.notice = "";
+            }
+            Update::Offline => {
+                self.ready = Ready::Disconnected;
+                self.login = None;
+            }
+            Update::Notice(s) => self.notice = s,
+            Update::Started(id) => {
+                if let Some(a) = self.active.as_mut().filter(|a| a.id == id) {
+                    a.started = true;
+                }
+            }
+            Update::Text { id, answer } => {
+                if let Some(a) = self.active.as_mut().filter(|a| a.id == id) {
+                    a.answer = answer;
+                }
+            }
+            Update::Finished { id, outcome } => {
+                let Some(a) = self.active.take() else { return };
+                if a.id != id {
+                    self.active = Some(a);
+                    return;
+                }
+                self.notice = match outcome {
+                    Outcome::Complete => "",
+                    Outcome::Interrupted => "Stopped. Your original draft is available below.",
+                    Outcome::Failed(e) => e,
+                };
+                if let Some(record) = self.records.get_mut(&a.pin) {
+                    if outcome == Outcome::Complete {
+                        record.draft.clear();
+                    }
+                    // Successful exchanges or partial answers are useful history. Unsent
+                    // requests stay in the editable draft, not as duplicate transcript rows.
+                    if !a.answer.trim().is_empty() {
+                        record.pairs.push(Pair {
+                            question: a.question,
+                            answer: a.answer,
+                            route: a.route,
+                            state: match outcome {
+                                Outcome::Complete => PairState::Complete,
+                                Outcome::Interrupted => PairState::Stopped,
+                                Outcome::Failed(_) => PairState::Incomplete,
+                            },
+                        });
+                        if record.pairs.len() > MAX_PAIRS {
+                            record.pairs.drain(..record.pairs.len() - MAX_PAIRS);
+                        }
+                    }
+                    self.save(store, &a.pin);
+                }
+            }
+        }
+    }
+    fn action(&mut self, a: Action) -> bool {
+        if self.runtime.is_none() {
+            self.runtime = Some(Handle::start());
+        }
+        if self.runtime.as_ref().unwrap().actions.send(a).is_err() {
+            self.notice = "The Codex worker is unavailable. Recheck account status.";
+            self.runtime = None;
+            self.ready = Ready::Disconnected;
+            false
+        } else {
+            true
+        }
+    }
+    fn persist_settings(&mut self, store: &store::Store, mode: Mode, profile: &Profile) -> bool {
+        let data = Preferences {
+            mode,
+            responses: profile.clone(),
+        };
+        if serde_json::to_string(&data)
+            .ok()
+            .is_some_and(|value| store.set_chat_mode(&value).is_ok())
+        {
+            true
+        } else {
+            self.notice = "Could not save the agent preference.";
+            false
+        }
+    }
+    fn set_mode(&mut self, store: &store::Store, mode: Mode) {
+        if self.mode == mode || self.active.is_some() || self.login.is_some() {
+            return;
+        }
+        if !self.persist_settings(store, mode, &self.responses.clone()) {
+            return;
+        }
+        self.mode = mode;
+        if mode != Mode::Codex {
+            self.runtime.take();
+            self.ready = Ready::Disconnected;
+            self.login = None;
+        }
+        self.notice = "";
+    }
+    fn save_response_settings(&mut self, store: &store::Store) {
+        if self.active.is_some() {
+            return;
+        }
+        match self.response_settings.verified() {
+            Ok(profile) => {
+                if !self.persist_settings(store, self.mode, &profile) {
+                    return;
+                }
+                if profile.endpoint != self.responses.endpoint {
+                    self.response_key.clear();
+                }
+                self.response_settings = profile.clone();
+                self.responses = profile;
+                self.notice = "";
+            }
+            Err(e) => self.notice = e,
+        }
+    }
+    fn configuration_ready(&self) -> bool {
+        match self.mode {
+            Mode::Codex => self.ready == Ready::SignedIn,
+            Mode::Responses => {
+                self.response_settings == self.responses
+                    && self.responses.verified().is_ok()
+                    && self.responses.accepts_key(&self.response_key).is_ok()
+            }
+            Mode::External => false,
+        }
+    }
+    fn route(&self) -> Option<String> {
+        (self.mode == Mode::Responses).then(|| self.responses.route())
+    }
+    fn send(
+        &mut self,
+        store: &store::Store,
+        runtime: &tokio::runtime::Runtime,
+        pin: &Pin,
+        input: String,
+    ) {
+        if self.active.is_some() || !self.configuration_ready() || !self.save(store, pin) {
+            return;
+        }
+        let id = model::id();
+        let a = Active {
+            pin: pin.clone(),
+            id: id.clone(),
+            question: self.records[pin].draft.clone(),
+            answer: String::new(),
+            started: false,
+            stopping: false,
+            route: self.route(),
+        };
+        self.notice = "";
+        match self.mode {
+            Mode::Codex => {
+                if self.action(Action::Send { id, input }) {
+                    self.active = Some(a);
+                }
+            }
+            Mode::Responses => {
+                match ResponsesTurn::start(runtime, &self.responses, &self.response_key, input) {
+                    Ok(turn) => {
+                        self.response_turn = Some(turn);
+                        self.active = Some(a);
+                    }
+                    Err(e) => self.notice = e,
+                }
+            }
+            Mode::External => {}
+        }
+    }
+    fn stop(&mut self, store: &store::Store) {
+        let Some(a) = &self.active else {
+            return;
+        };
+        let id = a.id.clone();
+        if let Some(turn) = self.response_turn.take() {
+            let progress = turn.progress();
+            if let Some(a) = &mut self.active {
+                a.answer = progress.answer;
+            }
+            drop(turn);
+            let outcome = match progress.finished {
+                Some(Ok(())) => Outcome::Complete,
+                _ => Outcome::Interrupted,
+            };
+            self.apply(store, Update::Finished { id, outcome });
+        } else if self.action(Action::Stop { id }) {
+            if let Some(a) = &mut self.active {
+                a.stopping = true;
+            }
+        }
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.into();
+    }
+    let end = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .take_while(|&i| i <= max)
+        .last()
+        .unwrap_or(0);
+    format!("{}…", &text[..end])
+}
+fn pinned_context(p: &Project, shot_id: &str, question: &str) -> Result<Value, String> {
+    if question.len() > MAX_PROMPT {
+        return Err("Shorten your message before sending.".into());
+    }
+    let shot = p
+        .shots
+        .iter()
+        .find(|s| s.id == shot_id)
+        .ok_or("The pinned shot no longer exists.")?;
+    let scene = p
+        .scenes
+        .iter()
+        .find(|s| s.id == shot.scene)
+        .ok_or("The pinned scene no longer exists.")?;
+    let nodes = mentions::referenced(p, question)?;
+    let scoped = |id: &str| nodes.iter().any(|n| n.id == id);
+    let concepts=nodes.iter().map(|n|json!({"id":n.id,"handle":mentions::concept_handle(n),"title":clip(&n.title,300),"backstory":clip(&n.prompt,4000)})).collect::<Vec<_>>();
+    // Link note, citation and identities only. Do not walk the graph or disclose an
+    // unmentioned concept’s title, text, media, or local path.
+    let links=p.story_links.iter().filter(|e|scoped(&e.from)&&scoped(&e.to)).map(|e|json!({
+        "from":e.from,"to":e.to,"relationship":clip(&e.relation,300),"note":clip(&e.note,1500),"source":clip(&e.source,1000)
+    })).collect::<Vec<_>>();
+    let context = json!({"project_id":p.id,"scene":{"id":scene.id,"title":clip(&scene.title,300),"description":clip(&scene.description,4000)},
+        "shot":{"id":shot.id,"title":clip(&shot.title,300),"description":clip(&shot.description,6000)},
+        "mentioned_concepts":concepts,"relationships_between_mentions":links});
+    if context.to_string().len() > MAX_CONTEXT {
+        return Err("This context is too large. Mention fewer concepts.".into());
+    }
+    Ok(context)
+}
+fn envelope(question: &str, context: &Value, c: &Conversation, route: Option<&str>) -> String {
+    // Replay bounded completed history only to the same service and model.
+    let pairs = c
+        .pairs
+        .iter()
+        .filter(|p| p.state == PairState::Complete && p.route.as_deref() == route)
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>();
+    let history = pairs
+        .iter()
+        .rev()
+        .map(|p| json!({"question":clip(&p.question,2000),"answer":clip(&p.answer,3500)}))
+        .collect::<Vec<_>>();
+    json!({"pinned_context":context,"previous_messages":history,"question":question}).to_string()
+}
+impl App {
+    pub(super) fn agent_settings(&mut self, ui: &mut egui::Ui) {
+        interface::settings_section(ui, "Controller", "", |ui| {
+            ui.add_enabled_ui(
+                self.chat.active.is_none() && self.chat.login.is_none(),
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, label) in [
+                            (Mode::Codex, "Codex chat"),
+                            (Mode::External, "External MCP"),
+                            (Mode::Responses, "Responses API"),
+                        ] {
+                            if ui
+                                .add(
+                                    egui::Button::new(label)
+                                        .min_size(Vec2::new(112., 36.))
+                                        .selected(self.chat.mode == mode),
+                                )
+                                .clicked()
+                            {
+                                self.chat.set_mode(&self.store, mode);
+                            }
+                        }
+                    });
+                },
+            );
+        });
+        interface::settings_section(ui, "Connection", "", |ui| self.agent_connection(ui));
+        interface::settings_section(ui, "BFL Studio", "Read-only model catalog", |ui| {
+            self.studio_catalog_settings(ui)
+        });
+    }
+
+    fn studio_catalog_settings(&mut self, ui: &mut egui::Ui) {
+        use bfl_agent::Operation;
+        let studio = &mut self.chat.studio;
+        ui.label("Sign in separately to check which FLUX models Studio offers. This connection cannot upload files or generate media.");
+        ui.add_space(7.);
+        match &studio.state {
+            StudioState::Idle | StudioState::NeedSignIn | StudioState::Failed(_) => {
+                if let StudioState::Failed(message) = studio.state {
+                    ui.small(message);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Sign in to BFL Studio").clicked() {
+                        studio.action(Operation::SignIn);
+                    }
+                    if ui.button("Check connection").clicked() {
+                        studio.action(Operation::Check);
+                    }
+                });
+            }
+            StudioState::Checking => {
+                ui.label("Checking Studio connection…");
+                if ui.button("Cancel").clicked() {
+                    studio.reset();
+                }
+            }
+            StudioState::Waiting(link) => {
+                ui.label("Open the official Black Forest Labs authorization page. Only model catalog access is requested.");
+                ui.hyperlink_to("Continue on bfl-studio.preview.bfl.ai", link);
+                if ui.button("Cancel sign-in").clicked() {
+                    studio.reset();
+                }
+            }
+            StudioState::Connected | StudioState::Reading => {
+                ui.label(if matches!(studio.state, StudioState::Reading) {
+                    "Reading BFL Studio catalog…"
+                } else {
+                    "Connected · models only"
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            matches!(studio.state, StudioState::Connected),
+                            egui::Button::new("Read model catalog"),
+                        )
+                        .clicked()
+                    {
+                        studio.action(Operation::ReadCatalog);
+                    }
+                    if ui.button("Close connection").clicked() {
+                        studio.reset();
+                    }
+                });
+                if !studio.ids.is_empty() {
+                    ui.label(format!(
+                        "{} models available to include in a Codex discussion.",
+                        studio.ids.len()
+                    ));
+                    ui.collapsing("Show model IDs", |ui| {
+                        ui.label(studio.ids.join(", "));
+                    });
+                }
+            }
+        }
+        ui.small("Only Codex chat can include the catalog. The separately reviewed media queue is unchanged.");
+        ui.small("To revoke a saved grant, use your BFL account settings.");
+    }
+    fn agent_connection(&mut self, ui: &mut egui::Ui) {
+        if self.chat.mode == Mode::Responses {
+            self.responses_settings(ui);
+            return;
+        }
+        if self.chat.mode == Mode::External {
+            ui.small("Use a separately connected agent. Storycraft does not create a chat connection or send text in this mode.");
+            ui.small(if cfg!(windows) {
+                platform::WINDOWS_STUDIO
+            } else if self.controller.is_some() {
+                "Private local MCP bridge ready for a separately configured agent."
+            } else {
+                "Private local MCP bridge is unavailable in this workspace."
+            });
+            return;
+        }
+        ui.strong("Codex CLI");
+        ui.label("Uses your installed Codex CLI and a separate ChatGPT sign-in for Storycraft. Text only; no tools or workspace access.");
+        ui.add_space(12.);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(match self.chat.ready {
+                Ready::Disconnected => "Not connected",
+                Ready::Checking => "Checking Codex…",
+                Ready::SignedOut => "Not signed in",
+                Ready::SignedIn => "Signed in with ChatGPT",
+            });
+            if self.chat.active.is_none()
+                && self.chat.login.is_none()
+                && self.chat.ready != Ready::Checking
+            {
+                if ui.button("Check account").clicked() {
+                    self.chat.notice = "";
+                    self.chat.ready = Ready::Checking;
+                    self.chat.action(Action::Check);
+                }
+                if self.chat.ready == Ready::SignedOut
+                    && ui.button("Sign in with ChatGPT").clicked()
+                {
+                    self.chat.notice = "Waiting for device sign-in…";
+                    self.chat.ready = Ready::Checking;
+                    self.chat.action(Action::SignIn);
+                }
+                if self.chat.ready == Ready::SignedIn && ui.button("Sign out").clicked() {
+                    self.chat.notice = "";
+                    self.chat.ready = Ready::Checking;
+                    self.chat.action(Action::SignOut);
+                }
+            }
+        });
+        if let Some((url, code)) = &self.chat.login {
+            ui.label("Open OpenAI’s device verification page and enter this one-time code:");
+            ui.monospace(code);
+            ui.hyperlink_to("Open ChatGPT sign-in", url);
+            if ui.small_button("Cancel sign-in").clicked() {
+                self.chat.login = None;
+                self.chat.action(Action::CancelSignIn);
+            }
+        }
+        if !self.chat.notice.is_empty() {
+            ui.small(self.chat.notice);
+        }
+    }
+    fn responses_settings(&mut self, ui: &mut egui::Ui) {
+        use crate::interface::{form_input, input_label};
+        ui.strong("OpenAI-compatible Responses endpoint");
+        ui.label("Use your provider’s full URL and model ID for shot chat. This won’t change the media provider.");
+        ui.add_space(7.);
+        ui.add_enabled_ui(self.chat.active.is_none(), |ui| {
+            let label = input_label(ui, "Responses endpoint");
+            ui.add(
+                form_input(&mut self.chat.response_settings.endpoint)
+                    .hint_text("https://api.openai.com/v1/responses"),
+            )
+            .labelled_by(label.id);
+            ui.add_space(5.);
+            let label = input_label(ui, "Model ID");
+            ui.add(
+                form_input(&mut self.chat.response_settings.model)
+                    .hint_text("Model ID from your provider"),
+            )
+            .labelled_by(label.id);
+            ui.add_space(5.);
+            if ui.button("Save connection settings").clicked() {
+                self.chat.save_response_settings(&self.store);
+            }
+            ui.add_space(10.);
+            let label = input_label(ui, "API key · optional for local endpoints");
+            ui.add(
+                form_input(&mut self.chat.response_key)
+                    .password(true)
+                    .hint_text("Bearer key"),
+            )
+            .labelled_by(label.id);
+            ui.small("The key stays in memory until you change endpoints or quit.");
+            if !self.chat.response_key.is_empty() && ui.button("Clear key").clicked() {
+                self.chat.response_key.clear();
+            }
+        });
+        ui.add_space(8.);
+        ui.small("Nothing is sent until you click Send. Your provider receives the previewed text and applies its own data and usage policies.");
+        if !self.chat.notice.is_empty() {
+            ui.small(self.chat.notice);
+        }
+    }
+    pub(super) fn shot_chat(&mut self, ui: &mut egui::Ui, project: &str, shot: &mut String) {
+        let pin = (project.into(), shot.clone());
+        let Some(s) = self.p().shots.iter().find(|s| &s.id == shot) else {
+            return;
+        };
+        ui.strong(&s.title);
+        ui.label(
+            RichText::new(format!("Pinned to {}", self.p().scene_title(&s.scene)))
+                .small()
+                .color(interface::MUTED),
+        );
+        ui.separator();
+        if self.chat.mode == Mode::External {
+            ui.label("External MCP");
+            ui.small(if cfg!(windows){platform::WINDOWS_STUDIO}else if self.controller.is_some(){"Connect your external agent to the private Storycraft MCP bridge. This drawer does not send messages."}else{"Private local bridge unavailable. You can still copy this snapshot manually."});
+            if ui.small_button("Connection settings").clicked() {
+                self.open_agent_settings();
+            }
+            if let Ok(context) = pinned_context(self.p(), shot, "") {
+                ui.collapsing("View pinned snapshot", |ui| {
+                    ui.label(context.to_string());
+                });
+                if ui.button("Copy shot context").clicked() {
+                    ui.ctx().copy_text(context.to_string());
+                    self.chat.notice = "Context copied. Nothing was sent.";
+                }
+            }
+            if !self.chat.notice.is_empty() {
+                ui.small(self.chat.notice);
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.small(if self.chat.mode == Mode::Codex {
+                "Codex · text only"
+            } else {
+                "Responses API · text only"
+            });
+            if (!self.chat.configuration_ready() || self.chat.mode == Mode::Responses)
+                && ui.small_button("Agent settings").clicked()
+            {
+                self.open_agent_settings();
+            }
+            let label = if self.chat.history {
+                "Back to chat"
+            } else {
+                "History"
+            };
+            if ui.small_button(label).clicked() {
+                self.chat.history = !self.chat.history;
+            }
+            if self.chat.history
+                && ui
+                    .add_enabled(self.chat.active.is_none(), egui::Button::new("New chat"))
+                    .clicked()
+            {
+                self.chat.new_chat(&self.store, &pin);
+            }
+        });
+        if self.chat.history {
+            self.chat_history(ui, project, shot);
+            return;
+        }
+        if !self.chat.prepare_record(&self.store, &pin) {
+            ui.label(self.chat.notice);
+            return;
+        }
+        let active = self.chat.active.as_ref().filter(|a| a.pin == pin);
+        let conversation = &self.chat.records[&pin];
+        let viewport_remaining = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.);
+        egui::ScrollArea::vertical().id_salt(("shot-discussion",&pin)).stick_to_bottom(true)
+            .auto_shrink([true, false])
+            .max_height((viewport_remaining - 220.).max(45.)).show(ui,|ui|{
+                if conversation.pairs.is_empty()&&active.is_none(){
+                    ui.label("Discuss the prompt, continuity, or a story concept. Type @ to bring a concept into the conversation.");
+                }
+                for row in &conversation.pairs {
+                    ui.strong("You");ui.label(&row.question);
+                    ui.strong(if row.route.is_some(){"Responses API"}else{"Codex"});ui.label(&row.answer);
+                    match row.state{PairState::Stopped=>{ui.small("Stopped");},PairState::Incomplete=>{ui.small("Incomplete");},PairState::Complete=>{}}
+                    ui.separator();
+                }
+                if let Some(a)=active{
+                    ui.strong("You");ui.label(&a.question);ui.strong(if a.route.is_some(){"Responses API"}else{"Codex"});
+                    if !a.answer.is_empty(){ui.label(&a.answer);}else{ui.small(if a.started{"Waiting for reply…"}else{"Preparing discussion…"});}
+                }
+            });
+        let own_busy = active.is_some();
+        let mut draft = conversation.draft.clone();
+        let before = draft.clone();
+        ui.separator();
+        ui.add_enabled_ui(!own_busy, |ui| self.chat_mentions(ui, &mut draft, &pin));
+        if draft.len() > MAX_PROMPT {
+            draft = clip(&draft, MAX_PROMPT - 3);
+        }
+        if draft != before {
+            self.chat.records.get_mut(&pin).unwrap().draft = draft.clone();
+            self.chat.save(&self.store, &pin);
+        }
+        if self.chat.mode == Mode::Codex && !self.chat.studio.ids.is_empty() {
+            ui.add_enabled(
+                !own_busy,
+                egui::Checkbox::new(
+                    &mut self.chat.studio.attach_next,
+                    "Include BFL Studio model catalog",
+                ),
+            );
+        }
+        let context = pinned_context(self.p(), shot, &draft).map(|mut context| {
+            self.chat.studio.decorate(self.chat.mode, &mut context);
+            context
+        });
+        match &context {
+            Ok(snapshot) => {
+                ui.collapsing("Context sent with this message",|ui|{
+                    egui::ScrollArea::vertical().max_height(110.).show(ui,|ui|{ui.label(snapshot.to_string());});
+                    let route=self.chat.route();
+                    let count=self.chat.records[&pin].pairs.iter().filter(|p|p.state==PairState::Complete&&p.route==route).take(5).count();
+                    if count>0{ui.small(format!("{count} previous completed exchanges from this discussion with the same provider and model."));}
+                    if self.chat.mode==Mode::Responses && self.chat.configuration_ready(){
+                        ui.small(format!("Recipient: {} · {}",self.chat.responses.endpoint,self.chat.responses.model));
+                    }
+                    ui.small("No files, images, or project-wide notes.");
+                });
+            }
+            Err(e) => {
+                ui.small(e);
+            }
+        }
+        if let Some(a) = &self.chat.active {
+            if a.pin != pin {
+                ui.small("Another shot is waiting for a reply.");
+            }
+            if ui
+                .add_enabled(
+                    !a.stopping,
+                    egui::Button::new(if a.stopping { "Stopping…" } else { "Stop" }),
+                )
+                .clicked()
+            {
+                self.chat.stop(&self.store);
+            }
+        } else {
+            let can_send =
+                self.chat.configuration_ready() && !draft.trim().is_empty() && context.is_ok();
+            let hint = if self.chat.mode == Mode::Responses {
+                "Save a valid Responses URL and model ID, enter a key for a non-local endpoint, and check your concept tags."
+            } else {
+                "Sign in and enter a message with valid concept tags."
+            };
+            if ui
+                .add_enabled(can_send, interface::primary_button("Send"))
+                .on_disabled_hover_text(hint)
+                .clicked()
+            {
+                let route = self.chat.route();
+                let request = envelope(
+                    &draft,
+                    context.as_ref().unwrap(),
+                    &self.chat.records[&pin],
+                    route.as_deref(),
+                );
+                self.chat.send(&self.store, &self.runtime, &pin, request);
+                if self.chat.active.is_some() {
+                    self.chat.studio.attach_next = false;
+                }
+            }
+        }
+
+        if !self.chat.notice.is_empty() {
+            ui.small(self.chat.notice);
+        }
+    }
+    fn chat_history(&mut self, ui: &mut egui::Ui, project: &str, shot: &mut String) {
+        let Ok(history) = self.store.chat_history(project) else {
+            ui.small("The saved discussions could not be read.");
+            return;
+        };
+        let entries = history
+            .into_iter()
+            .filter_map(|(shot_id, chat, title)| {
+                let s = self.p().shots.iter().find(|s| s.id == shot_id)?;
+                Some((
+                    s.id.clone(),
+                    chat,
+                    title,
+                    format!("{} / {}", self.p().scene_title(&s.scene), s.title),
+                ))
+            })
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            ui.small("No saved conversations in this project.");
+        }
+        if self.chat.active.is_some() {
+            ui.small("Stop or finish the reply before switching discussions.");
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (shot_id, chat, title, location) in entries {
+                ui.push_id(&chat, |ui| {
+                    if ui
+                        .add_enabled(self.chat.active.is_none(), egui::Button::new(title))
+                        .clicked()
+                        && self.chat.open_history(
+                            &self.store,
+                            &(project.into(), shot_id.clone()),
+                            &chat,
+                        )
+                    {
+                        shot.clone_from(&shot_id);
+                    }
+                    ui.small(location);
+                });
+            }
+        });
+    }
+    fn chat_mentions(&mut self, ui: &mut egui::Ui, text: &mut String, pin: &Pin) {
+        let editor = ui.make_persistent_id(("discuss", &pin));
+        let marker = editor.with("mention-active");
+        let intercept = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<bool>(marker).unwrap_or(false))
+            && ui.memory(|m| m.has_focus(editor));
+        let (accept, next, previous, escape) = if intercept {
+            ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                )
+            })
+        } else {
+            (false, false, false, false)
+        };
+        let mut out = egui::TextEdit::multiline(text)
+            .id(editor)
+            .margin(interface::PROMPT_INSET)
+            .min_size(Vec2::new(0., 104.))
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .hint_text("Discuss this shot… @ to mention")
+            .show(ui);
+        let popup = if escape {
+            out.response.surrender_focus();
+            None
+        } else {
+            out.cursor_range
+                .and_then(|c| mentions::query(text, c.primary.ccursor.index))
+        };
+        let Some((range, prefix)) = popup else {
+            ui.ctx().data_mut(|d| d.insert_temp(marker, false));
+            self.chat.mention_index = 0;
+            return;
+        };
+        let hits = self
+            .p()
+            .nodes
+            .iter()
+            .filter(|n| n.concept_kind.is_some())
+            .map(|n| (mentions::concept_handle(n), n.title.clone()))
+            .filter(|(h, _)| mentions::valid_handle(h) && h.starts_with(&prefix))
+            .take(6)
+            .collect::<Vec<_>>();
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(marker, !hits.is_empty()));
+        if hits.is_empty() {
+            return;
+        }
+        if next {
+            self.chat.mention_index = (self.chat.mention_index + 1) % hits.len();
+        }
+        if previous {
+            self.chat.mention_index = (self.chat.mention_index + hits.len() - 1) % hits.len();
+        }
+        let selected = self.chat.mention_index.min(hits.len() - 1);
+        egui::ScrollArea::vertical()
+            .id_salt(editor.with("candidates"))
+            .max_height(66.)
+            .show(ui, |ui| {
+                for (i, (handle, title)) in hits.iter().enumerate() {
+                    if ui
+                        .selectable_label(selected == i, format!("@{handle}  ·  {title}"))
+                        .clicked()
+                        || (accept && selected == i)
+                    {
+                        text.replace_range(range.clone(), &format!("@{handle} "));
+                        let at = text[..range.start].chars().count() + handle.len() + 2;
+                        out.state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(
+                                egui::text::CCursor::new(at),
+                            )));
+                        out.state.store(ui.ctx(), out.response.id);
+                        out.response.request_focus();
+                        ui.ctx().data_mut(|d| d.insert_temp(marker, false));
+                        self.chat.mention_index = 0;
+                        break;
+                    }
+                }
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Project {
+        let mut p = Project::new("Film fixture");
+        p.notes = "<<unrelated secret>>".into();
+        p.scenes.push(Scene {
+            id: "scene".into(),
+            title: "Quay".into(),
+            description: "At dawn".into(),
+            ..Default::default()
+        });
+        p.shots.push(Shot {
+            id: "pinned-shot".into(),
+            scene: "scene".into(),
+            title: "Wide shot".into(),
+            description: "People trade on the quay".into(),
+            duration: 4.,
+            ..Default::default()
+        });
+        let a = p.add_concept(ConceptKind::Character);
+        let b = p.add_concept(ConceptKind::Character);
+        let c = p.add_concept(ConceptKind::Character);
+        for (id, handle, prompt) in [
+            (&a, "writer", "A text-only author"),
+            (&b, "skipper", "A local skipper"),
+            (&c, "other", "<<unrelated secret>>"),
+        ] {
+            let node = p.nodes.iter_mut().find(|n| &n.id == id).unwrap();
+            node.reference_name = handle.into();
+            node.prompt = prompt.into();
+        }
+        p.story_links.push(storyworld::StoryLink {
+            from: a.clone(),
+            to: b,
+            relation: "writes about".into(),
+            note: "Document this as a theory, not a fact".into(),
+            source: "Production bibliography".into(),
+        });
+        p.story_links.push(storyworld::StoryLink {
+            from: a,
+            to: c,
+            relation: "off-limits".into(),
+            note: "<<unrelated secret>>".into(),
+            ..Default::default()
+        });
+        p
+    }
+
+    #[test]
+    fn strict_snapshot_and_bounded_history_exclude_unmentioned_data_and_media() {
+        let mut p = fixture();
+        p.assets.push(Asset {
+            id: "asset".into(),
+            path: "/private/dailies/take.mov".into(),
+            kind: Kind::Video,
+            ..Default::default()
+        });
+        p.shots[0].video_asset = Some("asset".into());
+        let text = "How is @writer related to @skipper?";
+        let snapshot = pinned_context(&p, "pinned-shot", text).unwrap();
+        let mut record = Conversation::default();
+        for i in 0..7 {
+            record.pairs.push(Pair {
+                question: format!("earlier {i}"),
+                answer: "Answer".into(),
+                state: PairState::Complete,
+                route: None,
+            });
+        }
+        record.pairs.push(Pair {
+            question: "stopped reply".into(),
+            answer: "not in new context".into(),
+            state: PairState::Stopped,
+            route: None,
+        });
+        let v: Value = serde_json::from_str(&envelope(text, &snapshot, &record, None)).unwrap();
+        assert_eq!(v["pinned_context"]["shot"]["id"], "pinned-shot");
+        assert_eq!(
+            v["pinned_context"]["mentioned_concepts"][0]["backstory"],
+            "A text-only author"
+        );
+        assert_eq!(
+            v["pinned_context"]["relationships_between_mentions"][0]["source"],
+            "Production bibliography"
+        );
+        assert_eq!(
+            v["pinned_context"]["relationships_between_mentions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(v["previous_messages"].as_array().unwrap().len(), 5);
+        let payload = v.to_string();
+        assert!(!payload.contains("/private/"));
+        assert!(!payload.contains("<<unrelated secret>>"));
+        assert!(!payload.contains("stopped reply"));
+        assert!(pinned_context(&p, "pinned-shot", "@missing").is_err());
+        assert!(p.shots[0].concept_variants.is_empty());
+    }
+
+    #[test]
+    fn draft_and_conversations_survive_reopen_new_chat_and_stop_never_erases_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.sqlite");
+        let pin = ("project".into(), "shot".into());
+        let mut c = Chat::default();
+        let first;
+        {
+            let store = store::Store::open(&path).unwrap();
+            assert!(c.prepare_record(&store, &pin));
+            let initial = c.records.get_mut(&pin).unwrap();
+            initial.draft = "A draft that must survive".into();
+            first = initial.id.clone();
+            assert!(c.save(&store, &pin));
+            c.active = Some(Active {
+                pin: pin.clone(),
+                id: "turn1".into(),
+                question: initial_question(),
+                answer: String::new(),
+                started: false,
+                stopping: true,
+                route: None,
+            });
+            c.apply(
+                &store,
+                Update::Text {
+                    id: "another-turn".into(),
+                    answer: "Incorrect answer".into(),
+                },
+            );
+            c.apply(
+                &store,
+                Update::Finished {
+                    id: "turn1".into(),
+                    outcome: Outcome::Interrupted,
+                },
+            );
+            assert_eq!(c.records[&pin].draft, initial_question());
+            c.new_chat(&store, &pin);
+            assert_ne!(c.records[&pin].id, first);
+            assert!(c.records[&pin].draft.is_empty());
+            c.set_mode(&store, Mode::External);
+        }
+        let store = store::Store::open(&path).unwrap();
+        let mut c = Chat::load(&store);
+        assert!(c.mode == Mode::External);
+        assert_eq!(store.chat_history(&pin.0).unwrap().len(), 2);
+        assert!(c.open_history(&store, &pin, &first));
+        assert_eq!(c.records[&pin].draft, initial_question());
+        assert!(c.records[&pin].pairs.is_empty());
+        assert!(store.chat_history("another-project").unwrap().is_empty());
+    }
+    #[test]
+    fn responses_endpoint_and_model_persist_but_not_key_and_history_never_changes_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("prefs.sqlite");
+        let store = store::Store::open(&path).unwrap();
+        let mut c = Chat::default();
+        c.set_mode(&store, Mode::Responses);
+        c.response_key = "previous-secret".into();
+        c.response_settings = Profile {
+            endpoint: "https://models.example/v1/responses".into(),
+            model: "example-model".into(),
+        };
+        assert!(
+            !c.configuration_ready(),
+            "unsaved settings must not enable Send"
+        );
+        c.save_response_settings(&store);
+        assert!(
+            c.response_key.is_empty(),
+            "switching hosts must not reuse keys"
+        );
+        assert!(
+            !c.configuration_ready(),
+            "a non-local endpoint requires an explicit key"
+        );
+        c.response_key = "fixture-key".into();
+        assert!(c.configuration_ready());
+        let route = c.route().unwrap();
+        let pref = store.chat_mode().unwrap().unwrap();
+        assert!(!pref.contains("fixture-key"));
+        assert!(!pref.contains("previous-secret"));
+        let reloaded = Chat::load(&store);
+        assert!(reloaded.mode == Mode::Responses && reloaded.response_key.is_empty());
+        assert_eq!(reloaded.route().as_deref(), Some(route.as_str()));
+        c.set_mode(&store, Mode::Codex);
+        c.set_mode(&store, Mode::Responses);
+        assert_eq!(c.route(), Some(route.clone()));
+        let mut record = Conversation::default();
+        for (question, provider) in [
+            ("Codex private", None),
+            ("Other model", Some("other".into())),
+            ("Same provider", Some(route.clone())),
+        ] {
+            record.pairs.push(Pair {
+                question: question.into(),
+                answer: "Answer".into(),
+                state: PairState::Complete,
+                route: provider,
+            });
+        }
+        let output = envelope("Now", &json!({}), &record, Some(&route));
+        assert!(output.contains("Same provider"));
+        assert!(!output.contains("Codex private"));
+        assert!(!output.contains("Other model"));
+    }
+    #[test]
+    fn studio_catalog_is_attached_only_by_opted_in_codex_discussion() {
+        let mut studio = StudioCatalog {
+            ids: vec!["flux-3-omni".into()],
+            state: StudioState::Connected,
+            ..Default::default()
+        };
+        let mut c = json!({"shot":{"id":"A"}});
+        studio.decorate(Mode::Codex, &mut c);
+        assert!(c.get("bfl_studio_model_catalog").is_none());
+        studio.attach_next = true;
+        studio.decorate(Mode::Responses, &mut c);
+        studio.decorate(Mode::External, &mut c);
+        assert!(c.get("bfl_studio_model_catalog").is_none());
+        studio.decorate(Mode::Codex, &mut c);
+        assert_eq!(
+            c["bfl_studio_model_catalog"]["model_ids"],
+            json!(["flux-3-omni"])
+        );
+        studio.reset();
+        assert!(studio.ids.is_empty() && !studio.attach_next);
+    }
+    fn initial_question() -> String {
+        "A draft that must survive".into()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_drawer_send_streams_saved_reply_and_external_has_no_composer() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let p = fixture();
+        let pin = (p.id.clone(), "pinned-shot".into());
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(
+            &ctx,
+            dir.path().into(),
+            store,
+            Workspace {
+                projects: vec![p],
+                ..Default::default()
+            },
+        );
+        let original = serde_json::to_value(app.p()).unwrap();
+        app.chat.runtime = Some(codex_chat::tests::fake(
+            dir.path().canonicalize().unwrap(),
+            "reply",
+        ));
+        assert!(app.chat.prepare_record(&app.store, &pin));
+        app.chat.records.get_mut(&pin).unwrap().draft = "Discuss @writer".into();
+        app.chat.action(Action::Check);
+        let pump = |app: &mut App, done: fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !done(app) {
+                assert!(
+                    Instant::now() < deadline,
+                    "chat did not update: {}",
+                    app.chat.notice
+                );
+                std::thread::sleep(Duration::from_millis(8));
+                app.chat.update(&app.store);
+            }
+        };
+        pump(&mut app, |a| a.chat.ready == Ready::SignedIn);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut id = pin.1.clone();
+                        app.shot_chat(ui, &pin.0, &mut id);
+                    });
+                },
+            )
+        };
+        fn text_rect(output: &egui::FullOutput, expected: &str) -> Option<Rect> {
+            fn find(shape: &egui::Shape, expected: &str) -> Option<Rect> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == expected => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    egui::Shape::Vec(children) => children.iter().find_map(|s| find(s, expected)),
+                    _ => None,
+                }
+            }
+            output
+                .shapes
+                .iter()
+                .find_map(|s| find(&s.shape, expected).filter(|r| s.clip_rect.intersects(*r)))
+        }
+        let _ = frame(&mut app, vec![]);
+        let layout = frame(&mut app, vec![]);
+        let point = text_rect(&layout, "Send")
+            .expect("The native Send control is visible")
+            .center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(point), press(true)],
+        );
+        let _ = frame(&mut app, vec![press(false)]);
+        assert!(
+            app.chat.active.is_some(),
+            "the visible Send button must start exactly one request"
+        );
+        pump(&mut app, |a| a.chat.active.is_none());
+        let saved = app.store.chat(&pin.0, &pin.1, None).unwrap();
+        assert_eq!(saved.pairs.len(), 1);
+        assert_eq!(saved.pairs[0].answer, "Pinned answer.");
+        assert!(saved.draft.is_empty());
+        assert_eq!(serde_json::to_value(app.p()).unwrap(), original);
+        app.chat.set_mode(&app.store, Mode::External);
+        let external = frame(&mut app, vec![]);
+        assert!(text_rect(&external, "External MCP").is_some());
+        assert!(text_rect(&external, "Send").is_none());
+    }
+}

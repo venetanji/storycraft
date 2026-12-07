@@ -261,7 +261,7 @@ impl App {
     }
 
     pub(super) fn export_edit_list(&mut self) {
-        match serde_json::to_string_pretty(&self.visible_shots()) {
+        match serde_json::to_string_pretty(&self.visible_cut()) {
             Ok(contents) => self.begin_file_task(
                 "Export edit list",
                 Target::Export,
