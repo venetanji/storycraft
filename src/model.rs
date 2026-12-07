@@ -401,6 +401,8 @@ pub struct Project {
     pub story_links: Vec<crate::storyworld::StoryLink>,
     #[serde(default, skip_serializing_if = "crate::story_canvas::StoryCanvas::is_empty")]
     pub story_canvas: crate::story_canvas::StoryCanvas,
+    #[serde(default, skip_serializing_if = "crate::board_library::BoardLibrary::is_empty")]
+    pub board_library: crate::board_library::BoardLibrary,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub scene_revisions: std::collections::BTreeMap<String, Vec<crate::storyworld::SceneRevision>>,
 }
@@ -421,6 +423,7 @@ impl Project {
             design_categories: vec![],
             story_links: vec![],
             story_canvas: Default::default(),
+            board_library: Default::default(),
             scene_revisions: Default::default(),
         }
     }
@@ -520,6 +523,7 @@ impl Project {
             .unwrap_or("Unassigned scene")
     }
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.board_library.validate().map_err(anyhow::Error::msg)?;
         use std::collections::HashSet;
         let scenes: HashSet<_> = self.scenes.iter().map(|s| s.id.as_str()).collect();
         let prompts: HashSet<_> = self.prompts.iter().map(|p| p.id.as_str()).collect();

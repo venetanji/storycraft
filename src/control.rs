@@ -602,6 +602,13 @@ fn clone_project(
     for note in &mut copy.story_canvas.notes {
         note.concept_id = note.concept_id.as_ref().and_then(|key| nodes.get(key).cloned());
     }
+    for board in &mut copy.board_library.boards {
+        for card in &mut board.cards {
+            card.local_asset = card.local_asset.as_ref().and_then(|id| assets_map.get(id).cloned());
+            card.local_shot = card.local_shot.as_ref().and_then(|id| shots.get(id).cloned());
+            card.local_concept = card.local_concept.as_ref().and_then(|id| nodes.get(id).cloned());
+        }
+    }
     for e in &mut copy.story_links {
         e.from = nodes.get(&e.from).ok_or("Missing linked concept")?.clone();
         e.to = nodes.get(&e.to).ok_or("Missing linked concept")?.clone();
@@ -736,7 +743,18 @@ impl App {
     pub(super) fn control_command(&mut self, method: &str, params: Value) -> Result<Value, String> {
         if method == "ui.navigate" {
             let page = match params["page"].as_str().unwrap_or("storyboard") {
-                "storyboard" => Page::Storyboard,
+                "storyboard" => {
+                    self.ui.storyboard_view = interface::StoryboardView::Board;
+                    Page::Storyboard
+                }
+                "production_canvas" => {
+                    self.close_regen();
+                    self.ui.story.panel = None;
+                    self.ui.storyboard_view = interface::StoryboardView::ProductionCanvas;
+                    let project = self.p().id.clone();
+                    self.ui.boards.open_episode(&project, params["episode"].as_str());
+                    Page::Storyboard
+                }
                 "canvas" => Page::Canvas,
                 "story_canvas" => {
                     self.design.view = design_library::DesignView::Library;
@@ -1187,6 +1205,21 @@ fn mutate_document(
     }
     let p = project_mut(workspace, params)?;
     match method {
+        "canvas.import_board" => {
+            let board: crate::board_library::Board = serde_json::from_value(params["board"].clone())
+                .map_err(|e| format!("Invalid canvas: {e}"))?;
+            let id = board.id.clone();
+            let count = board.cards.len();
+            let episode = params.get("episode").map(|v| v.as_str().ok_or("Episode must be a string")).transpose()?;
+            if episode.is_some_and(|e| e.trim().is_empty()) {
+                return Err("Enter an episode name.".into());
+            }
+            let concept = boolean(params, "concept", false)?;
+            p.board_library.install(board)?;
+            if episode.is_some() {p.board_library.select(episode, Some(id.clone()));}
+            if concept {p.board_library.select(None, Some(id.clone()));}
+            Ok(json!({"canvas_id":id,"cards":count,"episode":episode}))
+        }
         "canvas.add_note" => {
             let note: crate::story_canvas::CanvasNote =
                 serde_json::from_value(params["note"].clone()).map_err(|e| e.to_string())?;
@@ -2207,6 +2240,11 @@ mod tests {
             id: "job".into(),
             ..Default::default()
         });
+        source.board_library.install(serde_json::from_value(json!({
+            "id":"f6d092a5-dc05-48fb-997d-7ee48852f342","title":"Opening","groups":[],
+            "cards":[{"id":"remote-card","name":"Opening","kind":"image","xy":[12,55],
+                "local_asset":"image","local_shot":"shot","local_concept":concept}]
+        })).unwrap()).unwrap();
         let original = serde_json::to_string(&source).unwrap();
         let (copy, maps) = clone_project(&source, "Trailer", true, false).unwrap();
         assert_ne!(source.id, copy.id);
@@ -2214,6 +2252,11 @@ mod tests {
         assert!(copy.jobs.is_empty());
         assert_eq!(copy.scenes[0].id, maps["scenes"]["scene"]);
         assert_eq!(copy.shots[0].scene, copy.scenes[0].id);
+        let card = &copy.board_library.boards[0].cards[0];
+        assert_eq!(card.id, "remote-card");
+        assert_eq!(card.local_asset.as_ref(), Some(&copy.assets[0].id));
+        assert_eq!(card.local_shot.as_ref(), Some(&copy.shots[0].id));
+        assert_eq!(card.local_concept.as_deref(), maps["nodes"][&concept].as_str());
         assert!(copy
             .nodes
             .iter()

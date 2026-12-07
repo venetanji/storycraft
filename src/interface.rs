@@ -32,6 +32,7 @@ pub(super) enum ShotMedia {
 pub(super) enum StoryboardView {
     #[default]
     Board,
+    ProductionCanvas,
     Generations,
 }
 
@@ -51,6 +52,7 @@ pub(super) struct CardVideo {
 #[derive(Default)]
 pub(super) struct UiState {
     pub story: crate::storyworld::StoryUi,
+    pub boards: crate::board_library::BoardUi,
     pub regen: Option<(String, String)>,
     pub submit_draft: Option<String>,
     pub composer: Option<crate::regenerate::ComposerSnapshot>,
@@ -818,7 +820,8 @@ fn model_name(model: &str) -> &str {
 
 impl App {
     pub(super) fn has_inspector(&self) -> bool {
-        matches!(self.page, Page::Storyboard | Page::Generate)
+        (self.page == Page::Storyboard && self.ui.storyboard_view != StoryboardView::ProductionCanvas)
+            || self.page == Page::Generate
             || (self.page == Page::Canvas
                 && (self.design.view == design_library::DesignView::Project
                     || self.selected.as_ref().is_some_and(|id| {
@@ -871,6 +874,9 @@ impl App {
     }
 
     fn outline_open(&self, width: f32) -> bool {
+        if self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas {
+            return false;
+        }
         self.show_outline.unwrap_or(
             width >= 1050.
                 && (self.page != Page::Storyboard
@@ -2734,6 +2740,20 @@ impl App {
     }
 
     pub(super) fn storyboard(&mut self, ui: &mut egui::Ui) {
+        if self.ui.storyboard_view == StoryboardView::ProductionCanvas {
+            ui.horizontal(|ui| {
+                if ui.button("Back to storyboard").clicked() {
+                    self.ui.storyboard_view = StoryboardView::Board;
+                }
+                ui.heading("Production canvas");
+            });
+            if let Some(id) = self.board_picker(ui, true) {
+                self.draw_imported_board(ui, &id);
+            } else {
+                ui.label("Choose a saved canvas or load one for this episode.");
+            }
+            return;
+        }
         let focused = self.ui.storyboard_view == StoryboardView::Generations;
         ui.horizontal(|ui| {
             if focused {
@@ -2767,6 +2787,11 @@ impl App {
                 }
             } else {
                 ui.heading("Storyboard");
+                if ui.button("Production canvas").clicked() {
+                    self.ui.storyboard_view = StoryboardView::ProductionCanvas;
+                    self.close_regen();
+                    self.ui.story.panel = None;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Add shot").clicked() {
                         self.add_shot();

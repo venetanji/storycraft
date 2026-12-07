@@ -245,7 +245,7 @@ per-board manifests beside this file, so keep them together. Each Studio canvas
 holds up to 100 cards. The linked story board, concept library and index can use
 separate canvases. Sync reports conflicting edits for review. Generation remains
 a separate Studio action.
- 
+
 ### Camera direction
 
 Shots have an optional `camera` string, up to 500 characters, separate from the
@@ -278,3 +278,19 @@ change applies to future generation and never changes an old take's provenance.
 Source evidence: authenticated Studio MCP `list_models`, Canvas node reads and
 validated/saved camera edits on 7 December 2026. Context7 was unavailable in the
 session's tool catalog; the connected provider schemas were used directly.
+
+### Choose canvases in Storycraft
+
+Open **Concepts → Graph** and choose the canvas for the project's concepts. The
+native story graph remains available in the same picker. Under **Storyboard →
+Production canvas**, choose an episode, then link one or more saved canvases.
+Each episode remembers its active canvas. Select a card bound to a native shot
+and choose **Open shot** to return to that shot's storyboard details.
+
+**Load canvas** accepts a Studio canvas URL or ID through the configured Studio
+MCP connection. It also opens an exported canvas plan, story graph manifest or
+normalized board JSON. **Refresh from Studio** updates a saved snapshot on
+demand. When Studio omits scene bounds, the viewer identifies cached or estimated
+group geometry. Storycraft stores the board and its assignments with the project.
+The MCP method `canvas.import_board` accepts the same normalized board, with an
+optional `episode` or `concept` assignment.

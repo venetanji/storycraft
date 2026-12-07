@@ -50,7 +50,11 @@ impl App {
             }
         });
         if self.ui.story.graph {
-            self.story_graph(ui);
+            if let Some(id) = self.board_picker(ui, false) {
+                self.draw_imported_board(ui, &id);
+            } else {
+                self.story_graph(ui);
+            }
             return;
         }
         ui.separator();
