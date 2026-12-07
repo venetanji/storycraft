@@ -118,6 +118,52 @@ impl App {
         });
     }
 
+    fn set_video_start_frame_mode(&mut self, index: usize, start_frame: bool) {
+        let Some(shot) = self.p().shots.get(index) else { return };
+        let pinned = shot.continuity.is_some();
+        let active = pinned || shot.use_anchor;
+        if start_frame == active || (start_frame && !self.p().assets.iter().any(|asset|
+            asset.kind == Kind::Image && Some(&asset.id) == shot.anchor_asset.as_ref()))
+        {
+            return;
+        }
+        self.checkpoint();
+        let shot = &mut self.pm().shots[index];
+        shot.use_anchor = start_frame;
+        if !start_frame {
+            shot.continuity = None;
+        }
+        self.save();
+    }
+
+    fn video_reference_mode(&mut self, ui: &mut egui::Ui, index: usize) {
+        let shot = &self.p().shots[index];
+        let pinned = shot.continuity.is_some();
+        let use_frame = pinned || shot.use_anchor;
+        let available = self.p().assets.iter().any(|asset|
+            asset.kind == Kind::Image && Some(&asset.id) == shot.anchor_asset.as_ref());
+        let (references, frame) = ui.horizontal_wrapped(|ui| {
+            let references = interface::control_chip(ui, "Concept references", !use_frame)
+                .on_hover_text("Use named references without pinning a first frame. Keeps source images and concept bindings.")
+                .clicked();
+            let frame = ui.add_enabled_ui(available || pinned, |ui| {
+                interface::control_chip(ui, "Start frame", use_frame)
+            }).inner.on_disabled_hover_text("Select a shot anchor image first.").clicked();
+            (references, frame)
+        }).inner;
+        if references {
+            self.set_video_start_frame_mode(index, false);
+        } else if frame {
+            self.set_video_start_frame_mode(index, true);
+        }
+        let shot = &self.p().shots[index];
+        if shot.continuity.is_some() {
+            ui.weak("Uses the pinned frame from the previous shot.");
+        } else if shot.use_anchor {
+            ui.weak("Uses the shot’s anchor as the exact first frame.");
+        }
+    }
+
     pub(super) fn regeneration_contents(&mut self, ui: &mut egui::Ui, shot_id: &str) {
         let Some(index) = self.p().shots.iter().position(|shot| shot.id == shot_id) else { return };
         let shot = self.p().shots[index].clone();
@@ -149,6 +195,10 @@ impl App {
                     .max_height((ui.available_height() - footer).max(48.))
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!pending, |ui| {
+                            if self.kind == Kind::Video && self.w.backend == Backend::BflStudio {
+                                self.video_reference_mode(ui, index);
+                                ui.add_space(8.);
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 ui.strong("Prompt");
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -199,7 +249,12 @@ impl App {
                             );
                             match inputs {
                                 Err(e) => {
-                                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                                    let message = if e == studio_mcp::OMNI_START_FRAME_CONFLICT {
+                                        "This shot has named references. Choose Concept references above to unpin the start frame."
+                                    } else {
+                                        &e
+                                    };
+                                    ui.colored_label(egui::Color32::LIGHT_RED, message);
                                 }
                                 Ok(input) => {
                                     valid = !self.prompt.trim().is_empty();
@@ -286,6 +341,39 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reference_mode_unpins_the_frame_without_removing_the_anchor_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        app.add_shot();
+        for image in ["anchor", "boundary-image"] {
+            app.pm().assets.push(Asset { id: image.into(), kind: Kind::Image, ..Default::default() });
+        }
+        let shot = &mut app.pm().shots[0];
+        shot.anchor_asset = Some("anchor".into());
+        shot.use_anchor = true;
+        shot.continuity = Some(continuity::BoundaryReference {
+            previous_shot_id: "previous".into(),
+            source_asset_id: "previous-video".into(),
+            image_asset_id: "boundary-image".into(),
+            source_frame: 12,
+            source_info: continuity::VideoInfo {
+                frames: 24, fps_num: 24, fps_den: 1, width: 1920, height: 1080,
+            },
+        });
+        app.set_video_start_frame_mode(0, false);
+        assert!(!app.p().shots[0].use_anchor);
+        assert!(app.p().shots[0].continuity.is_none());
+        assert!(app.p().assets.iter().any(|asset| asset.id == "boundary-image"));
+        assert_eq!(app.p().shots[0].anchor_asset.as_deref(), Some("anchor"));
+        assert!(app.p().assets.iter().any(|asset| asset.id == "anchor"));
+        app.set_video_start_frame_mode(0, true);
+        assert!(app.p().shots[0].use_anchor);
+        assert!(app.p().jobs.is_empty());
+    }
+
     #[test]
     fn switching_shots_and_tabs_preserves_separate_unsent_generation_drafts() {
         let dir = tempfile::tempdir().unwrap();
