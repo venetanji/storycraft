@@ -260,6 +260,18 @@ pub struct Generation {
     pub aspect_ratio: String,
     pub resolution: String,
     pub seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_options: Option<StudioOptions>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudioOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_upsampling: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_audio: Option<bool>,
 }
 impl Default for Generation {
     fn default() -> Self {
@@ -268,6 +280,7 @@ impl Default for Generation {
             aspect_ratio: "16:9".into(),
             resolution: "hd".into(),
             seconds: 5,
+            studio_options: None,
         }
     }
 }
@@ -789,7 +802,11 @@ impl Project {
                 let asset = self.assets.iter().find(|a| a.id == id).ok_or_else(|| {
                     format!("{} has a missing reference image ({id})", node.title)
                 })?;
-                if asset.kind != Kind::Image {
+                if asset.kind != Kind::Image
+                    && (node.concept_kind.is_some()
+                        || node.graph_scope.is_some()
+                        || asset.kind == Kind::Text)
+                {
                     return Err(format!(
                         "{} is not an image; choose an image reference",
                         asset.name

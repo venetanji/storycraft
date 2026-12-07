@@ -63,7 +63,7 @@ fn bind(workspace: &mut Workspace, params: &Value) -> Result<Value, String> {
     )?;
     let bindings: Vec<studio_mcp::MediaBinding> =
         serde_json::from_value(params["bindings"].clone())
-            .map_err(|_| "bindings must contain frozen image hashes and Studio Library IDs")?;
+            .map_err(|_| "bindings must contain frozen reference hashes and Studio Library IDs")?;
     let project = workspace
         .projects
         .iter()

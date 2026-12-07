@@ -16,6 +16,8 @@ pub struct Request {
     pub prompt: String,
     pub size: String,
     pub seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub studio_options: Option<crate::model::StudioOptions>,
     pub lyrics: String,
     pub reference: Option<PathBuf>,
     pub submission_id: String,

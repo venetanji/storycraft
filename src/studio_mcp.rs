@@ -121,6 +121,40 @@ pub fn build_request(request: &Request, bindings: &[MediaBinding]) -> Result<Val
     }
     let omni = request.model == "flux-3-omni";
     let keyframe_model = matches!(request.model.as_str(), "flux-3-video" | "flux-3-max");
+    if request.media_refs.iter().any(|r| r.kind == Kind::Text) {
+        return Err("Studio references must be images, audio or video".into());
+    }
+    if request.media_refs.iter().any(|r| r.kind != Kind::Image) && !omni {
+        return Err("Audio and video references require FLUX 3.1 Omni video".into());
+    }
+    if request
+        .first_frame
+        .iter()
+        .chain(request.timed_keyframes.iter().map(|f| &f.image))
+        .any(|r| r.kind != Kind::Image)
+    {
+        return Err("Start frames and timed keyframes must be images".into());
+    }
+    if let Some(options) = &request.studio_options {
+        if (!omni && (options.generation_mode.is_some() || options.prompt_upsampling.is_some()))
+            || (!keyframe_model && options.generate_audio.is_some())
+        {
+            return Err(
+                "Saved Studio controls do not apply to this model; review them before generation"
+                    .into(),
+            );
+        }
+        for (field, value) in [
+            ("generation_mode", &options.generation_mode),
+            ("prompt_upsampling", &options.prompt_upsampling),
+        ] {
+            if let Some(value) = value {
+                if !contains(&model["inputSchema"]["properties"][field]["enum"], value) {
+                    return Err(format!("Unsupported Studio {field}"));
+                }
+            }
+        }
+    }
     if task == "image" && (request.first_frame.is_some() || !request.timed_keyframes.is_empty()) {
         return Err("First frames and timed keyframes require video generation".into());
     }
@@ -264,11 +298,16 @@ pub fn build_request(request: &Request, bindings: &[MediaBinding]) -> Result<Val
     } else {
         input["duration"] = request.seconds.into();
         if omni {
-            input["generation_mode"] = json!("fast");
-            input["prompt_upsampling"] = json!("argon");
+            let options = request.studio_options.as_ref();
+            input["generation_mode"] = json!(options
+                .and_then(|o| o.generation_mode.as_deref())
+                .unwrap_or("fast"));
+            input["prompt_upsampling"] = json!(options
+                .and_then(|o| o.prompt_upsampling.as_deref())
+                .unwrap_or("argon"));
             if !request.media_refs.is_empty() {
                 input["references"] = request.media_refs.iter().map(|reference| {
-                    Ok(json!({"type":"image", "source":source(reference)?, "name":reference.name}))
+                    Ok(json!({"type":reference.kind.label().to_ascii_lowercase(), "source":source(reference)?, "name":reference.name}))
                 }).collect::<Result<Vec<Value>, String>>()?.into();
             }
             if let Some(first) = &request.first_frame {
@@ -276,7 +315,12 @@ pub fn build_request(request: &Request, bindings: &[MediaBinding]) -> Result<Val
             }
         } else {
             input["mode"] = mode.into();
-            input["generate_audio"] = true.into();
+            input["generate_audio"] = request
+                .studio_options
+                .as_ref()
+                .and_then(|o| o.generate_audio)
+                .unwrap_or(true)
+                .into();
             if let Some(first) = &request.first_frame {
                 input["keyframes"] = if request.timed_keyframes.is_empty() {
                     json!([source(first)?])
@@ -440,6 +484,7 @@ mod tests {
 
     fn reference(id: &str, name: &str) -> ReferenceInput {
         ReferenceInput {
+            kind: Kind::Image,
             asset_id: id.into(),
             concept_id: None,
             role: "Reviewed image".into(),
@@ -457,6 +502,62 @@ mod tests {
             sha256: SHA.into(),
             remote_asset_id: remote.into(),
         }
+    }
+
+    #[test]
+    fn omni_binds_genuine_audio_and_video_without_relabeling_or_losing_controls() {
+        let mut request = request("flux-3-omni");
+        request.prompt = "Follow @dialogue with the motion in @action.".into();
+        let mut audio = reference("audio", "dialogue");
+        audio.kind = Kind::Audio;
+        let mut video = reference("video", "action");
+        video.kind = Kind::Video;
+        request.media_refs = vec![audio, video];
+        request.studio_options = Some(crate::model::StudioOptions {
+            generation_mode: Some("quality".into()),
+            prompt_upsampling: Some("none".into()),
+            ..Default::default()
+        });
+        let bindings = [binding("audio", REMOTE), binding("video", OTHER_REMOTE)];
+        let call = build_request(&request, &bindings).unwrap();
+        assert_eq!(call["operationId"], OPERATION);
+        assert_eq!(call["input"]["references"][0]["type"], "audio");
+        assert_eq!(call["input"]["references"][1]["type"], "video");
+        assert_eq!(call["input"]["generation_mode"], "quality");
+        assert_eq!(call["input"]["prompt_upsampling"], "none");
+        assert_error(&request, &bindings[..1], "binding");
+        request.media_refs[0].kind = Kind::Text;
+        assert_error(&request, &bindings, "must be images");
+        request.media_refs[0].kind = Kind::Audio;
+        request.model = "flux-3-video".into();
+        assert_error(&request, &bindings, "omni");
+        request.model = "flux-3-1-image".into();
+        request.kind = Kind::Image;
+        assert_error(&request, &bindings, "omni");
+    }
+
+    #[test]
+    fn saved_studio_controls_and_first_frame_kinds_fail_closed() {
+        let mut request = request("flux-3-omni");
+        request.studio_options = Some(crate::model::StudioOptions {
+            prompt_upsampling: Some("unknown".into()),
+            ..Default::default()
+        });
+        assert_error(&request, &[], "upsampling");
+        request.studio_options = Some(crate::model::StudioOptions {
+            generate_audio: Some(false),
+            ..Default::default()
+        });
+        assert_error(&request, &[], "controls");
+        request.model = "flux-3-video".into();
+        assert_eq!(
+            build_request(&request, &[]).unwrap()["input"]["generate_audio"],
+            false
+        );
+        let mut frame = reference("audio", "start-frame");
+        frame.kind = Kind::Audio;
+        request.first_frame = Some(frame);
+        assert_error(&request, &[binding("audio", REMOTE)], "must be images");
     }
 
     fn assert_error(request: &Request, bindings: &[MediaBinding], fragment: &str) {
