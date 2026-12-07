@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 type Pin = (String, String);
 
+pub(super) const PRODUCTION_GUIDE: &str =
+    include_str!("../.agents/skills/storycraft/references/production.md");
+
 const MAX_PROMPT: usize = 6000;
 const MAX_CONTEXT: usize = 32000;
 const MAX_PAIRS: usize = 48;
@@ -181,6 +184,7 @@ pub(super) struct Chat {
     login: Option<(String, String)>,
     notice: &'static str,
     turn_notice: Option<(Pin, Outcome)>,
+    markdown: egui_commonmark::CommonMarkCache,
     mention_index: usize,
     history: bool,
 }
@@ -565,6 +569,47 @@ fn clip(text: &str, max: usize) -> String {
         .unwrap_or(0);
     format!("{}…", &text[..end])
 }
+fn render_reply(ui: &mut egui::Ui, cache: &mut egui_commonmark::CommonMarkCache, answer: &str) {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_DEFINITION_LIST;
+    let mut display = std::borrow::Cow::Borrowed(answer);
+    let mut images = Vec::new();
+    cache.link_hooks_clear();
+    for (event, range) in Parser::new_ext(answer, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { .. }) => images.push(range),
+            Event::Start(Tag::Link { dest_url, .. })
+                if !reqwest::Url::parse(&dest_url)
+                    .is_ok_and(|url| matches!(url.scheme(), "https" | "http")) =>
+            {
+                cache.add_link_hook(dest_url.into_string());
+            }
+            _ => {}
+        }
+    }
+    // Image markup from a reply must never trigger the app's file or network loaders.
+    let mut end = answer.len();
+    for range in images.into_iter().rev() {
+        if range.end <= end {
+            end = range.start;
+            display.to_mut().replace_range(range, "Image omitted");
+        }
+    }
+    egui_commonmark::CommonMarkViewer::new()
+        .show(ui, cache, &display)
+        .response
+        .context_menu(|ui| {
+            if ui.button("Copy as Markdown").clicked() {
+                ui.ctx().copy_text(answer.to_owned());
+                ui.close_menu();
+            }
+        });
+}
+
 fn pinned_context(p: &Project, shot_id: &str, question: &str) -> Result<Value, String> {
     if question.len() > MAX_PROMPT {
         return Err("Shorten your message before sending.".into());
@@ -954,7 +999,7 @@ impl App {
                     } else {
                         "Codex"
                     });
-                    ui.label(&row.answer);
+                    render_reply(ui, &mut self.chat.markdown, &row.answer);
                     match row.state {
                         PairState::Stopped => {
                             ui.small("Stopped");
@@ -975,7 +1020,7 @@ impl App {
                         } else {
                             "Codex"
                         });
-                        ui.label(&a.answer);
+                        render_reply(ui, &mut self.chat.markdown, &a.answer);
                     }
                 }
             });
@@ -1597,6 +1642,23 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| find(&s.shape, expected).filter(|r| s.clip_rect.contains_rect(*r)))
+    }
+
+    #[test]
+    fn agent_reply_renders_markdown_and_keeps_image_sources_inert() {
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420., 480.))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_reply(ui, &mut cache, "## Crewed cog\n\n- **Preserve the hull**\n\n![hidden](file:///example.png)");
+            });
+        });
+        assert!(text_rect(&output, "Crewed cog").is_some());
+        assert!(text_rect(&output, "Preserve the hull").is_some());
+        assert!(text_rect(&output, "Image omitted").is_some());
     }
 
     #[test]
