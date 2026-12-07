@@ -262,6 +262,7 @@ pub(super) enum Icon {
     Play,
     More,
     Audio,
+    Plus,
 }
 
 /// One optical grid and stroke weight across the desktop chrome. The icons
@@ -282,6 +283,10 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
     };
     let circle = |x, y, radius| p.circle_stroke(point(x, y), radius * scale, stroke);
     match icon {
+        Icon::Plus => {
+            path(&[(-6., 0.), (6., 0.)]);
+            path(&[(0., -6.), (0., 6.)]);
+        }
         Icon::Play => {
             p.add(egui::Shape::convex_polygon(
                 vec![point(-4., -6.), point(6., 0.), point(-4., 6.)],
@@ -775,7 +780,13 @@ fn empty_state(ui: &mut egui::Ui, title: &str, body: &str, icon: Icon) {
 
 fn frame_preview(ui: &mut egui::Ui, asset: Option<&Asset>, width: f32) {
     let size = Vec2::new(width, width * 9. / 16.);
-    if let Some(path) = asset.and_then(Asset::preview_path) {
+    if let Some(path) = asset.and_then(|asset| {
+        video_posters::for_asset(
+            ui,
+            asset,
+            Rect::from_min_size(ui.next_widget_position(), size),
+        )
+    }) {
         ui.add(
             egui::Image::from_uri(format!("file://{}", path.display()))
                 .fit_to_exact_size(size)
@@ -885,6 +896,27 @@ impl App {
     fn is_graph_workspace(&self) -> bool {
         (self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas)
         || (self.page == Page::Canvas && self.design.view == design_library::DesignView::Library && self.ui.story.graph)
+    }
+
+    fn add_shot_control(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let label =
+            self.selected_scene
+                .as_deref()
+                .and_then(|id| self.p().scenes.iter().find(|scene| scene.id == id))
+                .or_else(|| {
+                    self.p().scenes.iter().find(|scene| {
+                        self.collection.is_empty() || scene.collection == self.collection
+                    })
+                })
+                .map_or_else(
+                    || "Add shot".to_owned(),
+                    |scene| format!("Add shot to {}", scene.title),
+                );
+        let response = action_row(ui, Vec2::splat(28.), Icon::Plus, &label, None, false, true);
+        if response.clicked() {
+            self.add_shot();
+        }
+        response
     }
 
     fn outline_open(&self, width: f32) -> bool {
@@ -1143,7 +1175,10 @@ impl App {
                             }
                         }
                         Page::Storyboard => {
-                            ui.label(RichText::new("Shot list").strong());
+                            ui.horizontal(|ui| {
+                                self.add_shot_control(ui);
+                                ui.label(RichText::new("Shot list").strong());
+                            });
                             ui.add_space(4.);
                             self.collection_picker(ui);
                             ui.add(
@@ -1230,14 +1265,9 @@ impl App {
                                         }
                                     }
                                 });
-                            ui.horizontal(|ui| {
-                                if ui.button("Add scene").clicked() {
-                                    self.add_scene();
-                                }
-                                if ui.button("Add shot").clicked() {
-                                    self.add_shot();
-                                }
-                            });
+                            if ui.button("Add scene").clicked() {
+                                self.add_scene();
+                            }
                         }
                         Page::Canvas => {
                             ui.heading("Canvas");
@@ -2397,7 +2427,7 @@ impl App {
         );
         ui.painter().rect_filled(rect, 4., FIELD);
         if let Some(path) = asset
-            .and_then(Asset::preview_path)
+            .and_then(|asset| video_posters::for_asset(ui, asset, rect))
             .or_else(|| still.and_then(Asset::preview_path))
         {
             paint_reference(ui, &path.to_string_lossy(), rect);
@@ -2810,7 +2840,7 @@ impl App {
                 }
                 if !graph {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Add shot").clicked() { self.add_shot(); }
+                        self.add_shot_control(ui);
                     });
                 }
             }
@@ -2832,9 +2862,7 @@ impl App {
         let shots = self.visible_shots();
         if shots.is_empty() {
             self.collection_picker(ui);
-            if ui.button("Add shot").clicked() {
-                self.add_shot();
-            }
+            self.add_shot_control(ui);
             empty_state(
                 ui,
                 "Plan this scene",
@@ -3150,7 +3178,14 @@ impl App {
                                                     thumbnail_width,
                                                     thumbnail_width * 9. / 16.,
                                                 );
-                                                if let Some(path) = asset.preview_path() {
+                                                if let Some(path) = video_posters::for_asset(
+                                                    ui,
+                                                    asset,
+                                                    Rect::from_min_size(
+                                                        ui.next_widget_position(),
+                                                        size,
+                                                    ),
+                                                ) {
                                                     reference_preview(
                                                         ui,
                                                         &path.to_string_lossy(),
@@ -3758,6 +3793,47 @@ mod production_tests {
             collect(&shape.shape, &mut text);
         }
         text
+    }
+
+    #[test]
+    fn plus_button_adds_one_shot_to_the_selected_scene() {
+        let (_dir, ctx, mut app) = fixture();
+        let other_scene = app.add_scene();
+        let intended_scene = app.add_scene();
+        assert_ne!(other_scene, intended_scene);
+        let center = std::cell::Cell::new(Pos2::ZERO);
+        let mut frame = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        center.set(app.add_shot_control(ui).rect.center());
+                    });
+                },
+            );
+        };
+        frame(vec![]);
+        let pos = center.get();
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(app.p().shots.len(), 1);
+        assert_eq!(app.p().shots[0].scene, intended_scene);
+        assert_eq!(
+            app.selected_shot.as_deref(),
+            Some(app.p().shots[0].id.as_str())
+        );
     }
 
     #[test]

@@ -47,6 +47,7 @@ mod thumbnails;
 mod ui_channel;
 #[cfg(target_os = "linux")]
 mod wayland_pinch;
+mod video_posters;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use model::*;
 use std::{
@@ -1305,7 +1306,9 @@ impl App {
         self.preview.show(ui, &asset.path, max_size);
     }
     fn preview_rect(ui: &mut egui::Ui, a: &Asset, size: Vec2) -> Rect {
-        if let Some(path) = a.preview_path() {
+        if let Some(path) =
+            video_posters::for_asset(ui, a, Rect::from_min_size(ui.next_widget_position(), size))
+        {
             ui.add(
                 egui::Image::from_uri(format!("file://{}", path.display())).fit_to_exact_size(size),
             )

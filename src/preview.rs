@@ -170,7 +170,8 @@ impl VideoPreview {
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
         self.prepared.clear();
-        self.show_inner(ui, path, bounds, None, None, Presentation::Inline).picture_rect
+        self.show_inner(ui, path, bounds, None, None, Presentation::Inline)
+            .picture_rect
     }
 
     pub fn dismiss_inline(&mut self) {
@@ -443,6 +444,11 @@ impl VideoPreview {
                 );
                 fitted
             } else {
+                if transport.is_none() {
+                    if let Some(path) = self.source.as_deref() {
+                        paint_loading_poster(ui, rect, path);
+                    }
+                }
                 rect
             };
             if sequencer {
@@ -463,6 +469,11 @@ impl VideoPreview {
             let size = Vec2::new(bounds.x, bounds.y.min(bounds.x * 9. / 16.));
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             ui.painter().rect_filled(rect, 6., Color32::BLACK);
+            if matches!(presentation, Presentation::Standard) && transport.is_none() {
+                if let Some(path) = self.source.as_deref() {
+                    paint_loading_poster(ui, rect, path);
+                }
+            }
             rect
         };
         let clock = transport.unwrap_or(Transport {
@@ -536,6 +547,23 @@ impl VideoPreview {
         }
     }
 }
+fn paint_loading_poster(ui: &egui::Ui, rect: egui::Rect, path: &std::path::Path) {
+    if ui.is_rect_visible(rect) {
+        if let Some(poster) = crate::video_posters::for_video(ui.ctx(), path) {
+            crate::video_posters::paint(ui, rect, &poster);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sequencer_seek_rect(picture: egui::Rect, row_spacing: f32) -> egui::Rect {
+    let bar = egui::Rect::from_min_size(
+        picture.left_bottom() + Vec2::new(0., row_spacing),
+        Vec2::new(picture.width(), controls::BAR_HEIGHT),
+    );
+    controls::seek_rect(bar)
+}
+
 fn clock(value: f64) -> String {
     let seconds = value.max(0.) as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -1269,6 +1297,7 @@ mod tests {
                 preview.timeline_playing = Some(false);
             }
             let ctx = egui::Context::default();
+            let seek = std::cell::Cell::new(egui::Rect::NOTHING);
             let mut frame = |events| {
                 let mut actions = Actions::default();
                 let _ = ctx.run(
@@ -1284,27 +1313,35 @@ mod tests {
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             if timeline {
-                                actions = preview
-                                    .show_timeline(
-                                        ui,
-                                        "fixture.mp4",
-                                        Vec2::new(320., 180.),
-                                        PlaybackControl {
-                                            segment: "scene",
-                                            source_start: 0.,
-                                            position: 4.,
-                                            playing: false,
-                                            seek: false,
-                                        },
-                                        Transport {
-                                            position: 4.,
-                                            duration: 180.,
-                                            playing: false,
-                                        },
-                                    )
-                                    .actions;
+                                let result = preview.show_timeline(
+                                    ui,
+                                    "fixture.mp4",
+                                    Vec2::new(320., 180.),
+                                    PlaybackControl {
+                                        segment: "scene",
+                                        source_start: 0.,
+                                        position: 4.,
+                                        playing: false,
+                                        seek: false,
+                                    },
+                                    Transport {
+                                        position: 4.,
+                                        duration: 180.,
+                                        playing: false,
+                                    },
+                                );
+                                actions = result.actions;
+                                seek.set(sequencer_seek_rect(result.picture_rect, ui.spacing().item_spacing.y));
                             } else {
-                                preview.show(ui, "fixture.mp4", Vec2::new(320., 180.));
+                                let result = preview.show_inner(
+                                    ui,
+                                    "fixture.mp4",
+                                    Vec2::new(320., 180.),
+                                    None,
+                                    None,
+                                    Presentation::Standard,
+                                );
+                                seek.set(controls::seek_rect(result.picture_rect));
                             }
                         });
                     },
@@ -1312,7 +1349,8 @@ mod tests {
                 actions
             };
             frame(vec![]);
-            let pos = egui::Pos2::new(248., if timeline { 203. } else { 140. });
+            let track = seek.get();
+            let pos = egui::Pos2::new(track.left() + track.width() * 0.75, track.center().y);
             let actions = frame(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {

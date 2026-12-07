@@ -2048,12 +2048,8 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let seek = |fraction| {
-            Pos2::new(
-                rect.left() + 12. + (rect.width() - 24.) * fraction,
-                rect.bottom() + 15.,
-            )
-        };
+        let track = preview::sequencer_seek_rect(rect, ctx.style().spacing.item_spacing.y);
+        let seek = |fraction| Pos2::new(track.left() + track.width() * fraction, track.center().y);
         let first = seek(0.4);
         frame(vec![
             egui::Event::PointerMoved(first),
