@@ -19,7 +19,7 @@ const MAX_RESPONSE = 16 * 1024 * 1024;
 export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
 
 export function command(method, params = {}, socketPath = defaultSocket()) {
-  if (['canvas.create','canvas.inspect','canvas.sync','canvas.preview_edits','canvas.apply_edits','canvas.select_outputs','canvas.add_concept_reference'].includes(method)) {
+  if (['canvas.create','canvas.inspect_batch','canvas.inspect','canvas.sync','canvas.preview_edits','canvas.apply_edits','canvas.select_outputs','canvas.add_concept_reference'].includes(method)) {
     return workflowCommand(method,params,{
       local:(name,args)=>command(name,args,socketPath),
       withStudio:(work,tools)=>withStudioCanvas(process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio',work,{tools}),
@@ -124,6 +124,7 @@ const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','fa
 const definitions = [
   ['canvas.create','Create an empty Studio canvas and cache it in this native project. Does not generate. Keep the same operation_id after a lost reply; an acknowledged creation with cache failure needs sync, not another canvas.',{...mutation,title:{type:'string',minLength:1,maxLength:120}},['project_id','operation_id','title']],
   ['canvas.inspect','Inspect 1-8 exact nodes and their deduplicated direct/scene references with one Studio client and bounded parallel reads. Optional previews show exact selected/native-recorded assets inline. Latest run is an unbound recovery candidate only.',{...project,canvas_id:text,node_ids:{type:'array',minItems:1,maxItems:8,items:text},include_references:flag,latest_run:flag,previews:{type:'array',maxItems:8,items:schema({node_id:text,asset_id:text},['node_id','asset_id'])}},['project_id','canvas_id','node_ids']],
+  ['canvas.inspect_batch','Inspect up to eight exact targets across loaded canvases with one Studio connection. Returns consistent per-canvas snapshots and direct references; never generates.',{...project,targets:{type:'array',minItems:1,maxItems:8,items:schema({canvas_id:text,node_id:text},['canvas_id','node_id'])},latest_run:flag},['project_id','targets']],
   ['canvas.sync','Refresh a loaded Studio canvas in one MCP call with bounded parallel reads. Preserves native links and run history. Never generates.',{...mutation,canvas_id:text,episode:text},['project_id','canvas_id','operation_id']],
   ['canvas.add_concept_reference','Make a concept’s exact selected Studio-bound image available to tag on this canvas. Returns the reference node ID and @alias. Reuses a matching card and does not generate or replace media.',{...mutation,canvas_id:text,concept_id:text,expected_revision:{type:'integer',minimum:0}},['project_id','canvas_id','concept_id','operation_id']],
   ['canvas.preview_edits','Preview up to 30 full put_card/put_scene records or select edits together. Does not save or generate. Preserve this exact operation, base revision, edits and proposal hash for apply.',{...mutation,canvas_id:text,base_revision:{type:'integer',minimum:0},edits:{type:'array',minItems:1,maxItems:30,items:{type:'object'}},links:{type:'array',maxItems:64,items:schema({node_id:text,shot_id:text,concept_id:text},['node_id'])},episode:text,confirm_removal:flag},['project_id','canvas_id','operation_id','base_revision','edits']],

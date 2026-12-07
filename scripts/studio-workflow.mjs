@@ -109,6 +109,24 @@ function editArgs(p) {
 export async function workflowCommand(method,p,{local,withStudio}) {
   const {project}=await local('projects.get',{project_id:p.project_id});
   check(project.id===p.project_id,'Native project identity mismatch.');
+  if(method==='canvas.inspect_batch') {
+    bounded(p.targets,8,'inspection targets');
+    const groups=new Map(),seen=new Set();
+    for(const t of p.targets) {
+      check(nonempty(t.canvas_id)&&nonempty(t.node_id)&&!seen.has(t.canvas_id+':'+t.node_id),'Choose distinct explicit inspection targets.');
+      seen.add(t.canvas_id+':'+t.node_id);
+      if(!groups.has(t.canvas_id))groups.set(t.canvas_id,[]);groups.get(t.canvas_id).push(t.node_id);
+      check(project.board_library?.boards.some(b=>b.id===t.canvas_id&&b.cards.some(c=>c.id===t.node_id)),'Inspection target is not on a loaded project canvas.');
+    }
+    return withStudio(async call=>{
+      const snapshots=[];
+      for(const [canvas_id,node_ids] of groups) {
+        snapshots.push(await workflowCommand('canvas.inspect',{project_id:p.project_id,canvas_id,node_ids,latest_run:p.latest_run},
+          {local:async name=>{check(name==='projects.get','Batch inspection is read-only.');return {project};},withStudio:work=>work(call)}));
+      }
+      return {project_id:p.project_id,snapshots};
+    },['read_canvas',...(p.latest_run?['get_canvas_run']:[])]);
+  }
   if(method==='canvas.create') {
     check(typeof p.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.operation_id),'Canvas creation requires a stable UUID operation_id.');
     check(typeof p.title==='string'&&p.title.trim()&&p.title.length<=120,'Choose a canvas title of 1-120 characters.');

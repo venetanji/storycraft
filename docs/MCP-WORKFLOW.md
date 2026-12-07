@@ -13,6 +13,12 @@ creating a replacement. The original project and canvases remain intact.
 
 ## Inspect a group once
 
+`canvas.inspect_batch` accepts up to eight `{canvas_id,node_id}` targets across
+loaded boards. It reuses one Studio client and native project snapshot for
+the entire group, avoiding a separate transport startup per canvas. Returned
+snapshots retain their own revisions and exact references. Optional latest runs
+remain unbound recovery evidence. Its node reads retain the four-request bound.
+
 `canvas.inspect` accepts one loaded `canvas_id` and 1-8 explicit `node_ids`.
 It returns full authored prompts, camera, settings, selected media and the
 deduplicated direct/scene inputs with one authenticated client. Reads run with

@@ -62,6 +62,15 @@ test('one inspection returns several targets and deduplicated exact image/audio 
   assert.equal(result.nodes[0].camera,'Slow push.');assert.equal(result.references.find(r=>r.kind==='audio').selections.audio.assetId,'exact-mp3');
   assert.equal(f.localCalls.filter(c=>c.name!=='projects.get').length,0);
 });
+test('cross-canvas inspection shares one Studio client and one native project snapshot',async()=>{
+  const f=fixture(),other=structuredClone(f.board);other.id='other';f.project.board_library.boards.push(other);
+  const original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args)=>{const result=await call(name,args);return name==='read_canvas'?{...result,projectId:args.projectId}:result;}),allowed);
+  const r=await f.invoke('canvas.inspect_batch',{targets:[{canvas_id:'b',node_id:'v0'},{canvas_id:'other',node_id:'v1'}]});
+  assert.equal(f.opens,1);assert.equal(f.localCalls.filter(c=>c.name==='projects.get').length,1);
+  assert.deepEqual(r.snapshots.map(s=>s.canvas_id),['b','other']);assert.ok(r.snapshots.every(s=>s.references.length===2));
+  const before=f.opens;await assert.rejects(f.invoke('canvas.inspect_batch',{targets:[{canvas_id:'foreign',node_id:'v0'}]}),/not on a loaded/);assert.equal(f.opens,before);
+});
 test('canvas creation uses the saved UUID and caches only the acknowledged new board',async()=>{
   const calls=[],localCalls=[];
   const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},
