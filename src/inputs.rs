@@ -228,7 +228,7 @@ pub fn compile_with_options(
     } else {
         vec![]
     };
-    let attached: Vec<_> = upstream
+    let mut attached: Vec<_> = upstream
         .iter()
         .filter(|n| n.concept_kind.is_none() && !n.reference_name.is_empty())
         .map(|n| n.reference_name.as_str())
@@ -244,12 +244,31 @@ pub fn compile_with_options(
             concepts.push(node);
         }
     }
+    let mut audio = Vec::new();
     for text in [prompt, camera].into_iter().chain(
         upstream
             .iter()
             .filter(|n| n.concept_kind.is_none())
             .map(|n| n.prompt.as_str()),
     ) {
+        for range in crate::mentions::mention_ranges(text) {
+            let alias = &text[range.start + 1..range.end];
+            if !crate::concept_audio::is_alias(alias) {
+                continue;
+            }
+            if audio.iter().any(|(name, _, _)| *name == alias) {
+                continue;
+            }
+            if attached.contains(&alias) {
+                return Err(format!("The audio alias @{alias} conflicts with an attached media input."));
+            }
+            if *kind != Kind::Video || model != "flux-3-omni" {
+                return Err("Concept audio references require FLUX 3.1 Omni video.".into());
+            }
+            let (node, asset) = project.concept_audio_reference(alias)?;
+            audio.push((alias, node, asset));
+            attached.push(alias);
+        }
         let mentioned = if attached.is_empty() {
             crate::mentions::referenced(project, text)?
         } else {
@@ -408,6 +427,12 @@ pub fn compile_with_options(
                 },
             )?);
         }
+    }
+    for (alias, node, asset) in audio {
+        if !names.insert(alias.to_owned()) {
+            return Err(format!("The reference handle @{alias} is ambiguous."));
+        }
+        result.references.push(reference(asset, Some(node), alias.into(), "Audio reference")?);
     }
     if *kind == Kind::Video {
         if let Some(shot) = shot {
@@ -611,31 +636,36 @@ pub fn freeze_files(root: &Path, inputs: &mut CompiledInputs) -> Result<(), Stri
         if reference.kind != Kind::Image {
             validate_media_reference(&path, &reference.kind, &extension)?;
         }
-        let output = Command::new("sha256sum")
-            .arg("--")
-            .arg(&path)
-            .output()
-            .map_err(|e| format!("Could not fingerprint {}: {e}", reference.name))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let digest = text.split_whitespace().next().unwrap_or("");
-        if !output.status.success()
-            || digest.len() != 64
-            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(format!("Could not fingerprint {}.", reference.name));
-        }
+        let digest = sha256_file(&path, &reference.name)?;
         if reference
             .sha256
             .as_ref()
-            .is_some_and(|expected| !expected.eq_ignore_ascii_case(digest))
+            .is_some_and(|expected| !expected.eq_ignore_ascii_case(&digest))
         {
-            return Err(format!("{} changed since it was selected. Capture or select the image again before review.",reference.name));
+            return Err(format!("{} changed since it was selected. Select the original media again before review.",reference.name));
         }
         reference.path = path;
-        reference.sha256 = Some(digest.to_ascii_lowercase());
+        reference.sha256 = Some(digest);
     }
     *inputs = frozen;
     Ok(())
+}
+
+pub(crate) fn sha256_file(path: &Path, name: &str) -> Result<String, String> {
+    let output = Command::new("sha256sum")
+        .arg("--")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Could not fingerprint {name}: {e}"))?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let digest = text.split_whitespace().next().unwrap_or("");
+    if !output.status.success()
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!("Could not fingerprint {name}."));
+    }
+    Ok(digest.to_ascii_lowercase())
 }
 
 fn validate_media_reference(path: &Path, kind: &Kind, extension: &str) -> Result<(), String> {

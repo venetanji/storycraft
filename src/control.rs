@@ -659,6 +659,14 @@ fn clone_project(
                 .iter()
                 .filter_map(|id| assets.get(id).cloned())
                 .collect();
+            node.audio_assets.retain_mut(|variant| {
+                if let Some(id) = assets.get(&variant.asset_id) {
+                    variant.asset_id = id.clone();
+                    true
+                } else {
+                    false
+                }
+            });
             node.selected_variant = node
                 .selected_variant
                 .as_ref()
@@ -666,6 +674,7 @@ fn clone_project(
         } else {
             node.asset = None;
             node.reference_assets.clear();
+            node.audio_assets.clear();
             node.selected_variant = None;
             node.bfl_library.clear();
             node.reference_consent = false;

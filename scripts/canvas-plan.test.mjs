@@ -79,3 +79,22 @@ test('legacy camera defaults empty, while invalid or unresolved video guidance f
   assert.equal(start.inputs.length,2); // Explicit refs are preserved for review, never silently dropped.
   assert.equal(start.camera,'Push toward @actor.');
 });
+
+test('Canvas resolves only the explicitly selected and hash-bound Concept audio take',()=>{
+  const p=structuredClone(project);
+  const alias='aud-1234567890123456789012345678';
+  const other='aud-8765432109876543210987654321';
+  const sha256='f'.repeat(64);
+  p.nodes[0].audio_assets=[{asset_id:'voice2',alias:other},{asset_id:'voice',alias}];
+  p.assets.push({id:'voice',kind:'Audio',name:'Approved voice',sha256},{id:'voice2',kind:'Audio',name:'Alternate',sha256});
+  p.shots[0].description='Follow @'+alias;
+  assert.throws(()=>canvasPlan(p,'canvas',bindings),/No verified Studio audio/);
+  const mapped={...bindings,assets:{voice:{assetId:'studio-voice',sha256}}};
+  const cards=canvasPlan(p,'canvas',mapped).edits.flatMap(e=>e.card?[e.card]:[]);
+  const audio=cards.filter(c=>c.kind==='audio');
+  assert.equal(audio.length,1);
+  assert.equal(audio[0].selections.audio.assetId,'studio-voice');
+  assert.ok(cards.find(c=>c.name==='first').inputs.includes(audio[0].id));
+  p.assets[3].kind='Image';
+  assert.throws(()=>canvasPlan(p,'canvas',mapped),/No verified Studio audio/);
+});

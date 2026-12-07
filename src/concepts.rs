@@ -498,6 +498,7 @@ impl App {
                 ui.collapsing("Generation workflow", |ui| self.concept_workflow(ui,&node));
                 ui.collapsing("Relationships", |ui| self.concept_relationships(ui,&node.id));
                 ui.collapsing("Shot bindings", |ui| self.concept_shots(ui,index));
+                self.concept_audio_tools(ui, &node.id);
             }
             ui.add_space(18.);
             ui.separator();

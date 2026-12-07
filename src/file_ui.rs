@@ -13,6 +13,7 @@ pub(super) enum Target {
         collection: String,
     },
     Export,
+    FilmCraft,
     Reference {
         project: String,
         shot: Option<String>,
@@ -196,6 +197,10 @@ impl App {
                     self.notice =
                         format!("Imported {} shots from script paragraphs", paragraphs.len());
                 }
+            }
+            (Target::FilmCraft, file_tasks::Output::FilmCraftExported(path)) => {
+                self.notice = format!("FilmCraft edit saved to {}", path.display());
+                self.sequence_editor.filmcraft_result = Some(path);
             }
             (Target::Export, file_tasks::Output::Exported) => {
                 self.notice = "Export complete".into()

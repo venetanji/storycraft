@@ -3656,6 +3656,7 @@ name = "storycraft"
 version = "0.0.1-rc2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "directories",
  "eframe",
  "egui_extras",
