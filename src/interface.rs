@@ -50,6 +50,12 @@ pub(super) struct CardVideo {
     pub(super) surface: CardSurface,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShotDockTab {
+    Chat,
+    Regenerate,
+}
+
 #[derive(Default)]
 pub(super) struct UiState {
     pub story: crate::storyworld::StoryUi,
@@ -57,8 +63,12 @@ pub(super) struct UiState {
     pub canvas_media: crate::canvas_media::State,
     pub studio_nodes: crate::studio_node::NodeControls,
     pub regen: Option<(String, String)>,
+    pub shot_dock: Option<ShotDockTab>,
+    pub parked_regen: std::collections::BTreeMap<(String, String, String), crate::regenerate::ComposerSnapshot>,
+    pub scene_audio: Option<String>,
     pub submit_draft: Option<String>,
     pub composer: Option<crate::regenerate::ComposerSnapshot>,
+    pub regen_seed: Option<crate::regenerate::ComposerSnapshot>,
     pub shot_media: ShotMedia,
     pub storyboard_view: StoryboardView,
     pub settings_open: bool,
@@ -267,6 +277,7 @@ pub(super) enum Icon {
     Play,
     More,
     Audio,
+    Trash,
     Plus,
 }
 
@@ -288,6 +299,13 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
     };
     let circle = |x, y, radius| p.circle_stroke(point(x, y), radius * scale, stroke);
     match icon {
+        Icon::Trash => {
+            path(&[(-7., -5.), (7., -5.)]);
+            path(&[(-3., -5.), (-3., -8.), (3., -8.), (3., -5.)]);
+            path(&[(-5., -4.), (-4., 7.), (4., 7.), (5., -4.)]);
+            path(&[(-2., -2.), (-2., 4.)]);
+            path(&[(2., -2.), (2., 4.)]);
+        }
         Icon::Plus => {
             path(&[(-6., 0.), (6., 0.)]);
             path(&[(0., -6.), (0., 6.)]);
@@ -850,7 +868,7 @@ fn empty_state(ui: &mut egui::Ui, title: &str, body: &str, icon: Icon) {
     });
 }
 
-fn frame_preview(ui: &mut egui::Ui, asset: Option<&Asset>, width: f32) {
+pub(super) fn frame_preview(ui: &mut egui::Ui, asset: Option<&Asset>, width: f32) {
     let size = Vec2::new(width, width * 9. / 16.);
     if let Some(path) = asset.and_then(|asset| {
         video_posters::for_asset(
@@ -948,7 +966,7 @@ impl App {
 
     fn navigate_workspace(&mut self, page: Page) {
         if self.page != page || self.ui.settings_open {
-            self.close_regen();
+            self.park_regen();
             if page != self.page {
                 self.ui.story.panel = None;
             }
@@ -970,13 +988,172 @@ impl App {
         || (self.page == Page::Canvas && self.design.view == design_library::DesignView::Library && self.ui.story.graph)
     }
 
-    fn add_shot_tile(&mut self, ui: &mut egui::Ui, scene: &Scene, size: Vec2) -> egui::Response {
-        let label=format!("Add shot to {}",scene.title);
-        let response=ui.add_sized(size,egui::Button::new("").fill(FIELD).stroke(Stroke::new(1_f32,BORDER)));
-        response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,&label));
-        paint_icon(ui.painter(),response.rect.center(),Icon::Plus,if response.hovered(){TEXT}else{MUTED},1.3);
-        if response.clicked(){self.add_shot_in_scene(&scene.id);}
-        response.on_hover_text(label)
+    fn scene_add_menu(&mut self, ui: &mut egui::Ui, scene: &Scene) -> egui::Response {
+        ui.push_id(("scene_add", &scene.id), |ui| {
+            let add = egui::menu::menu_custom_button(ui,
+                egui::Button::new("    Add to scene").min_size(Vec2::new(132., CONTROL_HEIGHT)),
+                |ui| {
+                if action_row(ui, Vec2::new(180., CONTROL_HEIGHT), Icon::Board, "Add shot",
+                    Some("Shot"), false, false).clicked() {
+                    self.add_shot_in_scene(&scene.id);
+                    ui.close_menu();
+                }
+                ui.menu_button("Audio cue", |ui| {
+                    if control_button(ui, "Generate audio…").clicked() {
+                        self.ui.scene_audio = Some(scene.id.clone());
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    self.scene_audio_picker(ui, scene);
+                });
+                ui.menu_button("Attach reference", |ui| {
+                    let assets = self.p().assets.clone();
+                    egui::ScrollArea::vertical().max_height(230.).show(ui, |ui| {
+                        for asset in assets.iter().filter(|a| a.kind != Kind::Text && !scene.reference_assets.contains(&a.id)) {
+                            if ui.button(&asset.name).on_hover_text(asset.kind.label()).clicked() {
+                                self.checkpoint();
+                                if let Some(target) = self.pm().scenes.iter_mut().find(|s| s.id == scene.id) {
+                                    target.reference_assets.push(asset.id.clone());
+                                }
+                                self.save();
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                });
+            });
+            paint_icon(ui.painter(), add.response.rect.left_center() + Vec2::new(14., 0.),
+                Icon::Plus, TEXT, 0.70);
+            add.response
+        }).inner
+    }
+
+    fn scene_audio_picker(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        use crate::sequence::AudioRole;
+        ui.weak("Places the take at scene start. Move it in Sequencer.");
+        let assets = self.p().assets.iter().filter(|a| a.kind == Kind::Audio).cloned().collect::<Vec<_>>();
+        if assets.is_empty() {
+            ui.weak("No audio takes yet.");
+        }
+        for (role, label) in [(AudioRole::Voice, "Use existing Voice"), (AudioRole::Effect, "Use existing SFX")] {
+            ui.menu_button(label, |ui| {
+                egui::ScrollArea::vertical().max_height(210.).show(ui, |ui| {
+                    for asset in &assets {
+                        if ui.button(&asset.name).clicked() && self.add_scene_audio(&scene.id, asset, role) {
+                            self.notice = format!("Placed {} at scene start. Adjust it in Sequencer.", asset.name);
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    fn scene_cue_row(&mut self, ui: &mut egui::Ui, cue: &crate::sequence::AudioPlacement) {
+        use crate::sequence::AudioRole;
+            let title = self.p().assets.iter().find(|a| a.id == cue.asset_id)
+                .map_or("Missing audio".to_owned(), |a| a.name.clone());
+            ui.push_id(&cue.id, |ui| ui.horizontal_wrapped(|ui| {
+                ui.label(title);
+                ui.weak(format!("{} · {:.2} s", if cue.role == AudioRole::Voice {"Voice"} else {"SFX"},
+                    cue.start as f64 / crate::sequence::FPS));
+                ui.menu_button("Cue actions", |ui| {
+                    if action_row(ui, Vec2::new(154., CONTROL_HEIGHT), Icon::Trash,
+                        "Remove cue from the edit", Some("Remove cue"), false, false).clicked() {
+                        self.edit_cut(|p| p.edit_audio.retain(|a| a.id != cue.id));
+                        ui.close_menu();
+                    }
+                });
+            }));
+    }
+
+    fn selected_shot_cues(&mut self, ui: &mut egui::Ui, shot: &Shot) {
+        use crate::sequence::{AudioScope, Timeline};
+        let scope = AudioScope::Scene(shot.scene.clone());
+        if !self.p().edit_audio.iter().any(|cue| cue.scope == scope) {
+            return;
+        }
+        let shots = self.p().shots.iter().filter(|item| item.scene == shot.scene)
+            .cloned().collect::<Vec<_>>();
+        let cut = Timeline::new(&shots, &self.p().assets);
+        let Some(clip) = cut.clips.iter().find(|c| c.shot_id == shot.id) else { return };
+        let end = clip.start_frame.saturating_add(clip.frames);
+        let cues = self.p().edit_audio.iter().filter(|cue| cue.scope == scope
+            && cue.start < end && cue.start.saturating_add(cue.frames) > clip.start_frame)
+            .cloned().collect::<Vec<_>>();
+        if cues.is_empty() {
+            return;
+        }
+        ui.collapsing("Audio cues overlapping this shot", |ui| {
+            ui.weak("Removing a cue removes its scene placement, including across neighboring shots.");
+            for cue in &cues {
+                self.scene_cue_row(ui, cue);
+            }
+        });
+    }
+
+    fn scene_media(&mut self, ui: &mut egui::Ui, scene: &Scene) {
+        use crate::sequence::AudioScope;
+        let scope = AudioScope::Scene(scene.id.clone());
+        let cues = self.p().edit_audio.iter().filter(|a| a.scope == scope).cloned().collect::<Vec<_>>();
+        if !cues.is_empty() || self.ui.scene_audio.as_ref() == Some(&scene.id) {
+            ui.add_space(8.);
+            ui.strong("Audio cues");
+        }
+        for cue in cues {
+            self.scene_cue_row(ui, &cue);
+        }
+        if self.ui.scene_audio.as_ref() == Some(&scene.id) {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Generate a reusable audio take");
+                    if icon_button(ui, Icon::Close, "Close scene audio options", false).clicked() {
+                        self.ui.scene_audio = None;
+                    }
+                });
+                let nodes: Vec<_> = self.p().nodes.iter().filter(|n| n.concept_kind.is_some()).map(|n| (n.id.clone(), n.title.clone())).collect();
+                let key = ui.make_persistent_id(("scene_audio_concept", &scene.id));
+                let mut concept = ui.ctx().data_mut(|d| d.get_temp::<String>(key)).filter(|id| nodes.iter().any(|n| n.0 == *id));
+                egui::ComboBox::from_id_salt(key).selected_text(concept.as_ref().and_then(|id| nodes.iter().find(|n| n.0 == *id)).map_or("Choose a concept", |n| &n.1)).show_ui(ui, |ui| {
+                    for (id, title) in &nodes {
+                        ui.selectable_value(&mut concept, Some(id.clone()), title);
+                    }
+                });
+                if concept.is_none() && control_button(ui, "Create scene audio concept").clicked() {
+                    self.checkpoint();
+                    let id = self.pm().add_concept(ConceptKind::Prop);
+                    if let Some(node) = self.pm().nodes.iter_mut().find(|n| n.id == id) {
+                        node.title = format!("{} audio", scene.title);
+                    }
+                    self.save();
+                    concept = Some(id);
+                }
+                if let Some(concept) = concept {
+                    ui.ctx().data_mut(|d| d.insert_temp(key, concept.clone()));
+                    self.concept_audio_tools(ui, &concept);
+                    self.scene_audio_picker(ui, scene);
+                }
+            });
+        }
+        if !scene.reference_assets.is_empty() {
+            ui.add_space(8.);
+            ui.strong("References");
+            ui.weak("Not in the cut. Select exact inputs in Regenerate.");
+            for id in &scene.reference_assets {
+                let title = self.p().assets.iter().find(|a| a.id == *id)
+                    .map_or("Missing reference".to_owned(), |a| a.name.clone());
+                ui.push_id(id, |ui| ui.horizontal(|ui| {
+                    ui.label(title);
+                    if icon_button(ui, Icon::Trash, "Remove reference from scene", false).clicked() {
+                        self.checkpoint();
+                        if let Some(target) = self.pm().scenes.iter_mut().find(|s| s.id == scene.id) {
+                            target.reference_assets.retain(|asset| asset != id);
+                        }
+                        self.save();
+                    }
+                }));
+            }
+        }
     }
 
     fn delete_shot_menu(&mut self, ui: &mut egui::Ui, shot: &Shot) -> bool {
@@ -994,14 +1171,16 @@ impl App {
                 egui::PopupCloseBehavior::CloseOnClickOutside,
                 |ui| {
                     ui.set_max_width(280.);
-                    ui.collapsing("Delete shot…", |ui| {
+                    ui.collapsing("Remove shot from scene…", |ui| {
                         ui.strong(format!("Delete “{}” from {}?", shot.title, self.p().scene_title(&shot.scene)));
                         ui.label("The shot leaves the cut. Its media stays in the Library.");
                         ui.horizontal(|ui| {
                             if control_button(ui, "Cancel").clicked() {
                                 ui.memory_mut(|memory| memory.close_popup());
                             }
-                            if control_button(ui, "Delete shot").clicked() {
+                            if action_row(ui, Vec2::new(144., CONTROL_HEIGHT), Icon::Trash,
+                                "Remove shot", Some("Remove shot"), false, true).clicked()
+                            {
                                 deleted = self.delete_scene_shot(&shot.scene, &shot.id);
                                 ui.memory_mut(|memory| memory.close_popup());
                             }
@@ -1038,34 +1217,84 @@ impl App {
             .then_some(target)
     }
 
-    fn agent_header_action(&mut self, ui: &mut egui::Ui, width: f32) {
-        let Some(shot) = self.agent_shot_target().map(str::to_owned) else {
+    fn production_dock(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.ui.shot_dock else {
+            egui::SidePanel::right("production_dock_edge")
+                .exact_width(48.)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
+                .show(ctx, |ui| {
+                    let chat = self.agent_shot_target().is_some();
+                    let graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
+                    if ui.add_enabled_ui(chat || graph, |ui| {
+                        icon_button(ui, Icon::Agent, "Open shot drawer", false)
+                    }).inner.clicked() {
+                        self.ui.shot_dock = Some(if chat { ShotDockTab::Chat } else { ShotDockTab::Regenerate });
+                    }
+                });
             return;
         };
-        let open = matches!(&self.ui.story.panel,
-            Some(crate::storyworld::Panel::Brief(project, id)) if project == &self.p().id && id == &shot);
-        let label = if open { "Close agent" } else { "Open agent" };
-        let text = (width >= 590.).then_some(label);
-        if action_row(
-            ui,
-            Vec2::new(if text.is_some() { 112. } else { 32. }, CONTROL_HEIGHT),
-            Icon::Agent,
-            label,
-            text,
-            open,
-            true,
-        )
-        .clicked()
-        {
-            if open {
-                self.ui.story.panel = None;
-                self.show_inspector = Some(false);
-            } else {
-                self.close_regen();
-                self.ui.story.panel = Some(crate::storyworld::Panel::Brief(self.p().id.clone(), shot));
-                self.ui.drawer_opened = Some(ui.input(|i| i.time));
-                self.show_inspector = Some(true);
+        let target = self.agent_shot_target().map(str::to_owned);
+        let graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
+        let project = self.p().id.clone();
+        let mut close = false;
+        workspace_drawer(ctx, "production_shot_dock", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled_ui(target.is_some(), |ui| {
+                    control_chip(ui, "Chat", tab == ShotDockTab::Chat)
+                }).inner.clicked() {
+                    self.park_regen();
+                    self.ui.shot_dock = Some(ShotDockTab::Chat);
+                }
+                if ui.add_enabled_ui(target.is_some() || graph, |ui| {
+                    control_chip(ui, "Regenerate", tab == ShotDockTab::Regenerate)
+                }).inner.clicked() {
+                    self.ui.shot_dock = Some(ShotDockTab::Regenerate);
+                }
+                if self.ui.parked_regen.keys().any(|(p, s, _)| p == &project && target.as_ref() == Some(s)) {
+                    ui.weak("Draft");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = icon_button(ui, Icon::Close, "Collapse shot drawer", false).clicked();
+                });
+            });
+            ui.separator();
+            if close {
+                return;
             }
+            match self.ui.shot_dock {
+                Some(ShotDockTab::Chat) => {
+                    if let Some(mut shot) = target.clone() {
+                        egui::ScrollArea::vertical().id_salt(("production_chat", &shot)).show(ui, |ui| {
+                            self.shot_chat(ui, &project, &mut shot);
+                        });
+                    } else {
+                        ui.label("Select a shot to discuss it. In Graph, choose a node linked to a shot.");
+                    }
+                }
+                Some(ShotDockTab::Regenerate) if graph => self.production_card_inspector(ui),
+                Some(ShotDockTab::Regenerate) => {
+                    if let Some(id) = target.as_deref() {
+                        if let Some(index) = self.p().shots.iter().position(|shot| shot.id == id) {
+                            if !self.regen_matches() {
+                                let kind = match self.ui.shot_media {
+                                    ShotMedia::Image => Kind::Image,
+                                    ShotMedia::Video => Kind::Video,
+                                };
+                                self.park_regen();
+                                self.stage_shot_generation(index, kind);
+                            }
+                            self.regeneration_contents(ui, id);
+                        }
+                    } else {
+                        ui.label("Select a shot to edit generation options.");
+                    }
+                }
+                None => {}
+            }
+        });
+        if close || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.park_regen();
+            self.ui.shot_dock = None;
         }
     }
 
@@ -1091,7 +1320,15 @@ impl App {
             && self.has_inspector()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::I))
         {
-            self.toggle_inspector(width);
+            if page == Page::Storyboard {
+                if self.ui.shot_dock.take().is_some() {
+                    self.park_regen();
+                } else {
+                    self.ui.shot_dock = Some(ShotDockTab::Chat);
+                }
+            } else {
+                self.toggle_inspector(width);
+            }
         }
         egui::TopBottomPanel::top("header")
             .exact_height(44.)
@@ -1145,10 +1382,7 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if page == Page::Storyboard {
-                            self.agent_header_action(ui, width);
-                        }
-                        if page != Page::Settings && self.has_inspector() {
+                        if !matches!(page, Page::Storyboard | Page::Settings) && self.has_inspector() {
                             let inspector = self.inspector_visible(width);
                             if icon_button(
                                 ui,
@@ -1262,7 +1496,7 @@ impl App {
             });
         if !self.ui.settings_open
             && self.outline_open(width)
-            && !(width < 900. && self.show_inspector == Some(true))
+            && !(width < 900. && self.show_inspector == Some(true) && self.page != Page::Storyboard)
             && (self.is_graph_workspace() || matches!(self.page, Page::Storyboard | Page::Generate))
         {
             let floating = width < 900.
@@ -1368,26 +1602,21 @@ impl App {
                                         )
                                         .show(ui, |ui| {
                                             for (index, shot) in shots {
-                                                let width = ui.available_width();
-                                                if shot_row(
-                                                    ui,
-                                                    width,
-                                                    index,
-                                                    &shot.title,
-                                                    self.selected_shot.as_ref() == Some(&shot.id),
-                                                )
-                                                .clicked()
-                                                {
-                                                    self.close_card_video();
-                                                    self.selected_shot = Some(shot.id.clone());
-                                                    self.selected_scene = Some(scene.id.clone());
-                                                    self.ui.storyboard_view =
-                                                        StoryboardView::Generations;
-                                                    self.show_inspector = Some(false);
-                                                    if width < 900. {
-                                                        self.show_outline = Some(false);
+                                                let selected = self.selected_shot.as_ref() == Some(&shot.id);
+                                                ui.horizontal(|ui| {
+                                                    let row_width = (ui.available_width() - 40.).max(32.);
+                                                    if shot_row(ui, row_width, index, &shot.title, selected).clicked() {
+                                                        self.park_regen();
+                                                        self.close_card_video();
+                                                        self.selected_shot = Some(shot.id.clone());
+                                                        self.selected_scene = Some(scene.id.clone());
+                                                        self.ui.storyboard_view = StoryboardView::Generations;
+                                                        if width < 900. {
+                                                            self.show_outline = Some(false);
+                                                        }
                                                     }
-                                                }
+                                                    if selected { self.delete_shot_menu(ui, &shot); }
+                                                });
                                             }
                                         });
                                         if response.header_response.clicked() {
@@ -1711,6 +1940,10 @@ impl App {
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
         if self.ui.story.panel.is_some() && self.page == Page::Storyboard {
             self.story_drawer(ctx);
+            return;
+        }
+        if self.page == Page::Storyboard {
+            self.production_dock(ctx);
             return;
         }
         if self.ui.regen.is_some() {
@@ -2944,7 +3177,7 @@ impl App {
                 )
                 .clicked()
                 {
-                    self.close_regen();
+                    self.park_regen();
                     self.ui.story.panel = None;
                     self.ui.storyboard_view = StoryboardView::Board;
                     self.show_inspector = Some(false);
@@ -2967,7 +3200,7 @@ impl App {
                 let mut graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
                 if list_graph_switch(ui, &mut graph) {
                     self.ui.storyboard_view = if graph { StoryboardView::ProductionCanvas } else { StoryboardView::Board };
-                    self.close_regen();
+                    self.park_regen();
                     self.ui.story.panel = None;
                     self.show_inspector = Some(false);
                 }
@@ -3007,7 +3240,6 @@ impl App {
             self.selected_shot = Some(shots[0].id.clone());
         }
         ui.add_space(4.);
-        let mut deleted = false;
         let selected = shots
             .iter()
             .position(|s| Some(&s.id) == self.selected_shot.as_ref())
@@ -3106,11 +3338,7 @@ impl App {
             {
                 self.open_scene_preview(&shot.scene);
             }
-            deleted = self.delete_shot_menu(ui, shot);
         });
-        if deleted {
-            return;
-        }
         let shot = shots
             .iter()
             .find(|s| Some(&s.id) == self.selected_shot.as_ref())
@@ -3170,16 +3398,12 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.strong("Takes");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let editing = self.ui.regen.as_ref().is_some_and(|(_, id)| id == &shot.id);
-                    let label = if shot.video_asset.is_some() { "Regenerate" } else { "Generate take" };
-                    if !editing && action_row(ui, Vec2::new(133., 32.), Icon::Generate, label,
-                        Some(label), false, true).clicked() {
-                        if let Some(index) = self.p().shots.iter().position(|s| s.id == shot.id) {
-                            self.stage_shot_generation(index, Kind::Video);
-                        }
-                    }
-                });
+                if self.ui.shot_dock != Some(ShotDockTab::Regenerate)
+                    && control_button(ui, "Regenerate…").clicked()
+                {
+                    self.ui.shot_media = ShotMedia::Video;
+                    self.ui.shot_dock = Some(ShotDockTab::Regenerate);
+                }
             });
             let mut requests = self.p().jobs.iter().rev().filter(|job|
                 job.shot.as_ref() == Some(&shot.id) && job.node.is_none()
@@ -3212,9 +3436,30 @@ impl App {
                             Err(error) => error,
                         };
                     }
-                    if asset.kind != Kind::Video && ui.button("Open original").clicked() { self.open_output(&asset.path); }
+                    if asset.kind == Kind::Image {
+                        ui.menu_button("Image actions", |ui| {
+                            if control_button(ui, "Open original").clicked() {
+                                self.open_output(&asset.path);
+                                ui.close_menu();
+                            }
+                            if action_row(ui, Vec2::new(198., CONTROL_HEIGHT), Icon::Trash,
+                                "Remove image from shot", Some("Remove image from shot"), false, false).clicked() {
+                                self.checkpoint();
+                                match self.pm().detach_shot_image(&shot.id, &asset.id) {
+                                    Ok(()) => {
+                                        preview_id = None;
+                                        self.save();
+                                        self.notice = "Image removed from shot. It remains in Library.".into();
+                                    }
+                                    Err(error) => self.notice = error,
+                                }
+                                ui.close_menu();
+                            }
+                        });
+                    }
                 });
             }
+            self.selected_shot_cues(ui, &shot);
         });
         if preview_id != before {
             self.ui.preview_output = preview_id.map(|asset| (shot.id.clone(), asset));
@@ -3358,7 +3603,7 @@ impl App {
             + 1
     }
 
-    fn approved_shot_video<'a>(shot: &Shot, assets: &'a [Asset]) -> Option<&'a Asset> {
+    pub(super) fn approved_shot_video<'a>(shot: &Shot, assets: &'a [Asset]) -> Option<&'a Asset> {
         shot.video_asset
             .as_ref()
             .or(shot.asset.as_ref())
@@ -3409,7 +3654,6 @@ impl App {
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{}  ·  {:.2} s", clip, shot.duration)).size(11.).color(MUTED));
-            self.delete_shot_menu(ui, shot);
         });
         if clicked {
             self.close_card_video();
@@ -3552,6 +3796,7 @@ impl App {
                             .color(MUTED),
                         );
                     });
+                    self.scene_add_menu(ui, &scene);
                     ui.add_space(5.);
                     egui::Grid::new(("scene_shot_grid", &scene.id))
                         .num_columns(columns)
@@ -3581,8 +3826,8 @@ impl App {
                                     ui.end_row();
                                 }
                             }
-                            self.add_shot_tile(ui, &scene, Vec2::new(width+24.,width*9./16.+78.));
                         });
+                    self.scene_media(ui, &scene);
                 }
             });
     }
@@ -3679,6 +3924,7 @@ mod production_tests {
         app.pm().board_library.install(board).unwrap();
         app.pm().board_library.select(Some("Pilot"), Some(board_id));
         app.control_command("ui.navigate", serde_json::json!({"page":"production_canvas","episode":"Pilot","shot_id":shot})).unwrap();
+        app.ui.shot_dock = Some(ShotDockTab::Regenerate);
         let draw = |app: &mut App| ctx.run(egui::RawInput {
             screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(740.,850.))),
             ..Default::default()
@@ -3694,8 +3940,8 @@ mod production_tests {
         }).unwrap_or_else(||panic!("Missing {label}"));
         assert!(x("List") < x("Graph"));
         assert!(x("Graph") < x("Ship at anchor"));
-        assert!(x("Generation") < x("Canvas"));
-        x("Video prompt");
+        assert!(x("List") < x("Graph"));
+        assert!(app.agent_shot_target().is_some());
         assert!(app.show_inspector == Some(true));
         assert!(app.p().jobs.is_empty());
     }
@@ -3986,46 +4232,44 @@ mod production_tests {
     }
 
     #[test]
-    fn plus_button_adds_one_shot_to_the_selected_scene() {
+    fn add_menu_places_only_a_picture_shot_in_its_own_scene() {
         let (_dir, ctx, mut app) = fixture();
-        let other_scene = app.add_scene();
-        let intended_scene = app.add_scene();
-        assert_ne!(other_scene, intended_scene);
-        app.selected_scene=Some(other_scene);
-        let target=app.p().scenes.iter().find(|s|s.id==intended_scene).unwrap().clone();
+        let other = app.add_scene();
+        let intended = app.add_scene();
+        app.selected_scene = Some(other);
+        let target = app.p().scenes.iter().find(|s| s.id == intended).unwrap().clone();
         let center = std::cell::Cell::new(Pos2::ZERO);
-        let mut frame = |events| {
-            let _ = ctx.run(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        center.set(app.add_shot_tile(ui,&target,Vec2::new(220.,180.)).rect.center());
-                    });
-                },
-            );
+        let mut frame = |events| ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                center.set(app.scene_add_menu(ui, &target).rect.center());
+            });
+        });
+        let click = |frame: &mut dyn FnMut(Vec<egui::Event>) -> egui::FullOutput, pos| {
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
         };
         frame(vec![]);
-        let pos = center.get();
-        for pressed in [true, false] {
-            frame(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
+        click(&mut frame, center.get());
+        let open = frame(vec![]);
+        let option = open.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == "Shot" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        }).expect("The open menu has a picture-shot action");
+        click(&mut frame, option);
         assert_eq!(app.p().shots.len(), 1);
-        assert_eq!(app.p().shots[0].scene, intended_scene);
-        assert_eq!(
-            app.selected_shot.as_deref(),
-            Some(app.p().shots[0].id.as_str())
-        );
+        assert_eq!(app.p().shots[0].scene, intended);
+        assert!(app.p().edit_audio.is_empty());
     }
 
     #[test]

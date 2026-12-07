@@ -1535,6 +1535,7 @@ fn mutate_document(
                     .transpose()?
                     .unwrap_or_default(),
                 locator: None,
+                reference_assets: Vec::new(),
             };
             let result = json!({"scene_id":scene.id,"scene":scene});
             p.scenes.push(scene);

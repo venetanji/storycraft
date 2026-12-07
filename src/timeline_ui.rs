@@ -243,6 +243,19 @@ impl App {
     }
 
     fn add_timeline_audio(&mut self, asset: &Asset, role: AudioRole, start: u64) -> bool {
+        self.add_audio_in_scope(asset, role, start, self.audio_scope())
+    }
+
+    pub(crate) fn add_scene_audio(&mut self, scene: &str, asset: &Asset, role: AudioRole) -> bool {
+        if !self.p().scenes.iter().any(|s| s.id == scene) {
+            return false;
+        }
+        self.add_audio_in_scope(asset, role, 0, AudioScope::Scene(scene.into()))
+    }
+
+    fn add_audio_in_scope(
+        &mut self, asset: &Asset, role: AudioRole, start: u64, scope: AudioScope,
+    ) -> bool {
         let media = filmcraft::managed_audio(&self.root, asset).and_then(|path| {
             let sha = filmcraft::verify_audio(&path, asset, asset.sha256.as_deref())?;
             Ok((sha, filmcraft::audio_frames(&path, asset)?))
@@ -256,7 +269,7 @@ impl App {
         };
         let clip = AudioPlacement {
             id: id(),
-            scope: self.audio_scope(),
+            scope,
             asset_id: asset.id.clone(),
             sha256,
             role,
