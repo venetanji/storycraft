@@ -41,11 +41,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Concepts");
             ui.add_space(8.);
-            ui.selectable_value(&mut self.ui.story.graph, false, "List");
-            if ui
-                .selectable_value(&mut self.ui.story.graph, true, "Graph")
-                .changed()
-            {
+            if interface::list_graph_switch(ui, &mut self.ui.story.graph) && self.ui.story.graph {
                 self.ui.story.canvas.recenter = true;
             }
         });

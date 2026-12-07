@@ -282,10 +282,8 @@ session's tool catalog; the connected provider schemas were used directly.
 ### Choose canvases in Storycraft
 
 Open **Concepts → Graph** and choose the canvas for the project's concepts. The
-native story graph remains available in the same picker. Under **Storyboard →
-Production canvas**, choose an episode, then link one or more saved canvases.
-Each episode remembers its active canvas. Select a card bound to a native shot
-and choose **Open shot** to return to that shot's storyboard details.
+native story graph remains available in the same picker. Under **Production → Graph**, choose an episode, then link one or more saved canvases.
+Each episode remembers its active canvas. Select a bound shot to edit its image or video generation options in the right panel. Choose **Open shot** to browse its takes.
 
 **Load canvas** accepts a Studio canvas URL or ID through the configured Studio
 MCP connection. It also opens an exported canvas plan, story graph manifest or

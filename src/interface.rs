@@ -154,6 +154,13 @@ pub(super) fn paint_reference(ui: &egui::Ui, path: &str, frame: Rect) {
     paint_thumbnail(ui, path, frame);
 }
 
+pub(super) fn list_graph_switch(ui: &mut egui::Ui, graph: &mut bool) -> bool {
+    let old = *graph;
+    ui.selectable_value(graph, false, "List");
+    ui.selectable_value(graph, true, "Graph");
+    *graph != old
+}
+
 pub(super) fn paint_canvas_card(
     painter: &egui::Painter,
     rect: Rect,
@@ -820,7 +827,7 @@ fn model_name(model: &str) -> &str {
 
 impl App {
     pub(super) fn has_inspector(&self) -> bool {
-        (self.page == Page::Storyboard && self.ui.storyboard_view != StoryboardView::ProductionCanvas)
+        self.page == Page::Storyboard
             || self.page == Page::Generate
             || (self.page == Page::Canvas
                 && (self.design.view == design_library::DesignView::Project
@@ -831,10 +838,9 @@ impl App {
                     })))
     }
 
-    pub(super) fn split_concepts(&self, width: f32) -> bool {
-        self.page == Page::Canvas
-            && self.design.view == design_library::DesignView::Library
-            && width >= 520.
+    pub(super) fn split_inspector(&self, width: f32) -> bool {
+        width >= 520. && ((self.page == Page::Canvas && self.design.view == design_library::DesignView::Library)
+            || (self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas))
     }
 
     fn inspector_visible(&self, width: f32) -> bool {
@@ -1532,7 +1538,7 @@ impl App {
         let panel = egui::SidePanel::right("inspector");
         let panel = if compact {
             panel
-                .exact_width(if self.split_concepts(ctx.screen_rect().width()) {
+                .exact_width(if self.split_inspector(ctx.screen_rect().width()) {
                     (ctx.available_rect().width() * 0.48).clamp(230., 320.)
                 } else {
                     ctx.available_rect().width()
@@ -1550,8 +1556,13 @@ impl App {
         panel.frame(panel_frame()).show(ctx, |ui| {
                 if self.ui.settings_open { ui.disable(); }
                 let concepts = self.page == Page::Canvas && self.design.view == design_library::DesignView::Library;
-                if (compact || concepts) && ui.button(if concepts { "Close panel" } else { "Back to workspace" }).clicked() {
+                let production_graph = self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas;
+                if (compact || concepts || production_graph) && ui.button(if concepts || production_graph { "Close panel" } else { "Back to workspace" }).clicked() {
                     self.show_inspector = Some(false);
+                    return;
+                }
+                if production_graph {
+                    self.production_card_inspector(ui);
                     return;
                 }
                 if self.page == Page::Storyboard {
@@ -1724,7 +1735,7 @@ impl App {
         }
     }
 
-    fn shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
+    pub(super) fn shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
         let shot = self.p().shots[index].clone();
         ui.add(egui::Label::new(RichText::new(&shot.title).size(16.).strong()).wrap());
         ui.label(
@@ -2740,22 +2751,8 @@ impl App {
     }
 
     pub(super) fn storyboard(&mut self, ui: &mut egui::Ui) {
-        if self.ui.storyboard_view == StoryboardView::ProductionCanvas {
-            ui.horizontal(|ui| {
-                if ui.button("Back to storyboard").clicked() {
-                    self.ui.storyboard_view = StoryboardView::Board;
-                }
-                ui.heading("Production canvas");
-            });
-            if let Some(id) = self.board_picker(ui, true) {
-                self.draw_imported_board(ui, &id);
-            } else {
-                ui.label("Choose a saved canvas or load one for this episode.");
-            }
-            return;
-        }
         let focused = self.ui.storyboard_view == StoryboardView::Generations;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if focused {
                 if action_row(
                     ui,
@@ -2786,21 +2783,32 @@ impl App {
                     ui.heading("Shot");
                 }
             } else {
-                ui.heading("Storyboard");
-                if ui.button("Production canvas").clicked() {
-                    self.ui.storyboard_view = StoryboardView::ProductionCanvas;
+                ui.heading("Production");
+                ui.add_space(8.);
+                let mut graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
+                if list_graph_switch(ui, &mut graph) {
+                    self.ui.storyboard_view = if graph { StoryboardView::ProductionCanvas } else { StoryboardView::Board };
                     self.close_regen();
                     self.ui.story.panel = None;
+                    self.show_inspector = Some(false);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Add shot").clicked() {
-                        self.add_shot();
-                    }
-                });
+                if !graph {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Add shot").clicked() { self.add_shot(); }
+                    });
+                }
             }
         });
         ui.add_space(4.);
         ui.separator();
+        if self.ui.storyboard_view == StoryboardView::ProductionCanvas {
+            if let Some(id) = self.board_picker(ui, true) {
+                self.draw_imported_board(ui, &id);
+            } else {
+                ui.label("Choose a saved canvas or load one for this episode.");
+            }
+            return;
+        }
         if self.ui.storyboard_view == StoryboardView::Board {
             self.storyboard_board(ui);
             return;
@@ -3449,6 +3457,40 @@ mod production_tests {
         let store = store::Store::open(&directory.path().join("workspace.sqlite")).unwrap();
         let app = App::with_context(&ctx, directory.path().into(), store, Workspace::default());
         (directory, ctx, app)
+    }
+
+    #[test]
+    fn production_graph_and_shot_generation_options_share_the_window() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Storyboard;
+        app.ui.storyboard_view = StoryboardView::ProductionCanvas;
+        app.add_shot();
+        let shot = app.selected_shot.clone().unwrap();
+        let board_id = id();
+        let board = serde_json::from_value(serde_json::json!({
+            "id":board_id,"title":"Episode board","groups":[],
+            "cards":[{"id":"card","name":"Ship at anchor","kind":"video","xy":[0,0],"local_shot":shot}]
+        })).unwrap();
+        app.pm().board_library.install(board).unwrap();
+        app.pm().board_library.select(Some("Pilot"), Some(board_id));
+        app.control_command("ui.navigate", serde_json::json!({"page":"production_canvas","episode":"Pilot","shot_id":shot})).unwrap();
+        let draw = |app: &mut App| ctx.run(egui::RawInput {
+            screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(740.,850.))),
+            ..Default::default()
+        },|ctx| {
+            app.inspector(ctx);
+            egui::CentralPanel::default().show(ctx,|ui| app.storyboard(ui));
+        });
+        draw(&mut app);
+        let frame = draw(&mut app);
+        let x = |label:&str| frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text()==label => Some(t.pos.x),
+            _=>None
+        }).unwrap_or_else(||panic!("Missing {label}"));
+        assert!(x("List") < x("Graph"));
+        assert!(x("Graph") < x("Video model"));
+        assert!(app.show_inspector == Some(true));
+        assert!(app.p().jobs.is_empty());
     }
 
     #[test]

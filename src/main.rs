@@ -1613,7 +1613,7 @@ impl eframe::App for App {
                         ui.disable();
                     }
                     if ctx.screen_rect().width() < 900.
-                        && !self.split_concepts(ctx.screen_rect().width())
+                        && !self.split_inspector(ctx.screen_rect().width())
                         && self.show_inspector == Some(true)
                         && self.has_inspector()
                     {

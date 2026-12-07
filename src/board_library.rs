@@ -169,6 +169,7 @@ pub(super) struct BoardUi {
     new_episode: String,
     source: String,
     view_key: String,
+    pub(super) focus_shot: Option<String>,
     selected: Option<String>,
     pan: Vec2,
     zoom: f32,
@@ -520,6 +521,58 @@ fn fit(view: &mut BoardUi, screen: Rect, bounds: Rect) {
 }
 
 impl App {
+    pub(super) fn production_card_inspector(&mut self, ui: &mut egui::Ui) {
+        let state = &self.ui.boards;
+        let card = self
+            .p()
+            .board_library
+            .episodes
+            .get(&state.episode)
+            .and_then(|episode| episode.active.as_ref())
+            .filter(|id| *id == &state.view_key)
+            .and_then(|id| self.p().board_library.boards.iter().find(|b| &b.id == id))
+            .and_then(|b| {
+                b.cards
+                    .iter()
+                    .find(|c| Some(&c.id) == state.selected.as_ref())
+            });
+        let Some(card) = card else {
+            ui.label("Select a shot on the graph to edit its generation options.");
+            return;
+        };
+        if let Some(index) = card
+            .local_shot
+            .as_ref()
+            .and_then(|id| self.p().shots.iter().position(|s| &s.id == id))
+        {
+            self.shot_inspector(ui, index);
+            return;
+        }
+        if let Some(index) = card
+            .local_concept
+            .as_ref()
+            .and_then(|id| self.p().nodes.iter().position(|n| &n.id == id))
+        {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                self.concept_inspector(ui, index);
+                self.concept_library_controls(ui, index);
+            });
+            return;
+        }
+        ui.heading(&card.name);
+        ui.weak(&card.kind);
+        ui.hyperlink_to(
+            "Open in Studio",
+            format!(
+                "https://bfl-studio.preview.bfl.ai/canvas?project={}",
+                state.view_key
+            ),
+        );
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(&card.text);
+        });
+    }
+
     pub(super) fn draw_imported_board(&mut self, ui: &mut egui::Ui, id: &str) {
         let project = &self.w.projects[self.w.active];
         let Some(board) = project.board_library.boards.iter().find(|b| b.id == id) else {
@@ -567,6 +620,22 @@ impl App {
         } else {
             None
         };
+        if let Some(shot) = view.focus_shot.take() {
+            if let Some(c) = board
+                .cards
+                .iter()
+                .find(|c| c.local_shot.as_ref() == Some(&shot))
+            {
+                view.selected = Some(c.id.clone());
+                focus = Some(geometry[c.id.as_str()].0.expand(100.));
+                self.show_inspector = Some(true);
+                self.ui.shot_media = if c.kind == "image" {
+                    interface::ShotMedia::Image
+                } else {
+                    interface::ShotMedia::Video
+                };
+            }
+        }
         let mut open_shot = None;
         ui.horizontal_wrapped(|ui| {
             if ui.button("Fit canvas").clicked() {
@@ -713,6 +782,16 @@ impl App {
                 view.selected = Some(c.id.clone());
                 if self.page == Page::Canvas {
                     open_concept.clone_from(&c.local_concept);
+                }
+                if self.page == Page::Storyboard {
+                    self.show_inspector = Some(true);
+                    if c.local_shot.is_some() {
+                        self.ui.shot_media = if c.kind == "image" {
+                            interface::ShotMedia::Image
+                        } else {
+                            interface::ShotMedia::Video
+                        };
+                    }
                 }
                 if let Some(shot) = &c.local_shot {
                     self.selected_shot = Some(shot.clone());

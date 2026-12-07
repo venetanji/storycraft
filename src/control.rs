@@ -800,6 +800,9 @@ impl App {
                     .unwrap_or_default();
                 self.selected_shot = Some(shot.into());
                 self.selected_scene = None;
+                if params["page"] == "production_canvas" {
+                    self.ui.boards.focus_shot = Some(shot.into());
+                }
                 if page == Page::Sequencer {
                     self.sequence_select_shot(shot)?;
                 }
