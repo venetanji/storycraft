@@ -47,8 +47,10 @@ with explicit file limits and replay behavior, instead of only raising that cap.
 
 The same icon rail leads to Production, Sequencer, Concepts and Library.
 On narrow windows, the icons retain their tooltips and keyboard focus.
-Settings keeps the current workspace open behind it; **Back** or **Escape**
-returns to it. Agent drawer links open the Agent settings page, not Generation. Forms follow
+Settings keeps the current workspace open behind it. **General** holds project,
+generation, and local preferences; **Agent** holds the chat controller and
+connections. A chat setup shortcut opens the Agent tab. Close Settings or press
+**Escape** to return to the workspace. Forms follow
 the FigCraft layout: aligned labels and fields, a 12-point text inset, and
 42-point single-line controls. At narrow widths, the columns stack.
 **Settings → Local data → Reduce motion** disables the drawer reveal and uses a
