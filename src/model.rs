@@ -361,7 +361,7 @@ pub struct Job {
 impl Job {
     pub fn status_label(&self) -> &str {
         if self.status == "awaiting_agent" {
-            "Waiting for MCP agent"
+            if self.mcp.as_ref().is_some_and(|m| m.desktop) { "Confirmed for Studio" } else { "Waiting for MCP agent" }
         } else if self.backend == Backend::BflStudio
             && self.status == "completed"
             && !self.downloaded
@@ -371,11 +371,15 @@ impl Job {
             &self.status
         }
     }
+    pub fn ready_for_studio_import(&self) -> bool {
+        self.status == "completed" && !self.downloaded && self.mcp.as_ref().and_then(|m| m.receipt.as_ref())
+            .is_some_and(|r| r.state == "completed" && r.request_id.is_some() && !r.output_ids.is_empty())
+    }
     pub fn reserves_target(&self) -> bool {
         self.detached_reason.is_none()
             && (!self.terminal()
                 || self.status == "submission_unknown"
-                || (self.status == "completed" && !self.downloaded))
+                || (self.status == "completed" && !self.downloaded && !self.ready_for_studio_import()))
     }
     pub fn terminal(&self) -> bool {
         matches!(

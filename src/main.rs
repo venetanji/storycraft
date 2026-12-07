@@ -34,6 +34,7 @@ mod output;
 mod preview;
 mod project_io;
 mod regenerate;
+mod desktop_generation;
 mod scene_locator;
 mod sequence;
 mod sequencer_ui;
@@ -87,6 +88,7 @@ enum Event {
     ControlExported(String, Result<serde_json::Value, String>),
     ControlBoundary(String, Result<continuity::BoundaryResult, String>),
     ConceptAudioFinished(Result<Asset, String>),
+    DesktopGenerationFinished(String, String, Result<(), String>),
     FileFinished(String, Result<Option<file_tasks::Output>, String>),
     McpImported {
         project: String,
@@ -282,7 +284,7 @@ impl App {
             concept_audio: Default::default(),
         };
         match control::Controller::start(&app.root, app.tx.clone()) {
-            Ok(controller) => app.controller = Some(controller),
+            Ok(controller) => { app.controller = Some(controller); app.resume_studio_workers(); },
             Err(error) => app.notice = format!("MCP control unavailable: {error}"),
         }
         app
@@ -408,6 +410,7 @@ impl App {
         self.ui.story.panel = None;
         self.ui.drawer_opened = None;
         let shot = self.p().shots[index].clone();
+        self.selected_shot = Some(shot.id.clone());
         let anchor = self
             .p()
             .assets
@@ -547,6 +550,56 @@ impl App {
         self.pm().shots.insert(insert,shot);
         self.save();
     }
+    fn delete_scene_shot(&mut self, scene: &str, shot_id: &str) -> bool {
+        let Some(index) = self.p().shots.iter().position(|s| s.scene == scene && s.id == shot_id) else {
+            return false;
+        };
+        let before = self.p().clone();
+        let project = self.pm();
+        project.shots.remove(index);
+        for shot in &mut project.shots {
+            if shot.continuity.as_ref().is_some_and(|c| c.previous_shot_id == shot_id) {
+                shot.continuity = None;
+            }
+        }
+        if let Some(node) = project.nodes.iter().find(|n| n.shot_id.as_deref() == Some(shot_id)) {
+            let node_id = node.id.clone();
+            project.remove_node(&node_id);
+        }
+        for card in project.board_library.boards.iter_mut().flat_map(|b| &mut b.cards) {
+            if card.local_shot.as_deref() == Some(shot_id) {
+                card.local_shot = None;
+            }
+        }
+        if !self.save() {
+            *self.pm() = before;
+            return false;
+        }
+        // A canvas undo snapshot can otherwise restore a node bound to the deleted shot.
+        self.undo.clear();
+        self.redo.clear();
+        if self.ui.regen.as_ref().is_some_and(|(_, id)| id == shot_id) {
+            self.close_regen();
+        }
+        if self.generation_shot.as_deref() == Some(shot_id) {
+            self.generation_shot = None;
+            self.preparing = None;
+            self.prepared = None;
+            self.confirm = false;
+        }
+        if self.selected_shot.as_deref() == Some(shot_id) {
+            let shots = &self.p().shots;
+            self.selected_shot = shots[index..].iter().chain(shots[..index].iter().rev())
+                .find(|s| s.scene == scene && !s.black_gap).map(|s| s.id.clone());
+            self.ui.preview_output = None;
+            if self.selected_shot.is_none() && self.ui.storyboard_view == interface::StoryboardView::Generations {
+                self.selected_scene = Some(scene.to_owned());
+                self.ui.storyboard_view = interface::StoryboardView::Board;
+            }
+        }
+        true
+    }
+
     fn import_script(&mut self) {
         let scene = self.selected_scene.clone().or_else(|| {
             self.p()
@@ -737,11 +790,26 @@ impl App {
             self.notice = "Review the generation inputs again before submitting.".into();
             return;
         };
-        if let Err(error) = self.submit_prepared(prepared) {
+        if let Err(error) = self.submit_gui_prepared(prepared) {
             self.notice = error;
         }
     }
     fn submit_prepared(&mut self, prepared: PreparedGeneration) -> Result<String, String> {
+        self.queue_prepared(prepared, false)
+    }
+    fn submit_gui_prepared(&mut self, prepared: PreparedGeneration) -> Result<String, String> {
+        let project = prepared.project.clone();
+        let studio = prepared.backend == Backend::BflStudio;
+        if studio && self.controller.is_none() {
+            return Err("Open the native document owner with its Studio MCP bridge before confirming generation.".into());
+        }
+        let token = self.queue_prepared(prepared, studio)?;
+        if studio {
+            self.start_studio_worker(&project, &token, true);
+        }
+        Ok(token)
+    }
+    fn queue_prepared(&mut self, prepared: PreparedGeneration, desktop: bool) -> Result<String, String> {
         if cfg!(windows) && prepared.backend == Backend::BflStudio {
             return Err(platform::WINDOWS_STUDIO.into());
         }
@@ -802,6 +870,7 @@ impl App {
         }
         let project = prepared.project.clone();
         let submission_id = prepared.request.submission_id.clone();
+        let selected_at_submit = control_mcp::selection(document, prepared.shot.as_deref(), prepared.node.as_deref(), &prepared.request.kind);
         let job = Job {
             id: submission_id.clone(),
             kind: prepared.request.kind.clone(),
@@ -828,6 +897,8 @@ impl App {
             character_sheet: prepared.request.character_sheet.clone(),
             mcp: (self.w.backend == Backend::BflStudio).then(|| {
                 Box::new(control_mcp::McpJob {
+                    desktop,
+                    selected_at_submit: Some(selected_at_submit),
                     request: prepared.request.clone(),
                     ..Default::default()
                 })
@@ -931,6 +1002,7 @@ impl App {
     fn events(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
+                Event::DesktopGenerationFinished(project, prep, result) => self.finish_studio_worker(&project, &prep, result),
                 Event::ConceptAudioFinished(result) => self.finish_concept_audio(result),
                 Event::FileFinished(token, result) => self.finish_file_task(&token, result),
                 Event::Control(call) => self.handle_control_call(call),
@@ -960,7 +1032,15 @@ impl App {
                             if self.ui.regen.is_some() && self.ui.submit_draft.as_deref()==Some(&token) {
                                 self.ui.submit_draft=None;
                                 if self.regen_matches() {
-                                    match self.submit_prepared(prepared) { Ok(_)=>self.close_regen(),Err(e)=>self.notice=e }
+                                    match self.submit_gui_prepared(prepared) {
+                                        Ok(_) => {
+                                            self.close_regen();
+                                            if self.ui.storyboard_view == interface::StoryboardView::ProductionCanvas {
+                                                self.show_inspector = Some(true);
+                                            }
+                                        }
+                                        Err(error) => self.notice = error,
+                                    }
                                 } else {self.close_regen();}
                                 continue;
                             }
@@ -1233,6 +1313,10 @@ impl App {
     }
     fn fetch_for(&mut self, pid: String, j: Job) {
         if j.backend == Backend::BflStudio {
+            if j.mcp.as_ref().is_some_and(|m| m.receipt.is_some()) {
+                self.start_studio_worker(&pid, &j.submission_id, false);
+                return;
+            }
             self.notice="The Studio MCP agent downloads the result and imports it with its original receipt.".into();
             return;
         }
@@ -1355,6 +1439,7 @@ impl App {
                             RichText::new(format!("{} / {}", j.kind.label(), status)).strong(),
                         );
                         if j.status == "completed"
+                            && j.mcp.is_none()
                             && !j.downloaded
                             && ui
                                 .add_enabled(
@@ -1373,7 +1458,9 @@ impl App {
                     if !j.download_error.is_empty() {
                         ui.add(egui::Label::new(&j.download_error).wrap());
                     }
-                    if j.status=="awaiting_agent" {
+                    let project_id = self.p().id.clone();
+                    self.studio_job_action(ui, &project_id, &j);
+                    if j.status=="awaiting_agent" && !j.mcp.as_ref().is_some_and(|m|m.desktop) {
                         ui.small("Ask the connected agent to process Storycraft's pending MCP requests. No unattended worker is running.");
                         if j.mcp.as_ref().is_some_and(|mcp|mcp.call.is_none())&&ui.button("Cancel queued request").clicked() {
                             match self.control_mcp("generation.mcp_cancel",serde_json::json!({"operation_id":format!("cancel-{}",j.submission_id),"project_id":self.p().id,"preparation_id":j.submission_id,"confirm":true})) {

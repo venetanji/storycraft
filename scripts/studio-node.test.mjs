@@ -103,3 +103,11 @@ test('supplied video becomes editable generator without changing selection, geom
   assert.equal(s.generatable,true);assert.equal(s.selected,'take1');
   assert.deepEqual(s.node.position,{x:40,y:30});assert.deepEqual(s.node.inputs,['ref']);
 });
+
+test('requested compatibility hydration reads aliases by stable ID from the board outline',async()=>{
+  const f=fixture();
+  const call=(name,args)=>args.section?f.call(name,args):Promise.resolve({
+    projectId:'board',nodes:[{id:'ref',name:'Different from alias',alias:'storm-rig'}, {id:'note',kind:'text'}]});
+  const result=await operate(call,{...base,action:'read',includeAliases:true});
+  assert.deepEqual(result.aliases,{ref:'storm-rig'});
+});

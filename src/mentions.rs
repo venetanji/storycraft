@@ -228,9 +228,9 @@ fn highlighted_prompt_editor(
     };
     interface::text_area(text)
         .id(editor_id)
-        .min_size(Vec2::new(0., 155.))
+        .min_size(Vec2::new(0., 230.))
         .desired_width(f32::INFINITY)
-        .desired_rows(7)
+        .desired_rows(12)
         .hint_text("Describe the shot. Type @ to attach a concept image...")
         .layouter(&mut layouter)
         .show(ui)
@@ -256,6 +256,167 @@ fn suggestion_cursor(output: &egui::text_edit::TextEditOutput) -> Option<usize> 
         })
 }
 
+fn suggestion_keys(ui: &mut egui::Ui, active: bool) -> (bool, bool, bool, bool) {
+    if active {
+        ui.input_mut(|input| {
+            (
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            )
+        })
+    } else {
+        (false, false, false, false)
+    }
+}
+
+fn suggestion_area(
+    ui: &egui::Ui,
+    popup_id: egui::Id,
+    editor_rect: Rect,
+) -> (egui::Area, egui::Frame, f32, f32) {
+    let ctx = ui.ctx();
+    let screen = ctx.screen_rect().shrink(4.);
+    let mut anchor = editor_rect.intersect(ui.clip_rect());
+    if let Some(transform) = ctx.layer_transform_to_global(ui.layer_id()) {
+        anchor = transform * anchor;
+    }
+    let below = (screen.bottom() - anchor.bottom() - 4.).max(0.);
+    let above = (anchor.top() - screen.top() - 4.).max(0.);
+    let opens_below = below >= 190. || below >= above;
+    let (position, pivot, available_height) = if opens_below {
+        (
+            anchor.left_bottom() + Vec2::new(0., 4.),
+            egui::Align2::LEFT_TOP,
+            below,
+        )
+    } else {
+        (
+            anchor.left_top() - Vec2::new(0., 4.),
+            egui::Align2::LEFT_BOTTOM,
+            above,
+        )
+    };
+    let frame = egui::Frame::popup(ui.style());
+    let margins = frame.total_margin().sum();
+    let width = anchor.width().max(280.).min(screen.width());
+    let inner_width = (width - margins.x).max(0.);
+    let list_height = (available_height
+        - margins.y
+        - ui.text_style_height(&egui::TextStyle::Small)
+        - ui.spacing().item_spacing.y)
+        .clamp(0., 150.);
+    let area = egui::Area::new(popup_id)
+        .kind(egui::UiKind::Popup)
+        .order(egui::Order::Foreground)
+        .movable(false)
+        .sense(egui::Sense::hover())
+        .fixed_pos(position)
+        .pivot(pivot)
+        .default_width(width)
+        .constrain_to(screen);
+    (area, frame, inner_width, list_height)
+}
+
+pub(super) fn canvas_prompt_editor(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    editor_id: egui::Id,
+    choices: &[(String, String, String)],
+) -> Option<String> {
+    let popup_id = editor_id.with("canvas_mentions");
+    let previous = ui.data_mut(|d| d.get_temp::<Suggestions>(popup_id));
+    let focused = ui.memory(|m| m.has_focus(editor_id));
+    let (accept, escape, down, up) = suggestion_keys(ui, previous.is_some() && focused);
+    let mut output = interface::text_area(text)
+        .id(editor_id)
+        .desired_rows(12)
+        .desired_width(f32::INFINITY)
+        .show(ui);
+    let over = previous.as_ref().is_some_and(|p| {
+        ui.ctx()
+            .pointer_hover_pos()
+            .is_some_and(|pos| p.rect.contains(pos))
+    });
+    let query = suggestion_cursor(&output).and_then(|cursor| query(text, cursor));
+    if escape || !(output.response.has_focus() || over) || query.is_none() {
+        if escape {
+            output.response.surrender_focus();
+        }
+        ui.data_mut(|d| d.remove::<Suggestions>(popup_id));
+        return None;
+    }
+    let (range, search) = query.unwrap();
+    let mut matching: Vec<_> = choices
+        .iter()
+        .filter(|(_, name, alias)| {
+            alias.to_lowercase().contains(&search) || name.to_lowercase().contains(&search)
+        })
+        .collect();
+    matching.sort_by_key(|(_, _, alias)| !alias.to_lowercase().starts_with(&search));
+    let count = matching.len();
+    let mut selected = previous
+        .filter(|p| p.search == search)
+        .map_or(0, |p| p.selected)
+        .min(count.saturating_sub(1));
+    if down && count > 0 {
+        selected = (selected + 1) % count;
+    }
+    if up && count > 0 {
+        selected = (selected + count - 1) % count;
+    }
+    let (area, frame, width, height) = suggestion_area(ui, popup_id, output.response.rect);
+    let mut picked = None;
+    let panel = area.show(ui.ctx(), |ui| {
+        frame.show(ui, |ui| {
+            ui.set_width(width);
+            if count == 0 {
+                ui.weak("No matching canvas references.");
+                return;
+            }
+            ui.small("Attach canvas reference");
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .show(ui, |ui| {
+                    for (index, (id, name, alias)) in matching.into_iter().enumerate() {
+                        let row =
+                            ui.selectable_label(index == selected, format!("@{alias} / {name}"));
+                        if index == selected && (up || down) {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() || (accept && index == selected) {
+                            picked = Some((id, alias));
+                        }
+                    }
+                });
+        })
+    });
+    ui.data_mut(|d| {
+        d.insert_temp(
+            popup_id,
+            Suggestions {
+                rect: panel.response.rect,
+                selected,
+                search,
+            },
+        )
+    });
+    let (id, alias) = picked?;
+    let cursor = insert_mention(text, range, alias);
+    output
+        .state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(cursor),
+        )));
+    output.state.store(ui.ctx(), editor_id);
+    output.response.request_focus();
+    ui.data_mut(|d| d.remove::<Suggestions>(popup_id));
+    Some(id.clone())
+}
+
 impl App {
     pub(super) fn concept_prompt_editor(
         &mut self,
@@ -270,19 +431,8 @@ impl App {
             .data_mut(|data| data.get_temp::<Suggestions>(popup_id));
         let focused =
             !self.ui.settings_open && ui.ctx().memory(|memory| memory.has_focus(editor_id));
-        let (accept, escape, move_down, move_up) = if previous.is_some() && focused {
-            ui.input_mut(|input| {
-                (
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                        || input.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                )
-            })
-        } else {
-            (false, false, false, false)
-        };
+        let (accept, escape, move_down, move_up) =
+            suggestion_keys(ui, previous.is_some() && focused);
         let mut output = highlighted_prompt_editor(ui, self.p(), text, editor_id);
         // Keep the choices alive between pointer press and release, when the editor loses focus.
         let over_suggestions = previous.as_ref().is_some_and(|state| {
@@ -312,10 +462,14 @@ impl App {
                 n.concept_kind.is_some()
                     && (concept_handle(n).to_ascii_lowercase().contains(&search)
                         || n.title.to_ascii_lowercase().contains(&search)
-                        || self.p().concept_audio_assets(n).is_ok_and(|assets| assets.iter().any(|asset| {
-                            asset.name.to_ascii_lowercase().contains(&search)
-                                || n.audio_assets.iter().any(|variant| variant.alias.contains(&search))
-                        })))
+                        || self.p().concept_audio_assets(n).is_ok_and(|assets| {
+                            assets.iter().any(|asset| {
+                                asset.name.to_ascii_lowercase().contains(&search)
+                                    || n.audio_assets
+                                        .iter()
+                                        .any(|variant| variant.alias.contains(&search))
+                            })
+                        }))
             })
             .cloned()
             .collect();
@@ -334,7 +488,10 @@ impl App {
                 self.p()
                     .reference_assets_for_node(&n.id)
                     .map_or(0, |images| images.len())
-                    + self.p().concept_audio_assets(n).map_or(0, |audio| audio.len())
+                    + self
+                        .p()
+                        .concept_audio_assets(n)
+                        .map_or(0, |audio| audio.len())
             })
             .sum::<usize>();
         let mut selected = previous
@@ -350,45 +507,9 @@ impl App {
         }
         // A foreground area escapes any ScrollArea clipping the prompt editor.
         let ctx = ui.ctx().clone();
-        let screen = ctx.screen_rect().shrink(4.);
-        let mut anchor = output.response.rect;
-        if let Some(transform) = ctx.layer_transform_to_global(ui.layer_id()) {
-            anchor = transform * anchor;
-        }
-        let below = (screen.bottom() - anchor.bottom() - 4.).max(0.);
-        let above = (anchor.top() - screen.top() - 4.).max(0.);
-        let opens_below = below >= 190. || below >= above;
-        let (position, pivot, available_height) = if opens_below {
-            (
-                anchor.left_bottom() + Vec2::new(0., 4.),
-                egui::Align2::LEFT_TOP,
-                below,
-            )
-        } else {
-            (
-                anchor.left_top() - Vec2::new(0., 4.),
-                egui::Align2::LEFT_BOTTOM,
-                above,
-            )
-        };
-        let frame = egui::Frame::popup(ui.style());
-        let margins = frame.total_margin().sum();
-        let width = anchor.width().max(280.).min(screen.width());
-        let inner_width = (width - margins.x).max(0.);
-        let list_height = (available_height
-            - margins.y
-            - ui.text_style_height(&egui::TextStyle::Small)
-            - ui.spacing().item_spacing.y)
-            .clamp(0., 150.);
-        let panel = egui::Area::new(popup_id)
-            .kind(egui::UiKind::Popup)
-            .order(egui::Order::Foreground)
-            .movable(false)
-            .sense(egui::Sense::hover())
-            .fixed_pos(position)
-            .pivot(pivot)
-            .default_width(width)
-            .constrain_to(screen)
+        let (area, frame, inner_width, list_height) =
+            suggestion_area(ui, popup_id, output.response.rect);
+        let panel = area
             .show(&ctx, |ui| {
                 frame.show(ui, |ui| {
                     ui.set_min_width(inner_width);
@@ -808,6 +929,77 @@ mod tests {
     }
 
     #[test]
+    fn canvas_accepts_the_exact_provider_alias_and_source_id_by_keyboard_and_mouse() {
+        for mouse in [false, true] {
+            let ctx = egui::Context::default();
+            let editor_id = egui::Id::new("canvas prompt input");
+            let mut text = String::new();
+            let mut bound = None;
+            let cards = vec![
+                ("ship-id".into(), "Ship".into(), "ship-ref".into()),
+                ("rig-id".into(), "Rigging".into(), "ship-rig".into()),
+            ];
+            ctx.memory_mut(|m| m.request_focus(editor_id));
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 600.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if let Some(id) = canvas_prompt_editor(ui, &mut text, editor_id, &cards)
+                            {
+                                bound = Some(id);
+                            }
+                        });
+                    },
+                )
+            };
+            let key = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![]);
+            frame(vec![egui::Event::Text("@shi".into())]);
+            frame(vec![]);
+            let output = frame(vec![]);
+            if mouse {
+                let point = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t)
+                            if t.galley.text().contains("@ship-rig / Rigging") =>
+                        {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                frame(vec![egui::Event::PointerMoved(point)]);
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            } else {
+                frame(vec![key(egui::Key::ArrowDown)]);
+                frame(vec![key(egui::Key::Enter)]);
+            }
+            assert_eq!(text, "@ship-rig ");
+            assert_eq!(bound.as_deref(), Some("rig-id"));
+        }
+    }
+
+    #[test]
     fn autocomplete_popup_escapes_the_prompt_scroll_clip() {
         let mut fixture = AutocompleteFixture::new();
         fixture.frame(vec![]);
@@ -937,13 +1129,19 @@ mod tests {
             std::fs::write(&path, b"UI fixture").unwrap();
             let project = fixture.app.pm();
             project.assets.push(Asset {
-                id: asset_id.clone(), name: label.into(), path: path.to_string_lossy().into(),
-                kind: Kind::Audio, ..Default::default()
+                id: asset_id.clone(),
+                name: label.into(),
+                path: path.to_string_lossy().into(),
+                kind: Kind::Audio,
+                ..Default::default()
             });
             let node = project.nodes.iter_mut().find(|n| n.id == concept).unwrap();
             node.asset = None;
             node.reference_assets.clear();
-            node.audio_assets.push(concept_audio::Variant { asset_id, alias: alias.clone() });
+            node.audio_assets.push(concept_audio::Variant {
+                asset_id,
+                alias: alias.clone(),
+            });
             aliases.push(alias);
         }
         fixture.frame(vec![]);

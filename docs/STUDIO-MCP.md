@@ -6,11 +6,9 @@ provider tools. Storycraft's native document owner owns frozen local inputs,
 target reservations, scene sequencing, durable receipts, local media import and
 selected takes. No OAuth token or browser session is shared between them.
 
-**Generate waits for the MCP agent.** Confirmed work becomes `awaiting_agent`.
-A connected agent must actively process it. The local MCP SDK and persistent
-Storycraft relay do not install an unattended Studio worker or establish an
-automatic provider connection. Use the local adapter/relay commands in
-[local MCP commands](OPERATIONS.md#mcp-and-automation) to reach the existing native owner.
+**Desktop generation** uses the connected Studio MCP after the user confirms a reviewed take. Storycraft verifies exact Library reference bindings, saves the operation ID before submission, polls the receipt and imports the original when the Studio connection permits downloads. Use **Recover / import** to check an interrupted operation or a completed take. Recovery uses its existing operation or request ID. A completed receipt releases the target for a new take even when the original is still in Studio.
+
+**External generation.submit** queues work for the connected agent. Its pending list contains external-agent requests, including completed receipts awaiting local import. The desktop executor starts new provider requests only for confirmed desktop jobs.
 
 ## Reviewed Provider Contract
 

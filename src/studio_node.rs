@@ -44,11 +44,18 @@ struct Editor {
     library_id: String,
     recovery_id: String,
     scope: String,
-    native: bool,
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
+enum InspectorTab {
+    #[default]
+    Generation,
+    Canvas,
 }
 #[derive(Default)]
 pub(super) struct NodeControls {
     editors: BTreeMap<Target, Editor>,
+    inspected: Option<Target>,
+    tab: InspectorTab,
 }
 
 fn remote(action: &Value) -> Result<Value, String> {
@@ -266,7 +273,9 @@ fn settings_field(
         _ => {
             ui.label(title);
             let mut v = value.as_str().unwrap_or_default().to_owned();
-            let edit = if matches!(name, "text" | "prompt" | "camera" | "sheetInstruction") {
+            let edit = if name == "prompt" {
+                interface::text_area(&mut v).desired_rows(12)
+            } else if matches!(name, "text" | "camera" | "sheetInstruction") {
                 interface::text_area(&mut v).desired_rows(3)
             } else {
                 interface::line_edit(&mut v)
@@ -278,8 +287,22 @@ fn settings_field(
     }
 }
 
+fn fill_missing_aliases(cards: &mut [BoardCard], aliases: &serde_json::Map<String, Value>) -> bool {
+    let mut changed = false;
+    for card in cards {
+        if card.alias.as_deref().unwrap_or_default().is_empty() {
+            if let Some(alias) = aliases.get(&card.id).and_then(Value::as_str).filter(|a| !a.is_empty()) {
+                card.alias = Some(alias.to_owned());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 impl App {
     pub(super) fn poll_studio_nodes(&mut self, ctx: &egui::Context) {
+        let mut alias_updates = Vec::new();
         for (key, editor) in &mut self.ui.studio_nodes.editors {
             let Some(card) = self
                 .w
@@ -315,7 +338,8 @@ impl App {
                             editor.error = "Studio returned a different canvas node.".into();
                         }
                         Ok(r) => match action.as_str() {
-                            "quote" => editor.quote = Some(r),
+                            "quote" if r["mode"] == editor.scope => editor.quote = Some(r),
+                            "quote" => editor.quote = None,
                             "run" | "status" => {
                                 let run_id = r["runId"].as_str().unwrap_or_default();
                                 let run = if action == "run" {
@@ -358,6 +382,9 @@ impl App {
                                         .filter_map(|v| v.as_str().map(str::to_owned))
                                         .collect();
                                 }
+                                if let Some(aliases) = r["aliases"].as_object() {
+                                    alias_updates.push((key.project.clone(),key.board.clone(),aliases.clone()));
+                                }
                                 editor.draft = r["settings"].clone();
                                 editor.read = Some(r);
                                 editor.quote = None;
@@ -373,6 +400,14 @@ impl App {
                 }
             }
         }
+        let mut changed = false;
+        for (project,board,aliases) in alias_updates {
+            if let Some(b) = self.w.projects.iter_mut().find(|p|p.id==project)
+                .and_then(|p|p.board_library.boards.iter_mut().find(|b|b.id==board)) {
+                changed |= fill_missing_aliases(&mut b.cards,&aliases);
+            }
+        }
+        if changed { self.save(); }
     }
 
     pub(super) fn studio_node_inspector(
@@ -386,6 +421,42 @@ impl App {
             board: board.into(),
             node: card.id.clone(),
         };
+        let state = &mut self.ui.studio_nodes;
+        if state.inspected.as_ref() != Some(&key) {
+            state.inspected = Some(key.clone());
+            state.tab = InspectorTab::Generation;
+            match card.kind.as_str() {
+                "image" | "sheet" => self.ui.shot_media = interface::ShotMedia::Image,
+                "video" => self.ui.shot_media = interface::ShotMedia::Video,
+                _ => {}
+            }
+        }
+        ui.horizontal(|ui| {
+            let width = ui.available_width();
+            ui.add_sized([width - 40., 30.], egui::Label::new(RichText::new(&card.name).size(17.).strong()).halign(egui::Align::Min).truncate()).on_hover_text(&card.name);
+            if interface::icon_button(ui, interface::Icon::Close, "Close panel", false).clicked() {
+                self.show_inspector = Some(false);
+            }
+        });
+        ui.horizontal(|ui| {
+            for (tab, label) in [(InspectorTab::Generation, "Generation"), (InspectorTab::Canvas, "Canvas")] {
+                let selected = state.tab == tab;
+                let response = ui.selectable_label(selected, label);
+                if response.clicked() {
+                    state.tab = tab;
+                }
+                if selected {
+                    ui.painter().line_segment([response.rect.left_bottom(), response.rect.right_bottom()],
+                        Stroke::new(2_f32, interface::BLUE));
+                }
+            }
+        });
+        ui.separator();
+        let tab = state.tab;
+        self.studio_node_tab(ui, board, card, key, tab);
+    }
+
+    fn studio_node_tab(&mut self, ui: &mut egui::Ui, board: &str, card: &BoardCard, key: Target, tab: InspectorTab) {
         let inputs = self
             .p()
             .board_library
@@ -400,6 +471,11 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let missing_aliases=self.p().board_library.boards.iter().find(|b|b.id==board)
+            .is_some_and(|b|b.cards.iter().any(|c|c.kind!="text" && c.alias.as_deref().unwrap_or_default().is_empty()));
+        let mentions:Vec<_>=self.p().board_library.boards.iter().find(|b|b.id==board).into_iter()
+            .flat_map(|b|&b.cards).filter(|c|c.id!=card.id)
+            .filter_map(|c|c.alias.as_ref().filter(|a|!a.is_empty()).map(|alias|(c.id.clone(),c.name.clone(),alias.clone()))).collect();
         let asset = card.local_asset.as_ref().or_else(|| {
             card.selected_asset.as_ref().and_then(|rid| {
                 self.p()
@@ -439,37 +515,25 @@ impl App {
                         .position(|n| n.concept_kind.is_some() && n.asset.as_ref() == Some(id))
                 })
             });
-        let linked = shot.is_some() || concept.is_some();
+        let scroll = egui::ScrollArea::vertical().id_salt(("studio-node", board, &card.id, tab));
+        if tab == InspectorTab::Generation {
+            if card.kind == "audio" {
+                scroll.show(ui, |ui| self.canvas_audio_editor(ui, board, card));
+                return;
+            }
+            if let Some(index) = shot {
+                self.shot_inspector(ui, index);
+                return;
+            }
+        }
         let key_id = (&key.project, board, &card.id);
         let mut request = None;
         let mut media = None;
-        ui.heading(&card.name);
-        if card.kind == "audio" {
-            self.canvas_audio_editor(ui, board, card);
-        }
+        scroll.show(ui, |ui| {
         let editor = self.ui.studio_nodes.editors.entry(key.clone()).or_default();
-        if editor.scope.is_empty() {
+        if editor.scope.is_empty() || (tab == InspectorTab::Generation && editor.scope != "node") {
             editor.scope = "node".into();
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut editor.native, false, "Canvas controls");
-            if linked && card.kind != "audio" {
-                ui.selectable_value(&mut editor.native, true, "Scene controls");
-            }
-        });
-        if editor.native && linked && card.kind != "audio" {
-            if let Some(index) = shot {
-                ui.allocate_ui(
-                    Vec2::new(
-                        ui.available_width(),
-                        (ui.ctx().screen_rect().height() - 170.).max(320.),
-                    ),
-                    |ui| self.shot_inspector(ui, index),
-                );
-            } else if let Some(index) = concept {
-                self.concept_inspector(ui, index);
-            }
-            return;
+            editor.quote = None;
         }
         {
             if !editor.error.is_empty() {
@@ -485,23 +549,70 @@ impl App {
                 });
             }
             if editor.read.is_none() && !busy && editor.error.is_empty() && !cfg!(test) {
-                request = Some(json!({"action":"read"}));
+                request = Some(json!({"action":"read","includeAliases":missing_aliases}));
             }
             let read = editor.read.as_ref();
             let version = read.and_then(|r| r["revision"].as_u64());
             let dirty = read.is_some_and(|r| r["settings"] != editor.draft);
             ui.add_enabled_ui(!busy,|ui|{
-                if ui.button(if dirty {"Discard edits and reload"}else{"Refresh node"}).clicked(){request=Some(json!({"action":"read"}));}
+                if (tab == InspectorTab::Canvas || !editor.error.is_empty()) && ui.button(if dirty {"Discard edits and reload"}else{"Refresh node"}).clicked(){request=Some(json!({"action":"read","includeAliases":missing_aliases}));}
                 if let Some(read)=read{
+                    if let Some(schema) = read["schema"]["properties"].as_object() {
+                        for field in ["prompt", "text", "sheetInstruction"].into_iter().filter(|field| schema.contains_key(*field)) {
+                            if field == "prompt" {
+                                ui.label(if card.kind == "video" { "Video prompt" } else { "Image prompt" });
+                                let mut text = editor.draft[field].as_str().unwrap_or_default().to_owned();
+                                let editor_id = ui.make_persistent_id((key_id, field));
+                                if let Some(id) = crate::mentions::canvas_prompt_editor(ui, &mut text, editor_id, &mentions) {
+                                    let mut ordered = editor.draft["inputs"].as_array().cloned().unwrap_or_default();
+                                    if !ordered.iter().any(|input| input.as_str() == Some(&id)) {
+                                        ordered.push(json!(id));
+                                        editor.draft["inputs"] = json!(ordered);
+                                    }
+                                    editor.quote = None;
+                                }
+                                if text != editor.draft[field].as_str().unwrap_or_default() {
+                                    editor.draft[field] = json!(text);
+                                    editor.quote = None;
+                                }
+                            } else {
+                                let mut value = editor.draft[field].clone();
+                                settings_field(ui, field, &schema[field], &mut value, &inputs);
+                                if value != editor.draft[field] {
+                                    editor.draft[field] = value;
+                                    editor.quote = None;
+                                }
+                            }
+                        }
+                        egui::CollapsingHeader::new(if tab == InspectorTab::Canvas { "Node settings" } else { "Generation settings" })
+                            .id_salt((key_id, tab, "settings")).show(ui, |ui| {
+                                for (field, definition) in schema {
+                                    if matches!(field.as_str(), "prompt" | "text" | "sheetInstruction") { continue; }
+                                    if tab == InspectorTab::Generation && matches!(field.as_str(), "name" | "alias" | "supplied") { continue; }
+                                    let mut value = editor.draft[field].clone();
+                                    ui.push_id((key_id, field), |ui| settings_field(ui, field, definition, &mut value, &inputs));
+                                    if value != editor.draft[field] {
+                                        editor.draft[field] = value;
+                                        editor.quote = None;
+                                    }
+                                }
+                            });
+                    }
+                    if editor.draft != read["settings"] && ui.button("Save changes").clicked() {
+                        let patch = editor.draft.as_object().into_iter().flatten()
+                            .filter(|(k,v)| read["settings"].get(*k) != Some(*v))
+                            .map(|(k,v)| (k.clone(),v.clone())).collect::<serde_json::Map<_,_>>();
+                        request = Some(json!({"action":"save","expectedRevision":version,"settings":patch,"operationId":id()}));
+                    }
                     let changes=editor.draft!=read["settings"];
-                    ui.horizontal_wrapped(|ui|{
+                    if tab == InspectorTab::Canvas { ui.horizontal_wrapped(|ui|{
                         ui.label("Rerun");
                         egui::ComboBox::from_id_salt((key_id,"scope")).selected_text(match editor.scope.as_str(){"all"=>"Entire canvas","downstream"=>"From this node",_=>"This node"}).show_ui(ui,|ui|{
                             for (v,label) in [("node","This node"),("downstream","From this node"),("all","Entire canvas")] {
                                 if ui.selectable_value(&mut editor.scope,v.into(),label).changed(){editor.quote=None;}
                             }
                         });
-                    });
+                    }); }
                     if editor.scope=="node" && read["generatable"]!=true {
                         if matches!(card.kind.as_str(),"image"|"video"|"sheet"|"tool") {
                             if ui.add_enabled(!changes,egui::Button::new("Enable regeneration on this node")).on_hover_text("Keep the current take and enable new takes from this node’s settings.").clicked(){
@@ -519,21 +630,6 @@ impl App {
                     }else if ui.add_enabled(!changes,interface::primary_button(match editor.scope.as_str(){"all"=>"Quote entire canvas","downstream"=>"Quote downstream steps",_=>"Regenerate…"})).clicked(){
                         request=Some(json!({"action":"quote","mode":editor.scope,"fresh":true}));
                     }
-                    egui::CollapsingHeader::new("Node settings").id_salt((key_id,"settings")).default_open(true).show(ui,|ui|{
-                    if let Some(schema)=read["schema"]["properties"].as_object(){
-                        for (k,s) in schema{
-                            let mut v=editor.draft.get(k).cloned().unwrap_or(Value::Null);
-                            let before=v.clone();
-                            ui.push_id((key_id,k),|ui| settings_field(ui,k,s,&mut v,&inputs));
-                            if v!=before{editor.draft[k]=v;editor.quote=None;}
-                        }
-                    }
-                    let changes=editor.draft!=read["settings"];
-                    if ui.add_enabled(changes,egui::Button::new("Save node settings")).clicked(){
-                        let patch=editor.draft.as_object().into_iter().flatten().filter(|(k,v)|read["settings"].get(*k)!=Some(*v)).map(|(k,v)|(k.clone(),v.clone())).collect::<serde_json::Map<_,_>>();
-                        request=Some(json!({"action":"save","expectedRevision":version,"settings":patch,"operationId":id()}));
-                    }
-                    });
                     ui.separator();ui.strong("Outputs");
                     let mut outputs=Vec::new();
                     for (i,run) in card.runs.iter().enumerate().rev(){
@@ -589,13 +685,9 @@ impl App {
                     .map(|id| (id.clone(), card.kind.clone()));
             }
         }
-        if let Some(concept) = card
-            .local_concept
-            .as_deref()
-            .filter(|id| self.p().nodes.iter().any(|n| n.id == *id))
-        {
-            if card.kind != "audio" {
-                ui.collapsing("Concept audio", |ui| self.concept_audio_tools(ui, concept));
+        if tab == InspectorTab::Canvas {
+            if let Some(index) = concept {
+                ui.collapsing("Linked concept", |ui| self.concept_inspector(ui, index));
             }
         }
         if let Some(shot) = card
@@ -620,6 +712,15 @@ impl App {
                 self.show_inspector = Some(false);
             }
         }
+        if let Some((asset, kind)) = media {
+            let local = if card.selected_asset.as_ref() == Some(&asset) {
+                card.local_asset.as_deref()
+            } else {
+                None
+            };
+            self.canvas_output_media(ui, board, &card.id, &asset, &kind, local);
+        }
+        });
         if let Some(args) = request {
             if args["action"] == "run" {
                 let target = self
@@ -645,19 +746,33 @@ impl App {
             editor.quote = None;
             editor.start(&key, args, ui.ctx());
         }
-        if let Some((asset, kind)) = media {
-            let local = if card.selected_asset.as_ref() == Some(&asset) {
-                card.local_asset.as_deref()
-            } else {
-                None
-            };
-            self.canvas_output_media(ui, board, &card.id, &asset, &kind, local);
-        }
+
     }
 }
 
 fn target_last_error(app: &mut App, key: &Target) {
     if let Some(editor) = app.ui.studio_nodes.editors.get_mut(key) {
         editor.error = "Could not save the generation operation locally.".into();
+    }
+}
+
+#[cfg(test)]
+mod alias_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn old_saved_board_gains_only_missing_aliases() {
+        let old = json!({"id":"b","title":"Board","groups":[],"cards":[
+            {"id":"rig","kind":"image","name":"Rigging","xy":[21.,53.],"inputs":["a"],"text":"Local note"},
+            {"id":"a","kind":"video","name":"Anchor","xy":[-10.,12.],"alias":"existing"}
+        ]});
+        let mut board:crate::board_library::Board=serde_json::from_value(old).unwrap();
+        let before=serde_json::to_value(&board).unwrap();
+        let aliases=json!({"rig":"storm-rig","a":"different","another":"outside"});
+        assert!(fill_missing_aliases(&mut board.cards,aliases.as_object().unwrap()));
+        let mut expected=before;
+        expected["cards"][0]["alias"]=json!("storm-rig");
+        assert_eq!(serde_json::to_value(&board).unwrap(),expected);
+        assert!(!fill_missing_aliases(&mut board.cards,aliases.as_object().unwrap()));
     }
 }
