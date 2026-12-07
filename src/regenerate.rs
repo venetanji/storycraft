@@ -9,6 +9,7 @@ pub(super) struct ComposerSnapshot {
     aspect_ratio: String,
     resolution: String,
     seconds: u32,
+    studio_options: Option<StudioOptions>,
     reference: Option<PathBuf>,
     anchor: Option<String>,
     shot: Option<String>,
@@ -25,6 +26,7 @@ impl ComposerSnapshot {
             aspect_ratio: a.aspect_ratio.clone(),
             resolution: a.resolution.clone(),
             seconds: a.seconds,
+            studio_options: a.studio_options.clone(),
             reference: a.reference.clone(),
             anchor: a.anchor_asset_id.clone(),
             shot: a.generation_shot.clone(),
@@ -32,7 +34,22 @@ impl ComposerSnapshot {
             variants: a.generation_variants.clone(),
         }
     }
-    fn restore(self, a: &mut App) {
+    fn differs_from(&self, seed: &Self) -> bool {
+        self.kind != seed.kind
+            || self.prompt != seed.prompt
+            || self.camera != seed.camera
+            || self.model != seed.model
+            || self.aspect_ratio != seed.aspect_ratio
+            || self.resolution != seed.resolution
+            || self.seconds != seed.seconds
+            || self.reference != seed.reference
+            || self.anchor != seed.anchor
+            || self.variants != seed.variants
+            || serde_json::to_value(&self.studio_options).ok()
+                != serde_json::to_value(&seed.studio_options).ok()
+    }
+
+    pub(super) fn restore(self, a: &mut App) {
         a.kind = self.kind;
         a.prompt = self.prompt;
         a.camera = self.camera;
@@ -40,6 +57,7 @@ impl ComposerSnapshot {
         a.aspect_ratio = self.aspect_ratio;
         a.resolution = self.resolution;
         a.seconds = self.seconds;
+        a.studio_options = self.studio_options;
         a.reference = self.reference;
         a.anchor_asset_id = self.anchor;
         a.generation_shot = self.shot;
@@ -66,30 +84,62 @@ impl App {
             self.confirm = false;
             self.ui.submit_draft = None;
             self.generation_variants.clear();
+            self.ui.regen_seed = None;
             if let Some(saved) = self.ui.composer.take() {
                 saved.restore(self);
             }
         }
     }
+    pub(super) fn parked_regen_key(project: &str, shot: &str, kind: &Kind, backend: Backend) -> (String, String, String) {
+        (project.into(), shot.into(), format!("{}:{}", backend.label(), kind.label()))
+    }
+
+    pub(super) fn park_regen(&mut self) {
+        if let Some((project, shot)) = self.ui.regen.as_ref() {
+            let key = Self::parked_regen_key(project, shot, &self.kind, self.w.backend);
+            let draft = ComposerSnapshot::capture(self);
+            if self.ui.regen_seed.as_ref().is_none_or(|seed| draft.differs_from(seed)) {
+                self.ui.parked_regen.insert(key, draft);
+            } else {
+                self.ui.parked_regen.remove(&key);
+            }
+        }
+        self.close_regen();
+    }
+
     pub(super) fn regeneration_drawer(&mut self, ctx: &egui::Context) {
-        let Some((_, shot_id)) = self.ui.regen.clone() else {
-            return;
-        };
-        let Some(shot) = self.p().shots.iter().find(|s| s.id == shot_id).cloned() else {
-            self.close_regen();
-            return;
-        };
+        let Some((_, shot)) = self.ui.regen.clone() else { return };
         interface::workspace_drawer(ctx, "regenerate_draft", |ui| {
-                let opened = *self.ui.drawer_opened.get_or_insert_with(|| ui.input(|i| i.time));
-                interface::drawer_reveal(ui, Some(opened), self.ui.reduce_motion);
-                if interface::drawer_title(ui, "Regenerate shot", "Close and discard unsubmitted changes") {
-                    self.close_regen();
-                }
-                if self.ui.regen.is_none() {
-                    return;
-                }
-                ui.small(&shot.title);
-                ui.separator();
+            if interface::drawer_title(ui, "Regenerate shot", "Close and keep draft") {
+                self.park_regen();
+            } else {
+                self.regeneration_contents(ui, &shot);
+            }
+        });
+    }
+
+    pub(super) fn regeneration_contents(&mut self, ui: &mut egui::Ui, shot_id: &str) {
+        let Some(index) = self.p().shots.iter().position(|shot| shot.id == shot_id) else { return };
+        let shot = self.p().shots[index].clone();
+        ui.heading(&shot.title);
+        ui.weak("Draft · not submitted");
+        if let Some(asset) = Self::approved_shot_video(&shot, &self.p().assets)
+            .or_else(|| shot.anchor_asset.as_ref().and_then(|id| self.p().assets.iter().find(|a| a.id == *id)))
+            .cloned() {
+            let width = ui.available_width().min(360.);
+            interface::frame_preview(ui, Some(&asset), width);
+        }
+        ui.horizontal(|ui| {
+            let image = interface::control_chip(ui, "Image", self.kind == Kind::Image).clicked();
+            let video = interface::control_chip(ui, "Video", self.kind == Kind::Video).clicked();
+            if (image && self.kind != Kind::Image) || (video && self.kind != Kind::Video) {
+                self.park_regen();
+                let kind = if image { Kind::Image } else { Kind::Video };
+                self.ui.shot_media = if image { interface::ShotMedia::Image } else { interface::ShotMedia::Video };
+                self.stage_shot_generation(index, kind);
+            }
+        });
+        ui.separator();
                 let pending = self.preparing.is_some();
                 let mut valid = false;
                 let footer = if ui.available_width() < 420. { 123. } else { 106. }
@@ -110,17 +160,37 @@ impl App {
                                 ui,
                                 &mut text,
                                 None,
-                                ui.make_persistent_id(("draft-prompt", &shot_id)),
+                                ui.make_persistent_id(("draft-prompt", shot_id)),
                             );
                             self.prompt = text;
-                            if self.kind == Kind::Video {
-                                ui.add_space(8.);
-                                ui.strong("Camera direction");
-                                interface::camera_editor(ui, &mut self.camera);
-                            }
+                            ui.collapsing("Advanced", |ui| {
+                                ui.label("Model");
+                                if self.w.backend == Backend::BflStudio {
+                                    let options: &[&str] = if self.kind == Kind::Image {
+                                        &["flux-3-1-image"]
+                                    } else {
+                                        &["flux-3-omni", "flux-3-video", "flux-3-max"]
+                                    };
+                                    egui::ComboBox::from_id_salt(("dock_model", shot_id))
+                                        .selected_text(&self.model).show_ui(ui, |ui| {
+                                            for option in options {
+                                                ui.selectable_value(&mut self.model, (*option).into(), *option);
+                                            }
+                                        });
+                                } else {
+                                    ui.add(interface::line_edit(&mut self.model));
+                                }
+                                if self.kind == Kind::Video {
+                                    ui.label("Camera direction");
+                                    interface::camera_editor(ui, &mut self.camera);
+                                }
+                                ui.collapsing("Shot concept bindings", |ui| {
+                                    self.shot_concept_inputs(ui, index);
+                                });
+                            });
                             let inputs = inputs::compile_with_options(
                                 self.p(),
-                                Some(&shot_id),
+                                Some(shot_id),
                                 None,
                                 &self.kind,
                                 &self.model,
@@ -173,7 +243,7 @@ impl App {
                 ui.separator();
                 let blocked = self.w.backend == Backend::BflStudio && self.controller.is_none();
                 let occupied = self.p().jobs.iter().find(|j| {
-                    j.shot.as_deref() == Some(&shot_id)
+                    j.shot.as_deref() == Some(shot_id)
                         && j.node.is_none()
                         && j.kind == self.kind
                         && j.reserves_target()
@@ -210,17 +280,37 @@ impl App {
                 if !self.notice.is_empty() {
                     ui.small(&self.notice);
                 }
-            });
-        // Let an open @ autocomplete consume Escape before the drawer.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.close_regen();
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn switching_shots_and_tabs_preserves_separate_unsent_generation_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, dir.path().into(), store, Workspace::default());
+        app.add_shot();
+        app.add_shot();
+        app.stage_shot_generation(0, Kind::Video);
+        app.prompt = "First unsent draft".into();
+        app.camera = "Locked frame".into();
+        app.park_regen();
+        app.stage_shot_generation(1, Kind::Video);
+        app.prompt = "Second unsent draft".into();
+        app.park_regen();
+        app.stage_shot_generation(0, Kind::Video);
+        assert_eq!(app.prompt, "First unsent draft");
+        assert_eq!(app.camera, "Locked frame");
+        assert!(app.ui.shot_dock == Some(interface::ShotDockTab::Regenerate));
+        assert!(app.p().jobs.is_empty());
+        app.park_regen();
+        app.stage_shot_generation(1, Kind::Video);
+        assert_eq!(app.prompt, "Second unsent draft");
+    }
+
     #[test]
     fn switching_projects_clears_camera_even_after_restoring_a_regeneration_draft() {
         for drawer in [false, true] {

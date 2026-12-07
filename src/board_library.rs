@@ -339,6 +339,11 @@ impl App {
         if let Some(id) = self.board_picker(ui, storyboard) {
             if let Some(board) = self.p().board_library.boards.iter().find(|b| b.id == id) {
                 let source = board.source.clone();
+                let run_node = board.cards.iter()
+                    .find(|card| Some(&card.id) == self.ui.boards.selected.as_ref()
+                        && matches!(card.kind.as_str(), "image" | "sheet" | "video" | "tool"))
+                    .or_else(|| board.cards.iter().find(|card| matches!(card.kind.as_str(), "image" | "sheet" | "video" | "tool")))
+                    .map(|card| card.id.clone());
                 let groups: Vec<_> = board
                     .groups
                     .iter()
@@ -351,6 +356,14 @@ impl App {
                 for (id, name) in groups {
                     if ui.button(name).clicked() {
                         self.ui.boards.focus_group = Some(id);
+                    }
+                }
+                if storyboard {
+                    if let Some(node) = run_node {
+                        if interface::control_button(ui, "Review entire canvas run…").clicked() {
+                            self.ui.boards.focus_node = Some(node.clone());
+                            self.review_canvas_rerun(&id, &node);
+                        }
                     }
                 }
                 ui.weak(source);

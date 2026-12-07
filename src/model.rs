@@ -226,6 +226,8 @@ pub struct Shot {
     pub video_asset: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_assets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_image_outputs: Vec<String>,
     #[serde(default)]
     pub use_anchor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,6 +261,9 @@ pub struct Scene {
     pub description: String,
     #[serde(default)]
     pub location_ids: Vec<String>,
+    /// Untimed editorial references. Never included in generation implicitly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_assets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<crate::scene_locator::SceneLocator>,
 }

@@ -470,7 +470,7 @@ impl App {
         self.sequence_editor.mixer.stop();
     }
 
-    fn edit_cut(&mut self, change: impl FnOnce(&mut Project)) -> bool {
+    pub(super) fn edit_cut(&mut self, change: impl FnOnce(&mut Project)) -> bool {
         let before = self.p().clone();
         change(self.pm());
         if let Err(error) = self.p().validate() {
