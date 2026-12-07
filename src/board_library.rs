@@ -1002,8 +1002,6 @@ impl App {
                     let reconnect = transfer.needs_download_scope(asset_id);
                     let label = if running {
                         "Waiting for Studio media"
-                    } else if reconnect {
-                        "Reconnect Studio and retry download"
                     } else if transfer.busy() {
                         "Another Studio download is in progress"
                     } else {
@@ -1021,8 +1019,7 @@ impl App {
                     if !pinch && button.on_hover_text(label).clicked() {
                         clicked_download = transfer.download(ui.ctx(), &self.root, asset_id);
                         if clicked_download {
-                            self.notice = if reconnect { "Authorize Studio download access in your browser." }
-                                else { "Downloading the selected Studio output…" }.into();
+                            self.notice = "Downloading the selected Studio output…".into();
                         }
                     }
                 }

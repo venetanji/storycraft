@@ -1803,9 +1803,7 @@ impl App {
         let latest = self.p().jobs.iter().rev()
             .find(|job| job.shot.as_ref() == Some(&shot.id) && job.kind == kind).cloned();
         let has_recovery = latest.as_ref().is_some_and(|job| !job.downloaded && job.mcp.is_some());
-        let reconnect = latest.as_ref().is_some_and(|job| job.ready_for_studio_import()
-            && job.download_error.starts_with("Studio permission is missing"));
-        let footer_height = if reconnect { 176. } else if has_recovery { 144. } else { 82. };
+        let footer_height = if has_recovery { 144. } else { 82. };
         let height = (ui.available_height() - footer_height).max(0.);
         egui::ScrollArea::vertical()
             .id_salt(("shot_settings", &shot.id, image))

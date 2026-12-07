@@ -160,16 +160,11 @@ impl State {
         if self.busy() {
             return false;
         }
-        let mode = if self.needs_download_scope(asset) {
-            "reconnect"
-        } else {
-            "original"
-        };
-        self.fetch(ctx.clone(), mode, &server, asset, &dir);
+        self.fetch(ctx.clone(), "original", &server, asset, &dir);
         true
     }
 
-    pub(super) fn reconnect_for_shot(
+    pub(super) fn download_for_shot(
         &mut self,
         ctx: &egui::Context,
         root: &Path,
@@ -177,13 +172,9 @@ impl State {
         project: &str,
         preparation: &str,
     ) -> bool {
-        let Some((server, dir)) = cache_target(root, asset) else {
-            return false;
-        };
-        if self.busy() {
+        if !self.download(ctx, root, asset) {
             return false;
         }
-        self.fetch(ctx.clone(), "reconnect", &server, asset, &dir);
         self.recover_shot = Some((project.to_owned(), preparation.to_owned()));
         true
     }
@@ -218,7 +209,7 @@ impl State {
                 .and_then(|mut child| {
                     if let Some(stdout) = child.stdout.take() {
                         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                            if mode == "reconnect"
+                            if mode == "original"
                                 && line.starts_with(
                                     "https://bfl-studio.preview.bfl.ai/oauth/authorize?",
                                 )
@@ -371,9 +362,7 @@ impl App {
             if ui
                 .add_enabled(
                     !busy,
-                    egui::Button::new(if reconnect {
-                        "Reconnect Studio and retry"
-                    } else if matches!(kind, "audio" | "video") {
+                    egui::Button::new(if matches!(kind, "audio" | "video") {
                         "Download for playback"
                     } else {
                         "Download original"

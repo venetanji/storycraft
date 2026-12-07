@@ -318,10 +318,10 @@ optional `episode` or `concept` assignment.
 The download arrow on a media node saves its selected Studio output for local
 playback. A cached or linked original plays directly. Desktop-confirmed shot
 generations attempt to import their result automatically when Studio completes
-it. If Studio denies an original download, the next click on that node's
-download arrow opens Studio sign-in and retries the same asset after consent.
-A finished shot with a permission error also offers **Reconnect Studio and
-import**. This requests `media:download` together with the app's other Studio
+it. The node download arrow and **Import from Studio** on a finished shot try
+the saved Studio session first. If Studio requires a sign-in or reports missing
+scope, the same action opens consent once and retries the original download
+afterwards. It requests `media:download` together with the app's other Studio
 scopes. Studio verifies access when the app requests the original.
 
 For automation, call `canvas.quote_node` with the native project, canvas and node IDs. Pass its result as `approved_quote` to `canvas.run_node` with an explicit confirmation and stable operation UUID. `canvas.recover_run` checks the durable run ID through Studio and records its outputs on the matching native canvas card. Use a new recovery operation ID for each new status observation. Set `STORYCRAFT_CANVAS_SERVER` to the external MCP connection name used by the desktop app.

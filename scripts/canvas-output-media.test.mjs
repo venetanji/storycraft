@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {savePreview,saveOriginal,mediaDiagnostic} from './canvas-output-media.mjs';
+import {savePreview,saveOriginal,mediaDiagnostic,downloadStudioMedia} from './canvas-output-media.mjs';
 
 import {studioAuthorizationUrl} from './studio-canvas-client.mjs';
 
@@ -74,4 +74,50 @@ test('scope errors distinguish preview access from downloading originals', () =>
   const error = Error('Transport error: Insufficient scope');
   assert.match(mediaDiagnostic(error, 'original'), /download originals/);
   assert.match(mediaDiagnostic(error, 'preview'), /preview this asset/);
+});
+
+test('a fresh download reuses the saved Studio session before offering sign-in', async t => {
+  const root = await folder(t);
+  const attempts = [];
+  const authorize = () => assert.fail('A valid saved session never opens consent');
+  const connect = async (server, work, options) => {
+    attempts.push(Boolean(options.authorize));
+    return work(async (name, args) => name === 'get_asset'
+      ? {id: assetId, kind: 'image', download: {downloadId: args.downloadId, receipt: 'a'.repeat(43), bytes: 3, url: 'https://example.test/temp', mime: 'image/png'}}
+      : {});
+  };
+  await downloadStudioMedia({server:'klaus_canvas',assetId,dir:root,authorize,connect,fetchBytes:async()=>new Response('abc')});
+  assert.deepEqual(attempts, [false]);
+});
+
+test('a scope failure opens consent once and retries the same asset and download ID', async t => {
+  const root = await folder(t);
+  const requests = [];
+  let logins = 0;
+  const authorize = () => logins++;
+  const connect = async (server, work, options) => {
+    options.authorize?.('consent');
+    return work(async (name, args) => {
+      if (name === 'confirm_download') return {};
+      requests.push([args.assetId, args.downloadId]);
+      if (!options.authorize) throw Error('Transport error: Insufficient scope');
+      return {id: assetId, kind: 'image', download: {downloadId: args.downloadId, receipt: 'a'.repeat(43), bytes: 3, url: 'https://example.test/temp', mime: 'image/png'}};
+    });
+  };
+  await downloadStudioMedia({server:'klaus_canvas',assetId,dir:root,authorize,connect,fetchBytes:async()=>new Response('abc')});
+  assert.equal(logins, 1);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+});
+
+test('a transfer failure unrelated to scope keeps the saved session and never opens consent', async t => {
+  const root = await folder(t);
+  let attempts = 0;
+  const authorize = () => assert.fail('A transport timeout never opens consent');
+  const connect = async () => {
+    attempts++;
+    throw Error('Studio timed out');
+  };
+  await assert.rejects(downloadStudioMedia({server:'klaus_canvas',assetId,dir:root,authorize,connect}), /timed out/);
+  assert.equal(attempts, 1);
 });

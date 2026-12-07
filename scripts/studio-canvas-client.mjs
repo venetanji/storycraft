@@ -85,6 +85,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     const threadId=session.thread.id;
     const status=await rpc('mcpServerStatus/list',{threadId,serverName:server,detail:'toolsAndAuthOnly',limit:100});
     const info=status.data.find(s=>s.name===server);
+    if(info?.authStatus==='notLoggedIn') throw Error('Studio sign-in required.');
     if(!info || !allowed.every(n=>info.tools?.[n])) throw Error('The configured BFL Studio MCP connection must expose '+allowed.join(', ')+'.');
     return await work(async (name,args,{raw=false}={})=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);

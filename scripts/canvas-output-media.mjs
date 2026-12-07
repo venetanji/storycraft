@@ -47,6 +47,19 @@ export function mediaDiagnostic(error, mode) {
     ? error.message : 'Could not retrieve or confirm the media with the connected Studio account.';
 }
 
+export async function downloadStudioMedia({server,assetId,dir,authorize,connect=withStudioCanvas,fetchBytes=fetch}) {
+  const saved = await savedOriginal(dir, assetId);
+  if (saved) return saved;
+  const tools = ['get_asset','confirm_download'];
+  const download = call => saveOriginal(call, assetId, dir, fetchBytes);
+  try {
+    return await connect(server, download, {tools});
+  } catch (error) {
+    if (!authorize || !/insufficient scope|Studio sign-in required|\b401 Unauthorized\b/i.test(error.message)) throw error;
+    return connect(server, download, {tools,authorize});
+  }
+}
+
 export async function savePreview(call,assetId,dir) {
   const raw=await call('get_asset',{assetId,preview:true},{raw:true});
   const record=raw.structuredContent ?? JSON.parse(raw.content.find(c=>c.type==='text')?.text ?? '{}');
@@ -111,12 +124,13 @@ export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
 if(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) {
   const [mode,server,assetId,dir]=process.argv.slice(2);
   try{
-    if(!uuid.test(assetId) || !dir || !['original','preview','reconnect'].includes(mode))throw Error('Invalid media request.');
+    if(!uuid.test(assetId) || !dir || !['original','preview'].includes(mode))throw Error('Invalid media request.');
     await mkdir(dir,{recursive:true,mode:0o700});
-    const original=mode!=='preview';
-    await withStudioCanvas(server,call=>(original?saveOriginal:savePreview)(call,assetId,dir),
-      {tools:original?['get_asset','confirm_download']:['get_asset'],
-       authorize:mode==='reconnect' ? url=>process.stdout.write(url+'\n') : undefined});
+    if (mode === 'preview') {
+      await withStudioCanvas(server, call=>savePreview(call,assetId,dir), {tools:['get_asset']});
+    } else {
+      await downloadStudioMedia({server,assetId,dir,authorize:url=>process.stdout.write(url+'\n')});
+    }
   }catch(error){
     // Never put transport details, signed links or receipts in the native UI.
     console.error(mediaDiagnostic(error, mode==='preview'?'preview':'original'));
