@@ -5,10 +5,13 @@ mod api;
 mod app_runtime;
 mod bfl;
 mod canvas;
+mod canvas_media;
 mod character_sheet;
 mod codex_chat;
+mod concept_audio;
 mod concept_import;
 mod concepts;
+mod elevenlabs;
 mod continuity;
 mod control;
 mod control_boundary;
@@ -17,6 +20,7 @@ mod control_mcp;
 mod data_dir;
 mod design_library;
 mod file_tasks;
+mod filmcraft;
 mod file_ui;
 mod generation_review;
 mod inputs;
@@ -34,9 +38,16 @@ mod sequence;
 mod sequencer_ui;
 mod shot_chat;
 mod store;
+mod board_library;
+mod story_canvas;
 mod storyworld;
 mod studio_mcp;
+mod studio_node;
+mod thumbnails;
 mod ui_channel;
+#[cfg(target_os = "linux")]
+mod wayland_pinch;
+mod video_posters;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 use model::*;
 use std::{
@@ -74,6 +85,7 @@ enum Event {
     ControlPrepared(String, Box<Result<PreparedGeneration, String>>),
     ControlExported(String, Result<serde_json::Value, String>),
     ControlBoundary(String, Result<continuity::BoundaryResult, String>),
+    ConceptAudioFinished(Result<Asset, String>),
     FileFinished(String, Result<Option<file_tasks::Output>, String>),
     McpImported {
         project: String,
@@ -94,6 +106,8 @@ struct PreparedGeneration {
     inputs: inputs::CompiledInputs,
 }
 struct App {
+    #[cfg(target_os = "linux")]
+    wayland_pinch: Option<wayland_pinch::Pinch>,
     store: store::Store,
     w: Workspace,
     chat: shot_chat::Chat,
@@ -157,6 +171,7 @@ struct App {
     control_boundaries: control_boundary::BoundaryState,
     controller: Option<control::Controller>,
     file_task: Option<file_ui::Pending>,
+    concept_audio: concept_audio::State,
 }
 impl App {
     fn new(
@@ -165,10 +180,17 @@ impl App {
         store: store::Store,
         w: Workspace,
     ) -> Self {
-        Self::with_context(&cc.egui_ctx, root, store, w)
+        let app = Self::with_context(&cc.egui_ctx, root, store, w);
+        #[cfg(target_os = "linux")]
+        let app = Self {
+            wayland_pinch: wayland_pinch::Pinch::new(cc),
+            ..app
+        };
+        app
     }
     fn with_context(ctx: &egui::Context, root: PathBuf, store: store::Store, w: Workspace) -> Self {
         egui_extras::install_image_loaders(ctx);
+        ctx.add_image_loader(std::sync::Arc::new(thumbnails::Thumbnails::default()));
         interface::install_style(ctx);
         let (tx, rx) = ui_channel::channel(ctx);
         let chat = shot_chat::Chat::load(&store);
@@ -188,6 +210,8 @@ impl App {
         let control_boundaries = control_boundary::BoundaryState::load(&root);
         let reduce_motion = store.reduced_motion().unwrap_or(false);
         let mut app = Self {
+            #[cfg(target_os = "linux")]
+            wayland_pinch: None,
             store,
             w,
             chat,
@@ -254,6 +278,7 @@ impl App {
             control_boundaries,
             controller: None,
             file_task: None,
+            concept_audio: Default::default(),
         };
         match control::Controller::start(&app.root, app.tx.clone()) {
             Ok(controller) => app.controller = Some(controller),
@@ -903,6 +928,7 @@ impl App {
     fn events(&mut self) {
         while let Ok(e) = self.rx.try_recv() {
             match e {
+                Event::ConceptAudioFinished(result) => self.finish_concept_audio(result),
                 Event::FileFinished(token, result) => self.finish_file_task(&token, result),
                 Event::Control(call) => self.handle_control_call(call),
                 Event::ControlBoundary(operation, result) => {
@@ -1280,7 +1306,9 @@ impl App {
         self.preview.show(ui, &asset.path, max_size);
     }
     fn preview_rect(ui: &mut egui::Ui, a: &Asset, size: Vec2) -> Rect {
-        if let Some(path) = a.preview_path() {
+        if let Some(path) =
+            video_posters::for_asset(ui, a, Rect::from_min_size(ui.next_widget_position(), size))
+        {
             ui.add(
                 egui::Image::from_uri(format!("file://{}", path.display())).fit_to_exact_size(size),
             )
@@ -1397,7 +1425,7 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        use interface::{form_input, input_label, settings_section, INPUT_INSET};
+        use interface::{form_input, input_label, settings_section};
         settings_section(ui, "Project", "Name and project exchange", |ui| {
             let label = input_label(ui, "Project name");
             ui.add(form_input(&mut self.pm().name))
@@ -1405,8 +1433,7 @@ impl App {
             ui.add_space(5.);
             let label = input_label(ui, "Production notes");
             ui.add(
-                egui::TextEdit::multiline(&mut self.pm().notes)
-                    .margin(INPUT_INSET)
+                interface::text_area(&mut self.pm().notes)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             )
@@ -1523,10 +1550,39 @@ impl App {
     }
 }
 impl eframe::App for App {
+    #[cfg(target_os = "linux")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(pinch) = &mut self.wayland_pinch {
+            let delta = pinch.poll();
+            if matches!(self.page, Page::Canvas | Page::Storyboard)
+                && input.focused
+                && input.viewport_id == egui::ViewportId::ROOT
+            {
+                if delta.is_finite()
+                    && delta > 0.
+                    && delta != 1.
+                    && !input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Zoom(_)))
+                {
+                    input.events.push(egui::Event::Zoom(delta));
+                }
+                if ctx.pointer_hover_pos().is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
+            }
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_studio_nodes(ctx);
         let animation_time = if self.ui.reduce_motion { 0. } else { 0.15 };
         if ctx.style().animation_time != animation_time {
             ctx.style_mut(|style| style.animation_time = animation_time);
+        }
+        if self.w.backend == Backend::BflStudio {
+            self.chat.restore_studio_session();
         }
         self.chat.update(&self.store);
         if self.ui.regen.is_some() && !self.regen_matches() {
@@ -1570,6 +1626,7 @@ impl eframe::App for App {
                         ui.disable();
                     }
                     if ctx.screen_rect().width() < 900.
+                        && !self.split_inspector(ctx.screen_rect().width())
                         && self.show_inspector == Some(true)
                         && self.has_inspector()
                     {
@@ -1598,9 +1655,13 @@ impl eframe::App for App {
             self.last_save = Instant::now();
         }
         self.preview.finish_frame();
+        self.concept_audio.preview.finish_frame();
+        self.ui.canvas_media.player.finish_frame();
         ctx.request_repaint_after(Duration::from_millis(if self.play { 30 } else { 250 }));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "linux")]
+        drop(self.wayland_pinch.take());
         self.chat.flush(&self.store);
         self.save();
     }

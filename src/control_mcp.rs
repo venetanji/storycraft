@@ -467,7 +467,7 @@ impl crate::App {
     pub(super) fn control_mcp(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match method {
             "provider.status" => Ok(
-                json!({"backend":self.w.backend,"endpoint":if self.w.backend==Backend::BflStudio {studio_mcp::ENDPOINT}else{&self.w.easel},"agent_required":self.w.backend==Backend::BflStudio,"catalogue":"saved snapshot; use the connected Studio MCP for live authentication and model checks"}),
+                json!({"backend":self.w.backend,"endpoint":if self.w.backend==Backend::BflStudio {studio_mcp::ENDPOINT}else{&self.w.easel},"agent_required":self.w.backend==Backend::BflStudio,"native_catalog_connection":self.chat.studio_catalog_status(),"catalogue":"saved snapshot; use the connected Studio MCP for live authentication and model checks"}),
             ),
             "provider.select" => {
                 fields(&params, &["operation_id", "backend"])?;

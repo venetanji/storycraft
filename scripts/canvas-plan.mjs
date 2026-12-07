@@ -5,6 +5,15 @@ import { createHash } from 'node:crypto';
 export function canvasPlan(project, canvasId, bindings = {}) {
   const assets = new Map(project.assets.map(a => [a.id, a]));
   const nodes = new Map(project.nodes.map(n => [n.id, n]));
+  const audioVariants = new Map();
+  for (const concept of nodes.values()) {
+    for (const take of concept.audio_assets || []) {
+      if (!concept.concept_kind || !/^aud-[a-f0-9]{28}$/.test(take.alias) || audioVariants.has(take.alias)) {
+        throw Error('Invalid or ambiguous Concept audio alias '+take.alias);
+      }
+      audioVariants.set(take.alias, take.asset_id);
+    }
+  }
   const edits = [], warnings = [], refs = new Map(), aliases = new Map();
   const id = key => {
     if (bindings.ids?.[key]) return bindings.ids[key];
@@ -107,6 +116,18 @@ export function canvasPlan(project, canvasId, bindings = {}) {
       }
       for(const ref of mapping.references || []) addInput(ref.asset,ref.name);
       const resolveMentions = text => text.replace(/(?<![\w-])@([a-zA-Z0-9_-]+)/g,(token,word)=>{
+        if (/^aud-[a-f0-9]{28}$/.test(word)) {
+          const asset = assets.get(audioVariants.get(word));
+          const supplied = bindings.assets?.[asset?.id];
+          const model = mapping.videoSettings?.model || shot.generation?.model || 'flux-3-omni';
+          if (project.nodes.some(n => n.concept_kind && n.reference_name === word)) throw Error('Ambiguous '+token+' in '+name);
+          if (kind !== 'video' || model !== 'flux-3-omni' || shot.use_anchor) throw Error(token+' requires FLUX 3.1 Omni reference mode');
+          if (asset?.kind !== 'Audio' || !asset.sha256 || supplied?.sha256 !== asset.sha256 || !supplied?.assetId) {
+            throw Error('No verified Studio audio with the saved hash for '+token);
+          }
+          addInput(asset.id, word);
+          return '@'+handles.get(word);
+        }
         if(handles.has(word)) return '@'+handles.get(word);
         const matches=project.nodes.filter(n=>n.concept_kind && n.reference_name===word);
         if(matches.length===1) {

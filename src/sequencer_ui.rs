@@ -13,6 +13,8 @@ pub(super) struct Editor {
     export: Option<String>,
     movie: Option<String>,
     history: CutHistory,
+    filmcraft_audio: Vec<filmcraft::Placement>,
+    pub(super) filmcraft_result: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -679,6 +681,7 @@ impl App {
                         });
                 }
                 self.sequence_export_tools(ui);
+                self.filmcraft_export_tools(ui, &cut, clip);
             });
     }
 
@@ -695,10 +698,10 @@ impl App {
                 changed |= ui.checkbox(&mut enabled, "Scene locator").changed();
                 if enabled {
                     ui.label("Place");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut locator.place)
+                    changed |= ui.add(interface::line_edit(&mut locator.place)
                         .desired_width(150.).char_limit(42).hint_text("Stockholm")).changed();
                     ui.label("Date");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut locator.date)
+                    changed |= ui.add(interface::line_edit(&mut locator.date)
                         .desired_width(120.).char_limit(32).hint_text("Winter 1393–94")).changed();
                 }
             });
@@ -721,10 +724,10 @@ impl App {
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let bounds = Vec2::new(
-                    ui.available_width(),
-                    (ui.ctx().screen_rect().height() * 0.42).clamp(100., 410.),
-                );
+                ui.visuals_mut().image_loading_spinners = false;
+                let max_height = (ui.ctx().screen_rect().height() * 0.42).clamp(100., 410.);
+                let width = ui.available_width().min(max_height * 16. / 9.);
+                let bounds = Vec2::new(width, width * 9. / 16.);
                 if let Some(path) = self.sequence_editor.movie.clone() {
                     if ui.small_button("Back to live cut").clicked() {
                         self.sequence_editor.movie = None;
@@ -732,7 +735,7 @@ impl App {
                         self.sequence_seek = true;
                         return;
                     }
-                    ui.vertical_centered(|ui| self.preview.show(ui, &path, bounds));
+                    ui.vertical_centered(|ui| self.preview.show_sequence_movie(ui, &path, bounds));
                     return;
                 }
                 if let Some((clip, offset)) = cut.at(self.playhead) {
@@ -745,7 +748,7 @@ impl App {
                     let locator = locators.iter().zip(&cut.clips).find(|(_, c)| c.shot_id == clip.shot_id)
                         .and_then(|(cue, _)| cue.as_ref());
                     let cue_frame = (offset.max(0.) * FPS).floor() as u64;
-                    // Keep the overlay's child ancestry identical across video, still and empty clips.
+                    // Keep the seek widget's identity across video, still and empty clips.
                     ui.vertical_centered(|ui| {
                         if let Some(asset) = &clip.video {
                             let seek = std::mem::take(&mut self.sequence_seek);
@@ -792,28 +795,31 @@ impl App {
                             }
                         } else {
                             self.preview.pause();
-                            let width = bounds.x.min(bounds.y * 16. / 9.);
-                            let size = Vec2::new(width, width * 9. / 16.);
+                            let (frame, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
+                            ui.painter().rect_filled(frame, 4., Color32::BLACK);
                             let rect = if let Some(asset) = &clip.anchor {
-                                Self::preview_rect(ui, asset, size)
+                                let still = egui::Image::from_uri(format!("file://{}", asset.path))
+                                    .fit_to_exact_size(bounds);
+                                let size = still.load_and_calc_size(ui, bounds).unwrap_or(bounds);
+                                let fitted = Rect::from_center_size(frame.center(), size);
+                                still.paint_at(ui, fitted);
+                                fitted
                             } else {
-                                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                                ui.painter().rect_filled(rect, 6., Color32::BLACK);
                                 if !clip.black_gap {
                                     ui.painter().text(
-                                        rect.center(),
+                                        frame.center(),
                                         egui::Align2::CENTER_CENTER,
                                         "No media for this shot",
                                         egui::FontId::proportional(14.),
                                         Color32::LIGHT_GRAY,
                                     );
                                 }
-                                rect
+                                frame
                             };
                             if let Some(cue) = locator {
                                 scene_locator::paint(ui, rect, cue, cue_frame);
                             }
-                            actions = self.preview.show_transport_overlay(ui, rect, transport);
+                            actions = self.preview.show_timeline_bar(ui, bounds.x, transport);
                             if self.play {
                                 self.playhead = (self.playhead + dt.min(0.25)).min(clip.end());
                             }
@@ -1216,6 +1222,83 @@ impl App {
             }
         }
         ui.weak("The audition replaces this clip’s original audio; the audio file stays in the library.");
+    }
+
+    fn filmcraft_export_tools(&mut self, ui: &mut egui::Ui, cut: &sequence::Timeline, selected: &sequence::Clip) {
+        egui::CollapsingHeader::new("FilmCraft export").show(ui, |ui| {
+            ui.label("Place approved voice or sound effects at a shot in this cut.");
+            let eligible = self.p().assets.iter()
+                .filter(|asset| asset.kind == Kind::Audio)
+                .map(|asset| {
+                    let is_voice = asset.audio_generation.as_ref().is_some_and(|meta| meta.kind == "voice");
+                    (asset.id.clone(), asset.name.clone(), is_voice)
+                }).collect::<Vec<_>>();
+            ui.menu_button("Add an audio take at the selected shot", |ui| {
+                if eligible.is_empty() {
+                    ui.label("Generate Concept audio or import an audio file.");
+                }
+                egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
+                    for (id, name, is_voice) in &eligible {
+                        if ui.button(name).clicked() {
+                            self.sequence_editor.filmcraft_audio.push(filmcraft::Placement {
+                                asset_id: id.clone(),
+                                shot_id: selected.shot_id.clone(),
+                                offset: 0.,
+                                role: if *is_voice { filmcraft::Role::Voice } else { filmcraft::Role::Effect },
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+            let mut remove = None;
+            for (index, placement) in self.sequence_editor.filmcraft_audio.iter_mut().enumerate() {
+                let name = eligible.iter().find(|(id, _, _)| *id == placement.asset_id)
+                    .map_or("Unavailable take", |(_, name, _)| name);
+                let anchor = cut.clips.iter().find(|clip| clip.shot_id == placement.shot_id);
+                let title = anchor.map_or("Shot no longer in cut", |clip| clip.title.as_str());
+                ui.push_id(index, |ui| {
+                    ui.label(format!("{name} / {title}"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut placement.role, filmcraft::Role::Voice, "Approved voice");
+                        ui.selectable_value(&mut placement.role, filmcraft::Role::Effect, "Sound effect");
+                        ui.label("Offset from shot start (s)");
+                        let max = anchor.map_or(0., |clip| (clip.timeline_duration() - 1. / FPS).max(0.));
+                        ui.add(egui::DragValue::new(&mut placement.offset).range(0.0..=max)
+                            .speed(1. / FPS).max_decimals(3));
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(index);
+                        }
+                    });
+                });
+            }
+            if let Some(index) = remove {
+                self.sequence_editor.filmcraft_audio.remove(index);
+            }
+            if ui.add_enabled(self.file_task.is_none(), egui::Button::new("Export to FilmCraft…")).clicked() {
+                match self.filmcraft_export_request() {
+                    Ok(request) => self.begin_file_task("FilmCraft export", file_ui::Target::FilmCraft, request),
+                    Err(error) => self.notice = error,
+                }
+            }
+            if let Some(path) = &self.sequence_editor.filmcraft_result {
+                ui.label(path.display().to_string());
+            }
+        });
+    }
+
+    fn filmcraft_export_request(&self) -> Result<file_tasks::Request, String> {
+        let project = self.p();
+        let audio = self.sequence_editor.filmcraft_audio.iter().map(|placement| {
+            let asset = project.assets.iter()
+                .find(|asset| asset.id == placement.asset_id && asset.kind == Kind::Audio)
+                .ok_or("An audio take is no longer available. Remove its placement or choose another take.")?;
+            Ok::<_, String>((placement.clone(), asset.clone()))
+        }).collect::<Result<Vec<_>, _>>()?;
+        let cut = sequence::Timeline::new(&self.visible_cut(), &project.assets);
+        Ok(file_tasks::Request::ExportFilmCraft(filmcraft::Export {
+            root: self.root.clone(), name: project.name.clone(), cut, audio,
+        }))
     }
 
     fn sequence_export_tools(&mut self, ui: &mut egui::Ui) {
@@ -1925,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn held_overlay_seek_crosses_empty_and_still_clips_without_changing_the_edit_target() {
+    fn held_seek_below_picture_crosses_empty_and_still_clips_without_changing_the_edit_target() {
         let (_directory, mut app) = app_fixture();
         for shot in &mut app.pm().shots {
             shot.video_asset = None;
@@ -1965,12 +2048,8 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let seek = |fraction| {
-            Pos2::new(
-                rect.left() + 12. + (rect.width() - 24.) * fraction,
-                rect.bottom() - 48.,
-            )
-        };
+        let track = preview::sequencer_seek_rect(rect, ctx.style().spacing.item_spacing.y);
+        let seek = |fraction| Pos2::new(track.left() + track.width() * fraction, track.center().y);
         let first = seek(0.4);
         frame(vec![
             egui::Event::PointerMoved(first),

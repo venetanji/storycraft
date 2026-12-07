@@ -383,6 +383,12 @@ impl App {
         ui.add_space(12.);
         ui.separator();
         ui.label(RichText::new(format!("Saved source prompts / {}", sources.len())).strong());
+        ui.collapsing("Read source writing", |ui| {
+            for prompt in &sources {
+                ui.strong(&prompt.title);
+                ui.label(&prompt.text);
+            }
+        });
         ui.label(RichText::new("Load a saved version into a generator. The original prompt and identity description stay unchanged.").small().color(Color32::from_gray(170)));
         let active_prompt = if node.design_role == Some(DesignRole::Generator) {
             Some(node.prompt.as_str())
@@ -438,7 +444,7 @@ impl App {
         if let Some(prompt) = picked {
             let selected_generator =
                 (node.design_role == Some(DesignRole::Generator)).then_some(node.id);
-            self.open_concept_graph(&owner);
+            self.open_concept_editor(&owner);
             let target =
                 selected_generator.or_else(|| {
                     self.p().edges.iter().find_map(|(from, to)| {

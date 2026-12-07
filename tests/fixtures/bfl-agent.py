@@ -10,7 +10,7 @@ scope = "models:read"
 thread_id = "11111111-aaaa-4bbb-8ccc-222222222222"
 login_id = "33333333-aaaa-4bbb-8ccc-444444444444"
 case = sys.argv[1]
-signed_in = False
+signed_in = case == "returning"
 thread_created = False
 
 
@@ -40,6 +40,7 @@ for line in sys.stdin:
         result = {"data": [{"name": name, "httpOrigin": origin, "authStatus": "oAuth" if signed_in else "notLoggedIn",
                             "tools": tools}], "nextCursor": None}
     elif method == "mcpServer/oauth/login":
+        assert case != "returning", "a saved session should not start OAuth again"
         assert args["name"] == name and args["scopes"] == [scope]
         assert args["clientRegistration"] == "dcr"
         host = "https://bfl-studio.preview.bfl.ai.evil.invalid" if case == "hostile-link" else origin

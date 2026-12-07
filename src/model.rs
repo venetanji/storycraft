@@ -138,6 +138,8 @@ pub struct Node {
     pub graph_position: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub concept_category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_assets: Vec<crate::concept_audio::Variant>,
 }
 impl Node {
     pub fn selected_image_id(&self) -> Option<&str> {
@@ -179,6 +181,8 @@ pub struct Asset {
     pub video_info: Option<crate::continuity::VideoInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_provenance: Option<crate::continuity::FrameProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_generation: Option<crate::elevenlabs::Metadata>,
 }
 impl Asset {
     pub fn preview_path(&self) -> Option<std::path::PathBuf> {
@@ -399,6 +403,10 @@ pub struct Project {
     pub design_categories: Vec<DesignCategory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub story_links: Vec<crate::storyworld::StoryLink>,
+    #[serde(default, skip_serializing_if = "crate::story_canvas::StoryCanvas::is_empty")]
+    pub story_canvas: crate::story_canvas::StoryCanvas,
+    #[serde(default, skip_serializing_if = "crate::board_library::BoardLibrary::is_empty")]
+    pub board_library: crate::board_library::BoardLibrary,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub scene_revisions: std::collections::BTreeMap<String, Vec<crate::storyworld::SceneRevision>>,
 }
@@ -418,6 +426,8 @@ impl Project {
             prompts: vec![],
             design_categories: vec![],
             story_links: vec![],
+            story_canvas: Default::default(),
+            board_library: Default::default(),
             scene_revisions: Default::default(),
         }
     }
@@ -517,6 +527,7 @@ impl Project {
             .unwrap_or("Unassigned scene")
     }
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.board_library.validate().map_err(anyhow::Error::msg)?;
         use std::collections::HashSet;
         let scenes: HashSet<_> = self.scenes.iter().map(|s| s.id.as_str()).collect();
         let prompts: HashSet<_> = self.prompts.iter().map(|p| p.id.as_str()).collect();
@@ -605,6 +616,7 @@ impl Project {
             generator_task: None,
             character_sheet_options: None,
             selected_variant: None,
+            audio_assets: Vec::new(),
             graph_position: None,
             concept_category: String::new(),
         });
@@ -1272,6 +1284,9 @@ impl Project {
             {
                 return Err("Invalid concept output position".into());
             }
+            if !node.audio_assets.is_empty() {
+                self.concept_audio_assets(node)?;
+            }
             if node.selected_variant.as_deref().is_some_and(|id| {
                 !node.reference_asset_ids().contains(&id)
                     || !self
@@ -1372,6 +1387,7 @@ impl Project {
                 }
             }
         }
+        self.story_canvas.forget_concepts(&removed);
         self.story_links
             .retain(|e| !removed.contains(&e.from) && !removed.contains(&e.to));
         self.nodes.retain(|n| !removed.contains(&n.id));

@@ -11,13 +11,13 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 ];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
-#[derive(Clone)]
 pub enum Request {
     ImportMedia { root: PathBuf, session: String },
     ImportProject,
     ImportScript,
     Export { filename: String, contents: String },
     ExportOriginal { filename: String, source: PathBuf },
+    ExportFilmCraft(crate::filmcraft::Export),
     PickReference,
 }
 
@@ -26,6 +26,7 @@ pub enum Output {
     Project(Box<Project>),
     Script(String),
     Exported,
+    FilmCraftExported(PathBuf),
     Reference(PathBuf),
 }
 
@@ -49,6 +50,7 @@ pub async fn run(request: Request) -> Result<Option<Output>> {
         Request::Export { filename, .. } | Request::ExportOriginal { filename, .. } => {
             dialog.set_file_name(filename).save_file().await
         }
+        Request::ExportFilmCraft(_) => dialog.pick_folder().await,
         Request::PickReference => {
             dialog
                 .add_filter("Image", IMAGE_EXTENSIONS)
@@ -86,6 +88,7 @@ pub fn run_selected(request: Request, selected: Option<PathBuf>) -> Result<Optio
             publish(&mut source, &path, true)?;
             Output::Exported
         }
+        Request::ExportFilmCraft(spec) => Output::FilmCraftExported(crate::filmcraft::write(spec, &path)?),
         Request::PickReference => {
             if !IMAGE_EXTENSIONS.contains(&extension(&path).as_str()) {
                 bail!("Reference must use a supported image extension");
@@ -105,7 +108,19 @@ pub fn prepare_media(source: &Path, root: &Path, session: &str) -> Result<Asset>
         "wav" | "mp3" | "flac" => Kind::Audio,
         _ => bail!("Unsupported media extension"),
     };
-    let mut input = open_regular(source)?;
+    let name = source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    prepare_managed(&mut open_regular(source)?, root, session, &extension, kind, name)
+}
+
+pub fn prepare_generated_audio(
+    audio: &[u8], root: &Path, session: &str, name: String,
+) -> Result<Asset> {
+    prepare_managed(&mut &*audio, root, session, "mp3", Kind::Audio, name)
+}
+
+fn prepare_managed(
+    input: &mut impl Read, root: &Path, session: &str, extension: &str, kind: Kind, name: String,
+) -> Result<Asset> {
     let root = root.canonicalize().context("Workspace is unavailable")?;
     let assets = root.join("assets");
     fs::create_dir_all(&assets).context("Cannot create workspace assets directory")?;
@@ -119,19 +134,8 @@ pub fn prepare_media(source: &Path, root: &Path, session: &str) -> Result<Asset>
         .to_str()
         .context("Workspace assets path must use UTF-8")?
         .to_owned();
-    publish(&mut input, &target, false)?;
-    Ok(Asset {
-        id: key,
-        name: source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        path: target_path,
-        kind,
-        session: session.into(),
-        ..Default::default()
-    })
+    publish(input, &target, false)?;
+    Ok(Asset { id: key, name, path: target_path, kind, session: session.into(), ..Default::default() })
 }
 
 fn extension(path: &Path) -> String {

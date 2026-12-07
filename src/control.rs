@@ -598,6 +598,17 @@ fn clone_project(
             Some((scenes.get(scene)?.clone(), revision_list))
         })
         .collect();
+    copy.story_canvas.positions = source.story_canvas.positions.iter().filter_map(|(key, xy)| Some((nodes.get(key)?.clone(), *xy))).collect();
+    for note in &mut copy.story_canvas.notes {
+        note.concept_id = note.concept_id.as_ref().and_then(|key| nodes.get(key).cloned());
+    }
+    for board in &mut copy.board_library.boards {
+        for card in &mut board.cards {
+            card.local_asset = card.local_asset.as_ref().and_then(|id| assets_map.get(id).cloned());
+            card.local_shot = card.local_shot.as_ref().and_then(|id| shots.get(id).cloned());
+            card.local_concept = card.local_concept.as_ref().and_then(|id| nodes.get(id).cloned());
+        }
+    }
     for e in &mut copy.story_links {
         e.from = nodes.get(&e.from).ok_or("Missing linked concept")?.clone();
         e.to = nodes.get(&e.to).ok_or("Missing linked concept")?.clone();
@@ -648,6 +659,14 @@ fn clone_project(
                 .iter()
                 .filter_map(|id| assets.get(id).cloned())
                 .collect();
+            node.audio_assets.retain_mut(|variant| {
+                if let Some(id) = assets.get(&variant.asset_id) {
+                    variant.asset_id = id.clone();
+                    true
+                } else {
+                    false
+                }
+            });
             node.selected_variant = node
                 .selected_variant
                 .as_ref()
@@ -655,6 +674,7 @@ fn clone_project(
         } else {
             node.asset = None;
             node.reference_assets.clear();
+            node.audio_assets.clear();
             node.selected_variant = None;
             node.bfl_library.clear();
             node.reference_consent = false;
@@ -732,8 +752,26 @@ impl App {
     pub(super) fn control_command(&mut self, method: &str, params: Value) -> Result<Value, String> {
         if method == "ui.navigate" {
             let page = match params["page"].as_str().unwrap_or("storyboard") {
-                "storyboard" => Page::Storyboard,
+                "storyboard" => {
+                    self.ui.storyboard_view = interface::StoryboardView::Board;
+                    Page::Storyboard
+                }
+                "production_canvas" => {
+                    self.close_regen();
+                    self.ui.story.panel = None;
+                    self.ui.storyboard_view = interface::StoryboardView::ProductionCanvas;
+                    let project = self.p().id.clone();
+                    self.ui.boards.open_episode(&project, params["episode"].as_str());
+                    Page::Storyboard
+                }
                 "canvas" => Page::Canvas,
+                "story_canvas" => {
+                    self.design.view = design_library::DesignView::Library;
+                    self.selected = None;
+                    self.selected_edge = None;
+                    self.ui.story.graph = true;
+                    Page::Canvas
+                }
                 "sequencer" => Page::Sequencer,
                 "settings" => Page::Settings,
                 "library" => Page::Library,
@@ -752,7 +790,8 @@ impl App {
                 {
                     return Err("Concept not found in active project".into());
                 }
-                self.open_concept_graph(concept);
+                self.open_concept_editor(concept);
+                self.ui.story.canvas.recenter = true;
             }
             if let Some(shot) = params["shot_id"].as_str() {
                 let target = self
@@ -770,6 +809,9 @@ impl App {
                     .unwrap_or_default();
                 self.selected_shot = Some(shot.into());
                 self.selected_scene = None;
+                if params["page"] == "production_canvas" {
+                    self.ui.boards.focus_shot = Some(shot.into());
+                }
                 if page == Page::Sequencer {
                     self.sequence_select_shot(shot)?;
                 }
@@ -1175,6 +1217,45 @@ fn mutate_document(
     }
     let p = project_mut(workspace, params)?;
     match method {
+        "canvas.record_run" => {
+            let canvas = string(params,"canvas_id")?;
+            let node = string(params,"node_id")?;
+            let run = string(params,"run_id")?;
+            let status = string(params,"status")?;
+            let outputs = params["outputs"].as_array().ok_or("Expected Studio outputs")?;
+            let card=p.board_library.boards.iter_mut().find(|b|b.id==canvas)
+                .and_then(|b|b.cards.iter_mut().find(|c|c.id==node)).ok_or("No such canvas node")?;
+            if let Some(record)=card.runs.iter_mut().find(|r|r.run_id==run) {
+                record.status=status;
+                if !outputs.is_empty(){record.outputs.clone_from(outputs);}
+            } else {
+                card.runs.push(crate::studio_node::NodeRun {operation:string(params,"operation_id")?,run_id:run.clone(),status,outputs:outputs.clone()});
+            }
+            Ok(json!({"run_id":run,"node_id":node}))
+        }
+        "canvas.import_board" => {
+            let board: crate::board_library::Board = serde_json::from_value(params["board"].clone())
+                .map_err(|e| format!("Invalid canvas: {e}"))?;
+            let id = board.id.clone();
+            let count = board.cards.len();
+            let episode = params.get("episode").map(|v| v.as_str().ok_or("Episode must be a string")).transpose()?;
+            if episode.is_some_and(|e| e.trim().is_empty()) {
+                return Err("Enter an episode name.".into());
+            }
+            let concept = boolean(params, "concept", false)?;
+            p.board_library.install(board)?;
+            if episode.is_some() {p.board_library.select(episode, Some(id.clone()));}
+            if concept {p.board_library.select(None, Some(id.clone()));}
+            Ok(json!({"canvas_id":id,"cards":count,"episode":episode}))
+        }
+        "canvas.add_note" => {
+            let note: crate::story_canvas::CanvasNote =
+                serde_json::from_value(params["note"].clone()).map_err(|e| e.to_string())?;
+            let key = note.id.clone();
+            p.story_canvas.notes.push(note);
+            p.story_canvas.validate(p)?;
+            Ok(json!({"note_id":key}))
+        }
         "projects.update" => {
             for (key, value) in params.as_object().ok_or("Params must be an object")? {
                 match key.as_str() {
@@ -2187,6 +2268,11 @@ mod tests {
             id: "job".into(),
             ..Default::default()
         });
+        source.board_library.install(serde_json::from_value(json!({
+            "id":"f6d092a5-dc05-48fb-997d-7ee48852f342","title":"Opening","groups":[],
+            "cards":[{"id":"remote-card","name":"Opening","kind":"image","xy":[12,55],
+                "local_asset":"image","local_shot":"shot","local_concept":concept}]
+        })).unwrap()).unwrap();
         let original = serde_json::to_string(&source).unwrap();
         let (copy, maps) = clone_project(&source, "Trailer", true, false).unwrap();
         assert_ne!(source.id, copy.id);
@@ -2194,6 +2280,11 @@ mod tests {
         assert!(copy.jobs.is_empty());
         assert_eq!(copy.scenes[0].id, maps["scenes"]["scene"]);
         assert_eq!(copy.shots[0].scene, copy.scenes[0].id);
+        let card = &copy.board_library.boards[0].cards[0];
+        assert_eq!(card.id, "remote-card");
+        assert_eq!(card.local_asset.as_ref(), Some(&copy.assets[0].id));
+        assert_eq!(card.local_shot.as_ref(), Some(&copy.shots[0].id));
+        assert_eq!(card.local_concept.as_deref(), maps["nodes"][&concept].as_str());
         assert!(copy
             .nodes
             .iter()

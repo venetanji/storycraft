@@ -1,0 +1,105 @@
+import {createWriteStream} from 'node:fs';
+import {readFile,writeFile,mkdir,rename,stat,rm} from 'node:fs/promises';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {randomUUID} from 'node:crypto';
+import {pipeline} from 'node:stream/promises';
+import {withStudioCanvas} from './studio-canvas-client.mjs';
+
+const extensions=new Map(Object.entries({
+  'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/avif':'avif',
+  'audio/mpeg':'mp3','audio/mp3':'mp3','audio/wav':'wav','audio/x-wav':'wav','audio/flac':'flac',
+  'audio/mp4':'m4a','audio/aac':'aac','audio/ogg':'ogg','audio/webm':'webm',
+  'video/mp4':'mp4','video/webm':'webm','video/quicktime':'mov'
+}));
+const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function atomicWrite(file,bytes) {
+  const temp=file+'.'+randomUUID();
+  try {
+    await writeFile(temp,bytes,{mode:0o600,flag:'wx'});
+    await rename(temp,file);
+  } finally {await rm(temp,{force:true});}
+}
+async function readOptional(file) {
+  try {return JSON.parse(await readFile(file,'utf8'));}
+  catch(error){if(error.code!=='ENOENT') throw error;}
+}
+
+export async function savePreview(call,assetId,dir) {
+  const raw=await call('get_asset',{assetId,preview:true},{raw:true});
+  const record=raw.structuredContent ?? JSON.parse(raw.content.find(c=>c.type==='text')?.text ?? '{}');
+  if(record.id!==assetId) throw Error('Studio returned a different asset identity.');
+  const image=raw.content.find(c=>c.type==='image' && extensions.has(c.mimeType) && c.mimeType.startsWith('image/'));
+  if(!image) throw Error('Studio has no preview image for this output.');
+  const bytes=Buffer.from(image.data,'base64');
+  if(!bytes.length) throw Error('Studio returned an empty preview.');
+  const file='preview.'+extensions.get(image.mimeType);
+  await atomicWrite(join(dir,file),bytes);
+  const recordFile={assetId,file,kind:'image',bytes:bytes.length};
+  await atomicWrite(join(dir,'preview.json'),JSON.stringify(recordFile));
+  return recordFile;
+}
+
+// The receipt survives a failed acknowledgement. Reuse its download ID for
+// the same save and confirm the file already on disk without downloading again.
+export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
+  const idPath=join(dir,'download-id');
+  try {await writeFile(idPath,randomUUID(),{mode:0o600,flag:'wx'});}
+  catch(error){if(error.code!=='EEXIST')throw error;}
+  const downloadId=(await readFile(idPath,'utf8')).trim();
+  if(!uuid.test(downloadId))throw Error('The saved download ID is invalid.');
+  const pendingPath=join(dir,'pending.json');
+  let pending=await readOptional(pendingPath);
+  if(!pending) {
+    const record=await call('get_asset',{assetId,transferableDownload:true,downloadId});
+    const d=record.download;
+    if(record.id!==assetId)throw Error('Studio returned a different asset identity.');
+    if(!d?.url)throw Error('Studio downloads are unavailable for this connection.');
+    const receipt=d.receipt ?? record.receipt ?? record.downloadReceipt?.receipt;
+    if((d.downloadId && d.downloadId!==downloadId) || !/^[\w-]{43}$/.test(receipt ?? ''))throw Error('Studio returned an invalid download receipt.');
+    const mime=(d.mime ?? '').split(';')[0].toLowerCase(), ext=extensions.get(mime);
+    if(!ext || mime.split('/')[0]!==record.kind || !Number.isSafeInteger(d.bytes) || d.bytes<1)throw Error('Studio returned unsupported media metadata.');
+    if(new URL(d.url).protocol!=='https:')throw Error('Studio returned an invalid download link.');
+    const file='output.'+ext, temp=join(dir,randomUUID()+'.part');
+    try {
+      const response=await fetchBytes(d.url,{signal:AbortSignal.timeout(180000)});
+      if(!response.ok || !response.body)throw Error('Could not fetch the Studio file.');
+      await pipeline(response.body,async function*(chunks) {
+        let bytes=0;
+        for await(const chunk of chunks){bytes+=chunk.length;if(bytes>d.bytes)throw Error('Downloaded file exceeds its declared size.');yield chunk;}
+      },createWriteStream(temp,{flags:'wx',mode:0o600}));
+      if((await stat(temp)).size!==d.bytes)throw Error('Downloaded file size differs from the Studio receipt.');
+      pending={assetId,downloadId,receipt,file,bytes:d.bytes,kind:record.kind};
+      await rename(temp,join(dir,file));
+      await atomicWrite(pendingPath,JSON.stringify(pending));
+    } finally {await rm(temp,{force:true});}
+  }
+  if(pending.assetId!==assetId || pending.downloadId!==downloadId || !/^output\.[a-z0-9]+$/.test(pending.file))throw Error('The saved media receipt is invalid.');
+  const bytesSaved=(await stat(join(dir,pending.file))).size;
+  if(bytesSaved!==pending.bytes)throw Error('Cached file size differs from the Studio receipt.');
+  await call('confirm_download',{assetId,downloadId,bytesSaved,receipt:pending.receipt});
+  const recordFile={assetId,file:pending.file,kind:pending.kind,bytes:bytesSaved};
+  await atomicWrite(join(dir,'original.json'),JSON.stringify(recordFile));
+  await rm(pendingPath,{force:true});
+  return recordFile;
+}
+
+if(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) {
+  try{
+    const [mode,server,assetId,dir]=process.argv.slice(2);
+    if(!uuid.test(assetId) || !dir || !['original','preview'].includes(mode))throw Error('Invalid media request.');
+    await mkdir(dir,{recursive:true,mode:0o700});
+    const original=mode==='original';
+    await withStudioCanvas(server,call=>(original?saveOriginal:savePreview)(call,assetId,dir),
+      {tools:original?['get_asset','confirm_download']:['get_asset']});
+  }catch(error){
+    // Never put transport details, signed links or receipts in the native UI.
+    const message=/scope|forbidden|unauthori[sz]ed/i.test(error.message)
+      ? 'The connected Studio account lacks permission for this media request.'
+      : /^(Studio (returned|downloads|has no)|Downloaded file|Cached file)/.test(error.message)
+        ? error.message : 'Could not retrieve or confirm the media with the connected Studio account.';
+    console.error(message);
+    process.exitCode=1;
+  }
+}

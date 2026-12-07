@@ -1,0 +1,69 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {operate} from './studio-node.mjs';
+
+const base={projectId:'board',nodeId:'node'};
+function fixture(supplied=false) {
+  let revision=7;
+  let node={id:'node',name:'Rain',kind:'video',position:{x:40,y:30},inputs:['ref'],supplied,
+    videoSettings:{duration:4,model:'flux-3-omni'},selections:{video:{assetId:'take1',requestId:'prior'}}};
+  const calls=[];
+  async function call(name,args) {
+    calls.push([name,args]);
+    if (name==='read_canvas') return {projectId:'board',revision,node:structuredClone(node)};
+    if (name==='get_canvas_run') return {projectId:'board',run:{id:'run',state:'ready',steps:[
+      {key:'other:video',state:'ready',outputIds:['wrong']},{key:'node:video',state:'ready',requestId:'req',outputIds:['take1','take2']}
+    ]}};
+    if (name==='get_asset') return {id:args.assetId,kind:args.assetId==='image'?'image':'video'};
+    if (name==='preview_canvas_edits') return {proposalHash:'hash'};
+    if (name==='update_canvas') {
+      assert.equal(args.proposalHash,'hash');assert.equal(args.baseNumber,revision);
+      const [edit]=args.edits;
+      if (edit.type==='put_card') node=edit.card;
+      else node.selections.video=edit.selection;
+      return {revision:++revision};
+    }
+    if (name==='quote_canvas') return {projectId:'board',revision,quote:'quote-token',credits:7};
+    if (name==='run_canvas') return {run:{id:'run',state:'running'}};
+    assert.fail(name);
+  }
+  return {call,calls};
+}
+test('read exposes optional provider settings and exact run alternatives',async()=>{
+  const {call}=fixture();
+  const s=await operate(call,{...base,action:'read',runId:'run'});
+  assert.equal(s.selected,'take1');assert.deepEqual(s.outputs.map(o=>o.assetId),['take1','take2']);
+  assert.ok(s.schema.properties.camera);assert.ok(s.schema.properties.videoSettings.properties.model);
+  assert.equal(s.generatable,true);
+});
+test('save previews a full card at the observed revision preserving untouched settings',async()=>{
+  const {call,calls}=fixture();
+  const params={...base,action:'save',operationId:'op',expectedRevision:7,settings:{videoSettings:{duration:10}}};
+  const s=await operate(call,params);
+  assert.equal(s.settings.videoSettings.model,'flux-3-omni');assert.equal(s.selected,'take1');
+  assert.equal(s.settings.videoSettings.duration,10);assert.equal(s.revision,8);
+  await assert.rejects(operate(call,params),/revision changed/);
+  assert.equal(calls.filter(([tool])=>tool==='update_canvas').length,1);
+});
+test('quote and explicit run remain scoped to exactly one approved node',async()=>{
+  const {call,calls}=fixture();const q=await operate(call,{...base,action:'quote',fresh:true});
+  const args={...base,action:'run',approvedQuote:q,operationId:'op'};
+  const result=await operate(call,args);assert.equal(result.runId,'run');
+  assert.deepEqual(calls.at(-1)[1],{projectId:'board',target:'node:video',mode:'node',fresh:true,quote:'quote-token',maxCredits:7,operationId:'op'});
+  await assert.rejects(operate(call,{...args,approvedQuote:{...q,nodeId:'different'}}),/does not match/);
+});
+test('select verifies output provenance and supports a supplied Library asset',async()=>{
+  const {call}=fixture();const req={...base,action:'select',operationId:'op',expectedRevision:7,runId:'run'};
+  await assert.rejects(operate(call,{...req,assetId:'wrong'}),/verified output/);
+  assert.equal((await operate(call,{...req,assetId:'take2'})).selected,'take2');
+  const supplied=fixture(true);
+  const sreq={...req,libraryAsset:true,runId:undefined};
+  await assert.rejects(operate(supplied.call,{...sreq,assetId:'image'}),/type does not match/);
+  assert.equal((await operate(supplied.call,{...sreq,assetId:'library-video'})).selected,'library-video');
+});
+test('ambiguous writes never replay',async()=>{
+  const {call}=fixture();let writes=0;
+  const ambiguous=async(name,args)=>{if(name==='update_canvas'){writes++;throw Error('timeout');}return call(name,args);};
+  await assert.rejects(operate(ambiguous,{...base,action:'save',settings:{name:'Wind'},expectedRevision:7,operationId:'op'}),/timeout/);
+  assert.equal(writes,1);
+});

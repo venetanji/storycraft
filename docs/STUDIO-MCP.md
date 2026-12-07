@@ -99,7 +99,7 @@ Standalone canvas input nodes can carry image, audio or video assets into an
 Omni shot. An explicit `reference_name` binds exactly one selected asset under
 that alias, scoped to the connected shot. The authored prompt is preserved;
 unknown or duplicate aliases fail instead of becoming text-only references.
-Concept appearance and concept design graphs still require images. Image
+Concept appearance references use images. Image
 generation and keyframe-only video models reject attached audio/video guides.
 
 Preparation fingerprints files inside the active workspace's `assets/`, with
@@ -212,6 +212,30 @@ acceptance or rendered quality, or resume Thor's frozen production. Any later
 generation requires the user's authorization and a connected agent handling the
 visible pending queue.
 
+### Concept audio takes
+
+From a Concept record or its canvas inspector, open **Concept audio → Generate
+audio**. Enter an ElevenLabs key for this app session. Voice uses Eleven v4.
+Enter a narration voice ID, or leave it blank and start each dialogue line
+with its voice ID followed by a colon. Sound effects use Eleven SFX v3 and
+can take a 0.5–30 second duration. Each **Generate one take** sends one
+request and adds a saved alternate. Open **Audition** to play the saved file.
+A dialogue take is a single mix with optional timestamp annotations.
+
+In a shot prompt type **@** and search by Concept or take name. Pick the
+specific take. The inserted alias stays with that take even when another is
+generated from the same Concept. The review displays the take, media type
+and frozen SHA-256. FLUX 3.1 Omni video accepts these explicit audio
+references in reference mode. A missing file, wrong type, changed bytes,
+incompatible model or missing verified Studio binding blocks the request.
+
+The ElevenLabs key stays in app memory for the session. The external Studio
+agent uses its existing upload and binding route for the reviewed file. For
+`canvas-plan.mjs`, supply the verified remote mapping as
+`bindings.assets[assetId] = { assetId: studioId, sha256 }`. Studio Canvas
+planning accepts the binding only when the supplied hash matches the saved
+take. An ElevenLabs take stays local until explicitly attached and uploaded.
+
 ### Native character sheets on a Studio canvas
 
 Call `storycraft_canvas_plan` with the native project ID, the destination canvas ID
@@ -225,6 +249,26 @@ Preview the returned edits with Studio MCP at the current canvas revision, then
 save that preview. Quote the sheet and the intended video before running either.
 Select a sheet output before generating the dependent video. A downstream quote
 also includes connected finishing tools such as upscale.
+
+### Story canvas and notes
+
+In **Concepts → Graph**, drag a concept to arrange it or click to edit it in the
+right panel. The List view opens the same editor. Expand **Generation workflow**
+to edit inputs and generators, including character-sheet stages. **Add note** creates a text card you can move, edit and link to a
+concept. The portable project saves notes, positions and links. Pan by dragging
+the background and zoom with a pinch or the wheel. Open **Writing** to locate text cards, including project notes and sourced relationships. Image cards fill their preview edge to edge. Open the right panel to inspect the full reference.
+
+**Studio → Sync to BFL Studio** sends a snapshot of this project's story canvas through
+the external Codex MCP client. Sign in to Studio with canvas read and write
+access first. Select the board settings JSON on first use, or point
+`STORYCRAFT_CANVAS_SETTINGS` to that file. The default connection name is
+`bfl-studio`; set `STORYCRAFT_CANVAS_SERVER` to use another Studio connection.
+The file contains the Storycraft project ID, Studio image bindings, and a list
+of named boards with their canvas IDs and partition options. Sync writes its
+per-board manifests beside this file, so keep them together. Each Studio canvas
+holds up to 100 cards. The linked story board, concept library and index can use
+separate canvases. Sync reports conflicting edits for review. Generation remains
+a separate Studio action.
 
 ### Camera direction
 
@@ -258,3 +302,19 @@ change applies to future generation and never changes an old take's provenance.
 Source evidence: authenticated Studio MCP `list_models`, Canvas node reads and
 validated/saved camera edits on 7 December 2026. Context7 was unavailable in the
 session's tool catalog; the connected provider schemas were used directly.
+
+### Choose canvases in Storycraft
+
+Open **Concepts → Graph** and choose the canvas for the project's concepts. The
+native story graph remains available in the same picker. Under **Production → Graph**, choose an episode, then link one or more saved canvases.
+Each episode remembers its active canvas. Select a card to edit its Studio node settings in the right panel. **Generate new take** quotes that node. Confirm the displayed credits to run it, then choose **Use on node** beside the desired output. **Open storyboard shot** opens local shot details. The left drawer holds episode, canvas and scene navigation.
+
+**Load canvas** accepts a Studio canvas URL or ID through the configured Studio
+MCP connection. It also opens an exported canvas plan, story graph manifest or
+normalized board JSON. **Refresh from Studio** updates a saved snapshot on
+demand. When Studio omits scene bounds, the viewer identifies cached or estimated
+group geometry. Storycraft stores the board and its assignments with the project.
+The MCP method `canvas.import_board` accepts the same normalized board, with an
+optional `episode` or `concept` assignment.
+
+For automation, call `canvas.quote_node` with the native project, canvas and node IDs. Pass its result as `approved_quote` to `canvas.run_node` with an explicit confirmation and stable operation UUID. `canvas.recover_run` checks the durable run ID through Studio and records its outputs on the matching native canvas card. Use a new recovery operation ID for each new status observation. Set `STORYCRAFT_CANVAS_SERVER` to the external MCP connection name used by the desktop app.

@@ -1,5 +1,45 @@
 use super::*;
 
+/// Zoom around the gesture centroid (or the cursor for trackpad and wheel events).
+pub(super) fn zoom_canvas(
+    ui: &egui::Ui,
+    rect: Rect,
+    pan: &mut Vec2,
+    zoom: &mut f32,
+    min: f32,
+    max: f32,
+) -> bool {
+    let (anchor, translation, scale, pinching) = ui.input(|input| {
+        if let Some(touch) = input.multi_touch() {
+            return (
+                Some(touch.center_pos),
+                touch.translation_delta,
+                touch.zoom_delta,
+                true,
+            );
+        }
+        let gesture = input.zoom_delta();
+        let scale = if gesture != 1. {
+            gesture
+        } else {
+            (input.smooth_scroll_delta.y * 0.002).exp()
+        };
+        (input.pointer.hover_pos(), Vec2::ZERO, scale, gesture != 1.)
+    });
+    let Some(anchor) =
+        anchor.filter(|p| rect.contains(*p) && ui.ctx().layer_id_at(*p) == Some(ui.layer_id()))
+    else {
+        return false;
+    };
+    if scale.is_finite() && (scale != 1. || translation != Vec2::ZERO) {
+        let local = anchor - rect.min;
+        let next = (*zoom * scale).clamp(min, max);
+        *pan = local - (local - translation - *pan) * (next / *zoom);
+        *zoom = next;
+    }
+    pinching
+}
+
 fn curve(from: Pos2, to: Pos2) -> [Pos2; 4] {
     let reach = ((to.x - from.x).abs() * 0.45).clamp(48., 160.);
     [
@@ -46,7 +86,7 @@ fn fit_nodes(nodes: &[Node], size: Vec2) -> (Vec2, f32) {
     (size * 0.5 - bounds.center().to_vec2() * scale, scale)
 }
 
-fn concept_icon(painter: &egui::Painter, center: Pos2, kind: Option<ConceptKind>, scale: f32) {
+pub(super) fn concept_icon(painter: &egui::Painter, center: Pos2, kind: Option<ConceptKind>, scale: f32) {
     let stroke = Stroke::new(1.5_f32, Color32::from_gray(185));
     let p = |x, y| center + Vec2::new(x, y) * scale;
     match kind {
@@ -91,7 +131,7 @@ fn concept_icon(painter: &egui::Painter, center: Pos2, kind: Option<ConceptKind>
     }
 }
 
-fn compatible_nodes(project: &Project, from: &str, to: &Node) -> bool {
+pub(super) fn compatible_nodes(project: &Project, from: &str, to: &Node) -> bool {
     let Some(source) = project.nodes.iter().find(|n| n.id == from) else {
         return false;
     };
@@ -123,32 +163,12 @@ fn compatible_nodes(project: &Project, from: &str, to: &Node) -> bool {
 }
 
 impl App {
-    fn visible_canvas_nodes(&self, scope: Option<&str>) -> Vec<Node> {
-        let mut external = 0;
+    fn visible_canvas_nodes(&self) -> Vec<Node> {
         self.p()
             .nodes
             .iter()
-            .filter(|n| {
-                self.p().node_in_graph(n, scope)
-                    || (scope.is_some()
-                        && n.concept_kind.is_some()
-                        && self.link_from.as_ref() == Some(&n.id))
-            })
+            .filter(|n| self.p().node_in_graph(n, None))
             .cloned()
-            .map(|mut n| {
-                if let Some(scope) = scope {
-                    if n.id == scope {
-                        let p = n.graph_position.unwrap_or([1060., 240.]);
-                        n.x = p[0];
-                        n.y = p[1];
-                    } else if n.concept_kind.is_some() && n.graph_scope.is_none() {
-                        n.x = -280.;
-                        n.y = 40. + external as f32 * 220.;
-                        external += 1;
-                    }
-                }
-                n
-            })
             .collect()
     }
     fn restore_canvas_snapshot(&mut self, snapshot: Project) {
@@ -167,23 +187,14 @@ impl App {
             self.design_library(ui);
             return;
         }
-        let scope = self.design.active_scope().map(str::to_owned);
-        if scope.as_ref().is_some_and(|id| {
-            !self
-                .p()
-                .nodes
-                .iter()
-                .any(|n| &n.id == id && n.concept_kind.is_some())
-        }) {
-            self.design.view = design_library::DesignView::Library;
-            self.design_library(ui);
-            return;
-        }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Back to canvases").clicked(){self.design.view=design_library::DesignView::Library;self.selected=None;self.selected_edge=None;self.link_from=None;}
-            let title=scope.as_ref().and_then(|id|self.p().nodes.iter().find(|n|&n.id==id)).map(|n|n.title.as_str()).unwrap_or("Project graph");
-            ui.label(RichText::new(title).strong());
-            if let Some(id)=scope.as_deref(){if ui.button("Save category workflow").on_hover_text("Use this editable graph as the starting workflow for new concepts in this category").clicked(){self.checkpoint();match self.pm().save_concept_workflow(id){Ok(())=>self.notice="Saved category workflow. Existing concept graphs are unchanged.".into(),Err(error)=>self.notice=error}}}
+            if ui.button("Back to concepts").clicked() {
+                self.design.view = design_library::DesignView::Library;
+                self.selected = None;
+                self.selected_edge = None;
+                self.link_from = None;
+            }
+            ui.strong("Project graph");
         });
         ui.add_space(8.);
         if self
@@ -199,123 +210,75 @@ impl App {
                 ui.heading("Design canvas");
                 ui.add_space(6.);
             }
-            ui.menu_button(
-                if scope.is_some() {
-                    "Add stage"
-                } else {
-                    "Add concept"
-                },
-                |ui| {
-                    if let Some(owner) = scope.as_deref() {
-                        for role in [
-                            DesignRole::Generator,
-                            DesignRole::References,
-                            DesignRole::Prompt,
-                            DesignRole::Style,
-                        ] {
-                            if ui.button(role.label()).clicked() {
-                                self.checkpoint();
-                                match self.pm().add_design_node(owner, role, role.label()) {
+            ui.menu_button("Add concept", |ui| {
+                for category in self.p().concept_categories() {
+                    if ui.button(&category.name).clicked() {
+                        self.checkpoint();
+                        if let Ok(key) = self.pm().add_concept_in_category(&category.id) {
+                            self.open_concept_editor(&key);
+                        }
+                        fit = true;
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                ui.menu_button("Media and notes", |ui| {
+                    for (kind, label) in [
+                        (Kind::Image, "Image card"),
+                        (Kind::Video, "Video card"),
+                        (Kind::Text, "Note"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.checkpoint();
+                            self.selected = Some(self.pm().add_node(kind));
+                            self.selected_edge = None;
+                            fit = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
+            });
+            ui.menu_button("Add shot", |ui| {
+                if self.p().shots.is_empty() {
+                    ui.label("Create a storyboard shot first.");
+                    if ui.button("Open storyboard").clicked() {
+                        self.page = Page::Storyboard;
+                        ui.close_menu();
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(280.)
+                    .show(ui, |ui| {
+                        for shot in self.p().shots.clone() {
+                            let existing = self
+                                .p()
+                                .nodes
+                                .iter()
+                                .any(|n| n.shot_id.as_ref() == Some(&shot.id));
+                            let title = format!(
+                                "{} / {}{}",
+                                shot.title,
+                                self.p().scene_title(&shot.scene),
+                                if existing { " (on canvas)" } else { "" }
+                            );
+                            if ui.add(egui::Button::new(title).wrap()).clicked() {
+                                if !existing {
+                                    self.checkpoint();
+                                }
+                                match self.pm().add_shot_node(&shot.id) {
                                     Ok(key) => {
                                         self.selected = Some(key);
                                         self.selected_edge = None;
                                         self.show_inspector = Some(true);
-                                        fit = true;
                                     }
                                     Err(error) => self.notice = error,
-                                }
-                                ui.close_menu();
-                            }
-                        }
-                        ui.separator();
-                        ui.menu_button("Use another concept", |ui| {
-                            for concept in self
-                                .p()
-                                .nodes
-                                .iter()
-                                .filter(|n| n.concept_kind.is_some() && n.id != owner)
-                                .cloned()
-                                .collect::<Vec<_>>()
-                            {
-                                if ui.button(&concept.title).clicked() {
-                                    self.link_from = Some(concept.id);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    } else {
-                        for category in self.p().concept_categories() {
-                            if ui.button(&category.name).clicked() {
-                                self.checkpoint();
-                                if let Ok(key) = self.pm().add_concept_in_category(&category.id) {
-                                    self.open_concept_graph(&key);
                                 }
                                 fit = true;
                                 ui.close_menu();
                             }
                         }
-                        ui.separator();
-                        ui.menu_button("Media and notes", |ui| {
-                            for (kind, label) in [
-                                (Kind::Image, "Image card"),
-                                (Kind::Video, "Video card"),
-                                (Kind::Text, "Note"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    self.checkpoint();
-                                    self.selected = Some(self.pm().add_node(kind));
-                                    self.selected_edge = None;
-                                    fit = true;
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    }
-                },
-            );
-            if scope.is_none() {
-                ui.menu_button("Add shot", |ui| {
-                    if self.p().shots.is_empty() {
-                        ui.label("Create a storyboard shot first.");
-                        if ui.button("Open storyboard").clicked() {
-                            self.page = Page::Storyboard;
-                            ui.close_menu();
-                        }
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(280.)
-                        .show(ui, |ui| {
-                            for shot in self.p().shots.clone() {
-                                let existing = self
-                                    .p()
-                                    .nodes
-                                    .iter()
-                                    .any(|n| n.shot_id.as_ref() == Some(&shot.id));
-                                let title = format!(
-                                    "{} / {}{}",
-                                    shot.title,
-                                    self.p().scene_title(&shot.scene),
-                                    if existing { " (on canvas)" } else { "" }
-                                );
-                                if ui.add(egui::Button::new(title).wrap()).clicked() {
-                                    if !existing {
-                                        self.checkpoint();
-                                    }
-                                    match self.pm().add_shot_node(&shot.id) {
-                                        Ok(key) => {
-                                            self.selected = Some(key);
-                                            self.selected_edge = None;
-                                            self.show_inspector = Some(true);
-                                        }
-                                        Err(error) => self.notice = error,
-                                    }
-                                    fit = true;
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                });
-            }
+                    });
+            });
             ui.menu_button("View", |ui| {
                 if ui.button("Fit all").clicked() {
                     fit = true;
@@ -323,18 +286,13 @@ impl App {
                 }
                 if ui.button("Arrange nodes").clicked() {
                     self.checkpoint();
-                    let visible = self.visible_canvas_nodes(scope.as_deref());
+                    let visible = self.visible_canvas_nodes();
                     for (i, visible) in visible.iter().enumerate() {
                         if let Some(node) = self.pm().nodes.iter_mut().find(|n| n.id == visible.id)
                         {
                             let position =
                                 [40. + (i % 3) as f32 * 290., 40. + (i / 3) as f32 * 220.];
-                            if scope.as_deref() == Some(node.id.as_str()) {
-                                node.graph_position = Some(position);
-                            } else if node.graph_scope.is_some() || scope.is_none() {
-                                node.x = position[0];
-                                node.y = position[1];
-                            }
+                            [node.x, node.y] = position;
                         }
                     }
                     fit = true;
@@ -389,7 +347,7 @@ impl App {
                 }
             } else {
                 ui.label(
-                    RichText::new(if scope.is_some(){"Connect references and instructions to generators, then publish to the output."}else{"Connect concepts to shots. Double-click a concept to open its production graph."})
+                    RichText::new("Connect concepts to shots. Double-click a concept to edit it.")
                         .color(interface::MUTED),
                 );
             }
@@ -397,23 +355,13 @@ impl App {
         ui.add_space(12.);
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        let visible_nodes = self.visible_canvas_nodes(scope.as_deref());
+        let visible_nodes = self.visible_canvas_nodes();
         if fit {
             (self.pan, self.zoom) = fit_nodes(&visible_nodes, rect.size());
         }
-        if response.dragged() && self.link_from.is_none() {
+        let pinch = zoom_canvas(ui, rect, &mut self.pan, &mut self.zoom, 0.01, 1.8);
+        if !pinch && response.dragged() && self.link_from.is_none() {
             self.pan += response.drag_delta();
-        }
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.1 {
-                let old = self.zoom;
-                self.zoom = (self.zoom * (scroll * 0.002).exp()).clamp(0.3, 1.8);
-                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                    let local = pos - rect.min;
-                    self.pan = local - (local - self.pan) * (self.zoom / old);
-                }
-            }
         }
         if !self.ui.settings_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.link_from = None;
@@ -536,27 +484,18 @@ impl App {
                 self.selected_edge = None;
             }
             if hit.double_clicked() && node.concept_kind.is_some() {
-                self.open_concept_graph(&node.id);
+                self.open_concept_editor(&node.id);
             }
             if hit.drag_started() {
                 self.checkpoint();
                 self.selected = Some(node.id.clone());
                 self.selected_edge = None;
             }
-            if hit.dragged()
-                && self.link_from.is_none()
-                && !(scope.is_some()
-                    && node.graph_scope.is_none()
-                    && scope.as_deref() != Some(node.id.as_str()))
-            {
+            if !pinch && hit.dragged() && self.link_from.is_none() {
                 let delta = hit.drag_delta() / self.zoom;
                 if let Some(n) = self.pm().nodes.iter_mut().find(|n| n.id == node.id) {
-                    if scope.as_deref() == Some(n.id.as_str()) {
-                        n.graph_position = Some([node.x + delta.x, node.y + delta.y]);
-                    } else {
-                        n.x += delta.x;
-                        n.y += delta.y;
-                    }
+                    n.x += delta.x;
+                    n.y += delta.y;
                 }
             }
             let selected = self.selected.as_ref() == Some(&node.id);
@@ -634,11 +573,7 @@ impl App {
                     );
                     if let Some(asset) = self.p().assets.iter().find(|a| &a.id == id) {
                         if let Some(path) = asset.preview_path() {
-                            ui.put(
-                                thumbnail,
-                                egui::Image::from_uri(format!("file://{}", path.display()))
-                                    .fit_to_exact_size(thumbnail.size()),
-                            );
+                            interface::paint_reference(ui, &path.to_string_lossy(), thumbnail);
                         } else {
                             painter.text(
                                 thumbnail.center(),
@@ -731,15 +666,13 @@ impl App {
                 }
             }
             for (input, center) in [(true, r.left_center()), (false, r.right_center())] {
-                let own_output =
-                    scope.as_deref() == Some(node.id.as_str()) && node.concept_kind.is_some();
                 let input_stage = matches!(
                     node.design_role,
                     Some(DesignRole::References | DesignRole::Prompt | DesignRole::Style)
                 );
-                if (input && node.concept_kind.is_some() && !own_output)
+                if (input && node.concept_kind.is_some())
                     || (input && input_stage)
-                    || (!input && (node.shot_id.is_some() || own_output))
+                    || (!input && node.shot_id.is_some())
                 {
                     continue;
                 }
@@ -760,19 +693,19 @@ impl App {
                 };
                 painter.circle_filled(center, 6., Color32::from_gray(22));
                 painter.circle_stroke(center, 6., Stroke::new(2.0_f32, color));
-                pin.clone().on_hover_text(if own_output {
-                    "Publish the selected image from a connected generator"
-                } else if node.design_role == Some(DesignRole::Generator) && input {
-                    "References, style, prompt or generated image inputs"
-                } else if input && node.shot_id.is_some() {
-                    "Concept inputs: click or drop a concept reference here"
-                } else if input {
-                    "Organizational input: click or drop a link here"
-                } else if node.concept_kind.is_some() {
-                    "Concept references: drag or click, then choose a shot input"
-                } else {
-                    "Organizational output: drag or click to start a link"
-                });
+                pin.clone().on_hover_text(
+                    if node.design_role == Some(DesignRole::Generator) && input {
+                        "References, style, prompt or generated image inputs"
+                    } else if input && node.shot_id.is_some() {
+                        "Concept inputs: click or drop a concept reference here"
+                    } else if input {
+                        "Organizational input: click or drop a link here"
+                    } else if node.concept_kind.is_some() {
+                        "Concept references: drag or click, then choose a shot input"
+                    } else {
+                        "Organizational output: drag or click to start a link"
+                    },
+                );
                 if !input && (pin.clicked() || pin.drag_started()) {
                     self.link_from = Some(node.id.clone());
                 }
@@ -979,6 +912,45 @@ mod tests {
         let points = curve(Pos2::new(0., 0.), Pos2::new(800., 0.));
         assert!(near_curve(Pos2::new(412., 0.), points));
         assert!(!near_curve(Pos2::new(412., 20.), points));
+    }
+
+    #[test]
+    fn pinch_keeps_the_model_point_under_the_two_finger_centroid() {
+        let ctx = egui::Context::default();
+        let (mut pan, mut scale) = (Vec2::ZERO, 1.);
+        let touch = |id, phase, x| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos: Pos2::new(x, 100.),
+            force: None,
+        };
+        let board = Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.));
+        for events in [
+            vec![egui::Event::PointerMoved(Pos2::new(100., 100.))],
+            vec![
+                egui::Event::PointerMoved(Pos2::new(150., 100.)),
+                touch(1, egui::TouchPhase::Start, 100.),
+                touch(2, egui::TouchPhase::Start, 200.),
+            ],
+            vec![
+                touch(1, egui::TouchPhase::Move, 80.),
+                touch(2, egui::TouchPhase::Move, 240.),
+            ],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(board),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    zoom_canvas(ui, board, &mut pan, &mut scale, 0.01, 2.);
+                });
+            });
+        }
+        assert!((scale - 1.6).abs() < 0.001, "pinch scale {scale}");
+        assert!((pan + Vec2::new(150., 100.) * scale - Vec2::new(160., 100.)).length() < 0.01);
     }
 
     #[test]

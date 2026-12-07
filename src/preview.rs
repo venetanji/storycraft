@@ -29,6 +29,7 @@ pub struct Snapshot {
 }
 enum Command {
     Load(PathBuf, u64),
+    LoadAudio(PathBuf, u64),
     LoadAt {
         path: PathBuf,
         token: u64,
@@ -103,6 +104,13 @@ struct PreparedSource {
     token: u64,
 }
 
+enum Presentation {
+    Standard,
+    Inline,
+    Audio,
+    Sequencer,
+}
+
 pub struct VideoPreview {
     worker: Option<Worker>,
     source: Option<PathBuf>,
@@ -153,12 +161,17 @@ impl VideoPreview {
     }
     pub fn show(&mut self, ui: &mut egui::Ui, path: &str, max_size: Vec2) {
         self.prepared.clear();
-        self.show_inner(ui, path, max_size, None, None, false);
+        self.show_inner(ui, path, max_size, None, None, Presentation::Standard);
+    }
+
+    pub fn show_audio(&mut self, ui: &mut egui::Ui, path: &str) {
+        self.show_inner(ui, path, Vec2::new(ui.available_width(), 70.), None, None, Presentation::Audio);
     }
 
     pub fn show_inline(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) -> egui::Rect {
         self.prepared.clear();
-        self.show_inner(ui, path, bounds, None, None, true).picture_rect
+        self.show_inner(ui, path, bounds, None, None, Presentation::Inline)
+            .picture_rect
     }
 
     pub fn dismiss_inline(&mut self) {
@@ -173,7 +186,7 @@ impl VideoPreview {
         max_size: Vec2,
         control: PlaybackControl<'_>,
     ) -> Snapshot {
-        self.show_inner(ui, path, max_size, Some(control), None, false)
+        self.show_inner(ui, path, max_size, Some(control), None, Presentation::Standard)
             .snapshot
     }
     pub fn show_timeline(
@@ -184,7 +197,19 @@ impl VideoPreview {
         control: PlaybackControl<'_>,
         transport: Transport,
     ) -> ControlledPreview {
-        self.show_inner(ui, path, max_size, Some(control), Some(transport), false)
+        self.show_inner(
+            ui,
+            path,
+            max_size,
+            Some(control),
+            Some(transport),
+            Presentation::Sequencer,
+        )
+    }
+
+    pub fn show_sequence_movie(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) {
+        self.prepared.clear();
+        self.show_inner(ui, path, bounds, None, None, Presentation::Sequencer);
     }
     /// Keep two future cuts decoded at their trim-in, paused and silent. Retain
     /// matching entries across frames; edits and scoping discard obsolete ones.
@@ -226,15 +251,15 @@ impl VideoPreview {
         self.next_token
     }
 
-    pub fn show_transport_overlay(
+    pub fn show_timeline_bar(
         &mut self,
         ui: &mut egui::Ui,
-        rect: egui::Rect,
+        width: f32,
         transport: Transport,
     ) -> Actions {
-        let result = self.overlay.show(
+        let result = self.overlay.show_bar(
             ui,
-            rect,
+            width,
             transport,
             controls::Status {
                 loading: false,
@@ -260,8 +285,10 @@ impl VideoPreview {
         max_size: Vec2,
         control: Option<PlaybackControl<'_>>,
         transport: Option<Transport>,
-        inline: bool,
+        presentation: Presentation,
     ) -> ControlledPreview {
+        let inline = matches!(presentation, Presentation::Inline);
+        let sequencer = matches!(presentation, Presentation::Sequencer);
         self.last_shown = Instant::now();
         self.hidden_paused = false;
         let path = PathBuf::from(path);
@@ -333,6 +360,8 @@ impl VideoPreview {
                             position: 0.,
                             playing: true,
                         }
+                    } else if matches!(presentation, Presentation::Audio) {
+                        Command::LoadAudio(path, self.token)
                     } else {
                         Command::Load(path, self.token)
                     }
@@ -399,21 +428,34 @@ impl VideoPreview {
             max_size.x.min(ui.available_width()).max(1.),
             max_size.y.max(1.),
         );
-        let rect = if inline {
+        let rect = if inline || sequencer {
             let (rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 4., Color32::BLACK);
-            if let Some(texture) = &self.texture {
+            let fitted = if let Some(texture) = &self.texture {
                 let source = texture.size_vec2();
                 let scale = (bounds.x / source.x).min(bounds.y / source.y);
+                let fitted = egui::Rect::from_center_size(rect.center(), source * scale);
                 painter.image(
                     texture.id(),
-                    egui::Rect::from_center_size(rect.center(), source * scale),
+                    fitted,
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1., 1.)),
                     Color32::WHITE,
                 );
+                fitted
+            } else {
+                if transport.is_none() {
+                    if let Some(path) = self.source.as_deref() {
+                        paint_loading_poster(ui, rect, path);
+                    }
+                }
+                rect
+            };
+            if sequencer {
+                fitted
+            } else {
+                rect
             }
-            rect
         } else if let Some(texture) = &self.texture {
             let size = texture.size_vec2();
             let scale = (bounds.x / size.x).min(bounds.y / size.y);
@@ -427,24 +469,30 @@ impl VideoPreview {
             let size = Vec2::new(bounds.x, bounds.y.min(bounds.x * 9. / 16.));
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             ui.painter().rect_filled(rect, 6., Color32::BLACK);
+            if matches!(presentation, Presentation::Standard) && transport.is_none() {
+                if let Some(path) = self.source.as_deref() {
+                    paint_loading_poster(ui, rect, path);
+                }
+            }
             rect
         };
-        let result = self.overlay.show(
-            ui,
-            rect,
-            transport.unwrap_or(Transport {
-                position: self.snapshot.position,
-                duration: self.snapshot.duration,
-                playing: !self.snapshot.paused && !self.snapshot.eof,
-            }),
-            controls::Status {
-                loading: self.snapshot.loading,
-                error: self.snapshot.error.as_deref(),
-                muted: self.snapshot.muted,
-                audio_available: true,
-                timeline: transport.is_some(),
-            },
-        );
+        let clock = transport.unwrap_or(Transport {
+            position: self.snapshot.position,
+            duration: self.snapshot.duration,
+            playing: !self.snapshot.paused && !self.snapshot.eof,
+        });
+        let status = controls::Status {
+            loading: self.snapshot.loading,
+            error: self.snapshot.error.as_deref(),
+            muted: self.snapshot.muted,
+            audio_available: true,
+            timeline: transport.is_some(),
+        };
+        let result = if sequencer {
+            self.overlay.show_bar(ui, bounds.x, clock, status)
+        } else {
+            self.overlay.show(ui, rect, clock, status)
+        };
         self.apply_mute(result.muted);
         let actions = self.route_actions(result.actions, transport.is_some());
         if !self.snapshot.paused || self.snapshot.loading || self.snapshot.seeking {
@@ -499,6 +547,23 @@ impl VideoPreview {
         }
     }
 }
+fn paint_loading_poster(ui: &egui::Ui, rect: egui::Rect, path: &std::path::Path) {
+    if ui.is_rect_visible(rect) {
+        if let Some(poster) = crate::video_posters::for_video(ui.ctx(), path) {
+            crate::video_posters::paint(ui, rect, &poster);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sequencer_seek_rect(picture: egui::Rect, row_spacing: f32) -> egui::Rect {
+    let bar = egui::Rect::from_min_size(
+        picture.left_bottom() + Vec2::new(0., row_spacing),
+        Vec2::new(picture.width(), controls::BAR_HEIGHT),
+    );
+    controls::seek_rect(bar)
+}
+
 fn clock(value: f64) -> String {
     let seconds = value.max(0.) as u64;
     format!("{}:{:02}", seconds / 60, seconds % 60)
@@ -588,15 +653,17 @@ fn run(
     let mut initial_transport = None;
     let mut sequence = 0;
     let mut buffering_since = Instant::now();
+    let mut needs_video_frame = true;
     loop {
         let mut changed = false;
         loop {
             match commands.try_recv() {
                 Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 Err(mpsc::TryRecvError::Empty) => break,
-                Ok(load @ (Command::Load(..) | Command::LoadAt { .. })) => {
+                Ok(load @ (Command::Load(..) | Command::LoadAudio(..) | Command::LoadAt { .. })) => {
+                    needs_video_frame = !matches!(load, Command::LoadAudio(..));
                     let (path, token, position, playing) = match load {
-                        Command::Load(path, token) => (path, token, 0., false),
+                        Command::Load(path, token) | Command::LoadAudio(path, token) => (path, token, 0., false),
                         Command::LoadAt {
                             path,
                             token,
@@ -620,7 +687,7 @@ fn run(
                     if !path.is_file() {
                         command(&mpv, &["stop"])?;
                         state.error =
-                            Some("The video file is missing. Download the output again.".into());
+                            Some("The media file is missing. Restore it and try again.".into());
                         state.loading = false;
                         continue;
                     }
@@ -660,7 +727,7 @@ fn run(
                 Ok(event) => event,
                 Err(error) => {
                     // Decoder and asynchronous command errors belong to this file, not the worker.
-                    state.error = Some(format!("Could not preview this video: {error}. Download it again or choose another clip."));
+                    state.error = Some(format!("Could not preview this media: {error}. Restore the file or choose another clip."));
                     state.loading = false;
                     state.frame = None;
                     loaded = false;
@@ -704,7 +771,7 @@ fn run(
                 }
                 Event::Seek => state.seeking = true,
                 Event::EndFile(reason) if reason == libmpv2::mpv_end_file_reason::Error => {
-                    state.error = Some("The media decoder could not open this video.".into());
+                    state.error = Some("The media decoder could not open this file.".into());
                     state.loading = false;
                     loaded = false;
                 }
@@ -712,7 +779,7 @@ fn run(
                 _ => {}
             }
         }
-        if loaded && render.changed() {
+        if loaded && needs_video_frame && render.changed() {
             let target = fit_size(source_size);
             if size != target {
                 size = target;
@@ -729,7 +796,7 @@ fn run(
         }
         if state.token != 0
             && state.error.is_none()
-            && (state.loading || state.seeking || state.frame.is_none())
+            && (state.loading || state.seeking || (needs_video_frame && state.frame.is_none()))
             && buffering_since.elapsed() > Duration::from_secs(8)
         {
             let _ = command(&mpv, &["stop"]);
@@ -737,7 +804,7 @@ fn run(
             state.loading = false;
             state.seeking = false;
             state.error =
-                Some("Video preview did not become ready. Select the clip again to retry.".into());
+                Some("Media preview did not become ready. Select the clip again to retry.".into());
             changed = true;
         }
         if changed {
@@ -1105,6 +1172,55 @@ mod tests {
     }
 
     #[test]
+    fn sequencer_keeps_the_clock_below_the_picture_during_initial_load_and_clip_changes() {
+        let (mut preview, _commands) = ready_preview();
+        let ctx = egui::Context::default();
+        for segment in ["first", "second"] {
+            let mut picture = egui::Rect::NOTHING;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let view = preview.show_timeline(
+                        ui,
+                        "new.mp4",
+                        Vec2::new(320., 180.),
+                        PlaybackControl {
+                            segment,
+                            source_start: 0.,
+                            position: 0.,
+                            playing: true,
+                            seek: false,
+                        },
+                        Transport {
+                            duration: 6.,
+                            playing: true,
+                            ..Default::default()
+                        },
+                    );
+                    assert!(view.snapshot.loading);
+                    picture = view.picture_rect;
+                });
+            });
+            let mut clock = None;
+            for shape in output.shapes {
+                match shape.shape {
+                    egui::Shape::Text(text) => {
+                        if text.galley.text() == "0:00 / 0:06" {
+                            clock = Some(text.visual_bounding_rect());
+                        }
+                        assert_ne!(text.galley.text(), "Loading preview...");
+                    }
+                    egui::Shape::Path(path) => assert!(
+                        path.points.iter().all(|point| !picture.contains(*point)),
+                        "loading must leave the picture clear of spinner strokes"
+                    ),
+                    _ => {}
+                }
+            }
+            assert!(clock.unwrap().top() >= picture.bottom());
+        }
+    }
+
+    #[test]
     fn transport_consumes_only_the_displayed_image_height() {
         for size in [Vec2::new(640., 360.), Vec2::new(320., 180.)] {
             let (mut preview, _commands) = ready_preview();
@@ -1181,6 +1297,7 @@ mod tests {
                 preview.timeline_playing = Some(false);
             }
             let ctx = egui::Context::default();
+            let seek = std::cell::Cell::new(egui::Rect::NOTHING);
             let mut frame = |events| {
                 let mut actions = Actions::default();
                 let _ = ctx.run(
@@ -1196,27 +1313,35 @@ mod tests {
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             if timeline {
-                                actions = preview
-                                    .show_timeline(
-                                        ui,
-                                        "fixture.mp4",
-                                        Vec2::new(320., 180.),
-                                        PlaybackControl {
-                                            segment: "scene",
-                                            source_start: 0.,
-                                            position: 4.,
-                                            playing: false,
-                                            seek: false,
-                                        },
-                                        Transport {
-                                            position: 4.,
-                                            duration: 180.,
-                                            playing: false,
-                                        },
-                                    )
-                                    .actions;
+                                let result = preview.show_timeline(
+                                    ui,
+                                    "fixture.mp4",
+                                    Vec2::new(320., 180.),
+                                    PlaybackControl {
+                                        segment: "scene",
+                                        source_start: 0.,
+                                        position: 4.,
+                                        playing: false,
+                                        seek: false,
+                                    },
+                                    Transport {
+                                        position: 4.,
+                                        duration: 180.,
+                                        playing: false,
+                                    },
+                                );
+                                actions = result.actions;
+                                seek.set(sequencer_seek_rect(result.picture_rect, ui.spacing().item_spacing.y));
                             } else {
-                                preview.show(ui, "fixture.mp4", Vec2::new(320., 180.));
+                                let result = preview.show_inner(
+                                    ui,
+                                    "fixture.mp4",
+                                    Vec2::new(320., 180.),
+                                    None,
+                                    None,
+                                    Presentation::Standard,
+                                );
+                                seek.set(controls::seek_rect(result.picture_rect));
                             }
                         });
                     },
@@ -1224,7 +1349,8 @@ mod tests {
                 actions
             };
             frame(vec![]);
-            let pos = egui::Pos2::new(248., 140.);
+            let track = seek.get();
+            let pos = egui::Pos2::new(track.left() + track.width() * 0.75, track.center().y);
             let actions = frame(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -1257,11 +1383,11 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(320., 180.), egui::Sense::hover());
+                ui.allocate_exact_size(Vec2::new(320., 180.), egui::Sense::hover());
                 assert_eq!(
-                    preview.show_transport_overlay(
+                    preview.show_timeline_bar(
                         ui,
-                        rect,
+                        320.,
                         Transport {
                             position: 4.,
                             duration: 180.,
@@ -1293,6 +1419,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    #[test]
+    fn concept_audio_audition_loads_and_plays_without_a_video_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audition.wav");
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=1.0"])
+            .arg(&path)
+            .status().unwrap().success());
+        let worker = Worker::spawn(egui::Context::default(), Some("null".into()));
+        worker.tx.send(Command::LoadAudio(path, 1)).unwrap();
+        let loaded = wait(&worker, |s| s.token == 1 && !s.loading && s.duration > 0.9);
+        assert!(loaded.paused && loaded.frame.is_none());
+        worker.tx.send(Command::Pause(false)).unwrap();
+        let playing = wait(&worker, |s| s.token == 1 && s.position > 0.1);
+        assert!(playing.frame.is_none());
+    }
+
     #[test]
     fn real_video_decodes_plays_seeks_and_switches_without_blocking_the_ui() {
         let dir = tempfile::tempdir().unwrap();

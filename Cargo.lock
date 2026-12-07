@@ -3656,6 +3656,7 @@ name = "storycraft"
 version = "0.0.1-rc2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "directories",
  "eframe",
  "egui_extras",
@@ -3663,6 +3664,7 @@ dependencies = [
  "libc",
  "libmpv2",
  "libmpv2-sys",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "rusqlite",
@@ -3673,6 +3675,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

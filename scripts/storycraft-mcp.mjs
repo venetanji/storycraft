@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import net from 'node:net';
+import {operate as studioNode} from './studio-node.mjs';
+import {withStudioCanvas} from './studio-canvas-client.mjs';
 import { canvasPlan } from './canvas-plan.mjs';
+import { planStoryGraph } from './story-graph-canvas.mjs';
 import {dataRoot,mcpSdkDirectory} from './runtime-paths.mjs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -13,6 +16,36 @@ const MAX_RESPONSE = 16 * 1024 * 1024;
 export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
 
 export function command(method, params = {}, socketPath = defaultSocket()) {
+  if (['canvas.quote_node','canvas.run_node','canvas.recover_run'].includes(method)) {
+    return (async()=>{
+      const {project}=await command('projects.get',{project_id:params.project_id},socketPath);
+      const board=project.board_library?.boards.find(b=>b.id===params.canvas_id);
+      if (!board?.cards.some(c=>c.id===params.node_id)) throw Error('The node is not on this project canvas.');
+      const target={projectId:board.id,nodeId:params.node_id};
+      const server=process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio';
+      if (method==='canvas.quote_node') return withStudioCanvas(server,
+        call=>studioNode(call,{...target,action:'quote',fresh:true}),{tools:['read_canvas','quote_canvas']});
+      if (!params.operation_id) throw Error('Provide a stable operation ID.');
+      let result;
+      if (method==='canvas.run_node') {
+        if(params.confirm!==true) throw Error('An approved node quote and confirmation are required.');
+        result=await withStudioCanvas(server,call=>studioNode(call,{...target,action:'run',
+          operationId:params.operation_id,approvedQuote:params.approved_quote}),{tools:['read_canvas','run_canvas']});
+      } else {
+        result=await withStudioCanvas(server,call=>studioNode(call,{...target,action:'status',runId:params.run_id}),
+          {tools:['get_canvas_run']});
+      }
+      const receipt={project_id:project.id,canvas_id:board.id,node_id:target.nodeId,run_id:result.runId,
+        status:result.status || 'submitted',outputs:result.outputs || [],operation_id:params.operation_id};
+      try {await command('canvas.record_run',receipt,socketPath);}
+      catch(error){throw Error('Studio run '+result.runId+' exists. Use canvas.recover_run to record it: '+error.message);}
+      return result;
+    })();
+  }
+  if (method === 'canvas.story_plan') {
+    return command('projects.get', {project_id:params.project_id}, socketPath)
+      .then(({project}) => planStoryGraph(project,params.canvas_id,params.bindings,params.options));
+  }
   if (method === 'canvas.plan') {
     return command('projects.get', {project_id:params.project_id}, socketPath)
       .then(({project}) => canvasPlan(project, params.canvas_id, params.bindings));
@@ -63,6 +96,12 @@ const schema = (properties = {}, required = []) => ({ type: 'object', properties
 const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
+  ['canvas.quote_node','Quote one fresh take for a saved Studio canvas node.',{...project,canvas_id:text,node_id:text},['project_id','canvas_id','node_id']],
+  ['canvas.run_node','Generate one Studio node using its approved quote and save its run ID on the node.',{...mutation,canvas_id:text,node_id:text,approved_quote:{type:'object'},confirm:{const:true}},['project_id','canvas_id','node_id','operation_id','approved_quote','confirm']],
+  ['canvas.recover_run','Read a Studio run and save its verified outputs on the matching canvas node.',{...mutation,canvas_id:text,node_id:text,run_id:text},['project_id','canvas_id','node_id','run_id','operation_id']],
+  ['canvas.import_board', 'Cache a normalized Studio canvas in a project. Optionally select it for Concepts or link and select it for a storyboard episode.', { ...mutation, board:{type:'object',additionalProperties:true}, episode:text, concept:flag }, ['operation_id','project_id','board']],
+  ['canvas.add_note', 'Add a movable text card to the native story canvas.', { ...mutation,note:schema({id:text,title:text,text,x:{type:'number'},y:{type:'number'},concept_id:{type:['string','null']}},['id','title','text','x','y']) }, ['operation_id','project_id','note']],
+  ['canvas.story_plan', 'Plan a Studio board from the native story canvas, with notes and sourced relationships.', { ...project,canvas_id:{type:'string',format:'uuid'},bindings:{type:'object'},options:{type:'object'} }, ['project_id','canvas_id']],
   ['canvas.plan', 'Build Studio canvas edits from native scene groups, shots and their selected references. Supply verified Library asset bindings for local media. Preview the edits with BFL Studio MCP before saving. This tool never writes to Studio or runs generation.', { ...project, canvas_id: {type:'string',format:'uuid'}, bindings:{type:'object',additionalProperties:true} }, ['project_id','canvas_id']],
   ['ping', 'Inspect the live Storycraft control connection.', {}, []],
   ['workspace.get', 'Read the live workspace document. Runtime bearer tokens are not document fields.', {}, []],
