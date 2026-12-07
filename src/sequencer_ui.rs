@@ -568,11 +568,6 @@ impl App {
         self.sync_sequence_scope();
         ui.horizontal_wrapped(|ui| {
             ui.heading("Sequencer");
-            if ui.small_button("Back to shots").clicked() {
-                self.page = Page::Storyboard;
-                self.play = false;
-                self.preview.pause();
-            }
             self.collection_picker(ui);
             ui.menu_button("Cut history", |ui| {
                 if ui
