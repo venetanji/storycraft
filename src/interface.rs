@@ -56,6 +56,13 @@ pub(super) enum ShotDockTab {
     Regenerate,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    #[default]
+    General,
+    Agent,
+}
+
 #[derive(Default)]
 pub(super) struct UiState {
     pub story: crate::storyworld::StoryUi,
@@ -76,7 +83,7 @@ pub(super) struct UiState {
     pub preview_output: Option<(String, String)>,
     pub card_video: Option<CardVideo>,
     pub drawer_opened: Option<f64>,
-    pub agent_settings_open: bool,
+    pub settings_tab: SettingsTab,
     pub reduce_motion: bool,
 }
 
@@ -971,16 +978,14 @@ impl App {
                 self.ui.story.panel = None;
             }
             self.ui.settings_open = false;
-            self.ui.agent_settings_open = false;
+            self.ui.settings_tab = SettingsTab::General;
             self.page = page;
         }
     }
 
     pub(super) fn open_agent_settings(&mut self) {
-        if !self.ui.agent_settings_open {
-            self.ui.settings_open = true;
-            self.ui.agent_settings_open = true;
-        }
+        self.ui.settings_open = true;
+        self.ui.settings_tab = SettingsTab::Agent;
     }
 
     fn is_graph_workspace(&self) -> bool {
@@ -1533,7 +1538,7 @@ impl App {
                     {
                         self.close_regen();
                         self.ui.settings_open = !self.ui.settings_open;
-                        self.ui.agent_settings_open = false;
+                        self.ui.settings_tab = SettingsTab::General;
                     }
                 });
             });
@@ -2334,7 +2339,6 @@ impl App {
         } else {
             20
         };
-        let agent = self.ui.agent_settings_open;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -2348,78 +2352,45 @@ impl App {
                     } else {
                         32.
                     });
-                    if agent
-                        && action_row(
-                            ui,
-                            Vec2::new(106., 34.),
-                            Icon::Back,
-                            "Back to Settings",
-                            Some("Settings"),
-                            false,
-                            false,
-                        )
-                        .clicked()
-                    {
-                        self.ui.agent_settings_open = false;
-                    }
-                    if agent {
-                        ui.add_space(22.);
-                    }
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), 40.),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(
-                                RichText::new(if agent { "Agent" } else { "Settings" })
-                                    .size(30.)
-                                    .strong(),
-                            );
-                            if !agent {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let full = ui.available_width() >= 146.;
-                                        if action_row(
-                                            ui,
-                                            Vec2::new(if full { 146. } else { 32. }, 36.),
-                                            Icon::Agent,
-                                            "Agent settings",
-                                            full.then_some("Agent settings"),
-                                            false,
-                                            true,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.open_agent_settings();
-                                        }
-                                    },
-                                );
-                            }
+                            ui.label(RichText::new("Settings").size(30.).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if icon_button(ui, Icon::Close, "Close Settings", false).clicked() {
+                                    self.ui.settings_open = false;
+                                }
+                            });
                         },
                     );
-
-                    ui.add_space(17.);
+                    ui.add_space(12.);
+                    ui.horizontal(|ui| {
+                        for (tab, label) in [(SettingsTab::General, "General"), (SettingsTab::Agent, "Agent")] {
+                            if control_chip(ui, label, self.ui.settings_tab == tab).clicked() {
+                                self.ui.settings_tab = tab;
+                            }
+                        }
+                    });
+                    ui.add_space(12.);
                     ui.separator();
                 });
+                let tab = self.ui.settings_tab;
                 egui::ScrollArea::vertical()
-                    .id_salt(("workspace_settings", agent))
+                    .id_salt(("workspace_settings", tab == SettingsTab::Agent))
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
-                        settings_measure(ui, |ui| {
-                            if agent {
-                                self.agent_settings(ui);
-                            } else {
-                                self.settings(ui);
-                            }
-                        })
+                        settings_measure(ui, |ui| match tab {
+                            SettingsTab::General => self.settings(ui),
+                            SettingsTab::Agent => self.agent_settings(ui),
+                        });
                     });
             });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if agent {
-                self.ui.agent_settings_open = false;
-            } else {
-                self.ui.settings_open = false;
-            }
+            self.ui.settings_open = false;
+        }
+        if !self.ui.settings_open {
+            self.ui.settings_tab = SettingsTab::General;
         }
     }
 
@@ -4263,15 +4234,57 @@ mod production_tests {
     }
 
     #[test]
-    fn agent_settings_link_keeps_workspace_and_opens_agent_page() {
+    fn agent_settings_link_keeps_workspace_and_selects_agent_tab() {
         let (_dir, _ctx, mut app) = fixture();
         app.page = Page::Storyboard;
         app.open_agent_settings();
-        assert!(app.ui.settings_open && app.ui.agent_settings_open);
+        assert!(app.ui.settings_open && app.ui.settings_tab == SettingsTab::Agent);
         assert!(app.page == Page::Storyboard);
         app.navigate_workspace(Page::Sequencer);
-        assert!(!app.ui.settings_open && !app.ui.agent_settings_open);
+        assert!(!app.ui.settings_open && app.ui.settings_tab == SettingsTab::General);
         assert!(app.page == Page::Sequencer);
+    }
+
+    #[test]
+    fn settings_switch_tabs_under_one_heading_and_escape_returns_to_workspace() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Storyboard;
+        app.ui.settings_open = true;
+        install_style(&ctx);
+        let mut draw = |events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 720.))),
+                events,
+                ..Default::default()
+            }, |ctx| app.settings_drawer(ctx))
+        };
+        let frame = draw(Vec::new());
+        let label = |frame: &egui::FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == label =>
+                    Some(t.pos + t.galley.size() / 2.),
+                _ => None,
+            })
+        };
+        let position = label(&frame, "Agent").expect("Agent tab");
+        assert!(label(&frame, "General").is_some());
+        assert!(label(&frame, "Project").is_some());
+        for pressed in [true, false] {
+            draw(vec![egui::Event::PointerMoved(position), egui::Event::PointerButton {
+                pos: position, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let frame = draw(Vec::new());
+        assert!(label(&frame, "Settings").is_some());
+        assert!(label(&frame, "Controller").is_some());
+        assert!(label(&frame, "Project").is_none());
+        draw(vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!app.ui.settings_open);
+        assert!(app.page == Page::Storyboard);
     }
 
     #[test]
