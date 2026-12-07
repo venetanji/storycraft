@@ -80,6 +80,7 @@ impl Project {
         Ok(())
     }
     pub fn validate_storyworld(&self) -> Result<(), String> {
+        self.story_canvas.validate(self)?;
         for e in &self.story_links {
             if e.from == e.to
                 || e.relation.trim().is_empty()
@@ -127,7 +128,8 @@ pub(super) struct StoryUi {
     pub panel: Option<Panel>,
     pub graph: bool,
     pub record: Option<(String, String)>,
-    focus: String,
+    pub(super) focus: String,
+    pub(super) canvas: crate::story_canvas::CanvasView,
     link: StoryLink,
     /// Only new drafts are editable here; saved revisions are immutable snapshots.
     edit: Option<(String, String, SceneRevision)>,
@@ -384,6 +386,7 @@ impl App {
             }
             if ui.small_button("View in story graph").clicked() {
                 self.ui.story.focus = id.into();
+                self.ui.story.canvas.recenter = true;
                 self.ui.story.record = None;
                 self.ui.story.graph = true;
             }
@@ -398,10 +401,6 @@ impl App {
             .filter(|n| n.concept_kind.is_some())
             .map(|n| (n.id.clone(), n.title.clone()))
             .collect();
-        if concepts.is_empty() {
-            ui.label("Add a concept in List to start connecting the story.");
-            return;
-        }
         let name = |id: &str| {
             concepts
                 .iter()
@@ -409,7 +408,7 @@ impl App {
                 .map(|(_, n)| n.clone())
                 .unwrap_or_default()
         };
-        if !concepts.iter().any(|(id, _)| id == &self.ui.story.focus) {
+        if !concepts.is_empty() && !concepts.iter().any(|(id, _)| id == &self.ui.story.focus) {
             self.ui.story.focus = concepts[0].0.clone();
         }
         ui.horizontal_wrapped(|ui| {
@@ -417,10 +416,10 @@ impl App {
                 .selected_text(name(&self.ui.story.focus))
                 .show_ui(ui, |ui| {
                     for (k, n) in &concepts {
-                        ui.selectable_value(&mut self.ui.story.focus, k.clone(), n);
+                        if ui.selectable_value(&mut self.ui.story.focus, k.clone(), n).clicked() { self.ui.story.canvas.recenter = true; }
                     }
                 });
-            if ui.button("Open concept").clicked() {
+            if ui.add_enabled(!concepts.is_empty(), egui::Button::new("Open concept")).clicked() {
                 self.ui.story.record = Some((self.p().id.clone(), self.ui.story.focus.clone()));
             }
         });
@@ -434,50 +433,8 @@ impl App {
             .map(|(i, l)| (i, l.clone()))
             .collect();
         ui.separator();
-        let mut neighbors = Vec::new();
-        for (_, l) in &links {
-            let k = if l.from == focus { &l.to } else { &l.from };
-            if !neighbors.contains(k) {
-                neighbors.push(k.clone());
-            }
-        }
-        if neighbors.len() > 6 || ui.available_width() < 430. {
-            ui.horizontal_wrapped(|ui| {
-                for neighbor in &neighbors {
-                    if ui.link(name(neighbor)).clicked() {
-                        self.ui.story.focus = neighbor.clone();
-                    }
-                }
-            });
-        } else if !neighbors.is_empty() {
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 150.), egui::Sense::hover());
-            let center = rect.center();
-            let painter = ui.painter_at(rect);
-            let rad = Vec2::new((rect.width() / 2. - 66.).max(12.), 50.);
-            for (i, k) in neighbors.iter().enumerate() {
-                let theta = std::f32::consts::TAU * i as f32 / neighbors.len() as f32;
-                let pos = center + Vec2::new(rad.x * theta.cos(), rad.y * theta.sin());
-                painter.line_segment([center, pos], Stroke::new(1.5_f32, interface::MUTED));
-                if ui
-                    .put(
-                        Rect::from_center_size(pos, Vec2::new(105., 26.)),
-                        egui::Button::new(name(k)),
-                    )
-                    .clicked()
-                {
-                    self.ui.story.focus = k.clone();
-                }
-            }
-            ui.put(
-                Rect::from_center_size(center, Vec2::new(104., 28.)),
-                egui::Label::new(
-                    RichText::new(name(&focus))
-                        .strong()
-                        .background_color(interface::ACTIVE),
-                ),
-            );
-        }
+        self.draw_story_canvas(ui);
+        if concepts.is_empty() { return; }
         egui::ScrollArea::vertical().show(ui, |ui| {
             if links.is_empty() {
                 ui.small("No relationships recorded yet.");

@@ -397,6 +397,8 @@ pub struct Project {
     pub design_categories: Vec<DesignCategory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub story_links: Vec<crate::storyworld::StoryLink>,
+    #[serde(default, skip_serializing_if = "crate::story_canvas::StoryCanvas::is_empty")]
+    pub story_canvas: crate::story_canvas::StoryCanvas,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub scene_revisions: std::collections::BTreeMap<String, Vec<crate::storyworld::SceneRevision>>,
 }
@@ -416,6 +418,7 @@ impl Project {
             prompts: vec![],
             design_categories: vec![],
             story_links: vec![],
+            story_canvas: Default::default(),
             scene_revisions: Default::default(),
         }
     }
@@ -1366,6 +1369,7 @@ impl Project {
                 }
             }
         }
+        self.story_canvas.forget_concepts(&removed);
         self.story_links
             .retain(|e| !removed.contains(&e.from) && !removed.contains(&e.to));
         self.nodes.retain(|n| !removed.contains(&n.id));

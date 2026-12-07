@@ -35,6 +35,7 @@ mod sequencer_ui;
 mod shot_chat;
 mod store;
 mod storyworld;
+mod story_canvas;
 mod studio_mcp;
 mod ui_channel;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};

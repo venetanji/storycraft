@@ -225,3 +225,22 @@ Preview the returned edits with Studio MCP at the current canvas revision, then
 save that preview. Quote the sheet and the intended video before running either.
 Select a sheet output before generating the dependent video. A downstream quote
 also includes connected finishing tools such as upscale.
+
+### Story canvas and notes
+
+In **Concepts → Story canvas**, drag a concept to arrange it or double-click to
+open its record. **Add note** creates a text card you can move, edit and link to a
+concept. The portable project saves notes, positions and links. Pan by dragging
+the background and zoom with the wheel.
+
+**Sync to BFL Studio** sends a snapshot of this project's story canvas through
+the external Codex MCP client. Sign in to Studio with canvas read and write
+access first. Select the board settings JSON on first use, or point
+`STORYCRAFT_CANVAS_SETTINGS` to that file. The default connection name is
+`bfl-studio`; set `STORYCRAFT_CANVAS_SERVER` to use another Studio connection.
+The file contains the Storycraft project ID, Studio image bindings, and a list
+of named boards with their canvas IDs and partition options. Sync writes its
+per-board manifests beside this file, so keep them together. Each Studio canvas
+holds up to 100 cards. The linked story board, concept library and index can use
+separate canvases. Sync reports conflicting edits for review. Generation remains
+a separate Studio action.

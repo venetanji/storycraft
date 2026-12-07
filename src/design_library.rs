@@ -60,7 +60,7 @@ impl App {
             ui.heading("Concepts");
             ui.add_space(8.);
             ui.selectable_value(&mut self.ui.story.graph, false, "List");
-            ui.selectable_value(&mut self.ui.story.graph, true, "Story graph");
+            ui.selectable_value(&mut self.ui.story.graph, true, "Story canvas");
         });
         if self.ui.story.graph {
             self.story_graph(ui);

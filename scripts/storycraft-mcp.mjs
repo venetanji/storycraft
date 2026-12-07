@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import net from 'node:net';
 import { canvasPlan } from './canvas-plan.mjs';
+import { planStoryGraph } from './story-graph-canvas.mjs';
 import {dataRoot,mcpSdkDirectory} from './runtime-paths.mjs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -13,6 +14,10 @@ const MAX_RESPONSE = 16 * 1024 * 1024;
 export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
 
 export function command(method, params = {}, socketPath = defaultSocket()) {
+  if (method === 'canvas.story_plan') {
+    return command('projects.get', {project_id:params.project_id}, socketPath)
+      .then(({project}) => planStoryGraph(project,params.canvas_id,params.bindings,params.options));
+  }
   if (method === 'canvas.plan') {
     return command('projects.get', {project_id:params.project_id}, socketPath)
       .then(({project}) => canvasPlan(project, params.canvas_id, params.bindings));
@@ -63,6 +68,7 @@ const schema = (properties = {}, required = []) => ({ type: 'object', properties
 const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
+  ['canvas.story_plan', 'Plan a Studio board from the native story canvas, with notes and sourced relationships.', { ...project,canvas_id:{type:'string',format:'uuid'},bindings:{type:'object'},options:{type:'object'} }, ['project_id','canvas_id']],
   ['canvas.plan', 'Build Studio canvas edits from native scene groups, shots and their selected references. Supply verified Library asset bindings for local media. Preview the edits with BFL Studio MCP before saving. This tool never writes to Studio or runs generation.', { ...project, canvas_id: {type:'string',format:'uuid'}, bindings:{type:'object',additionalProperties:true} }, ['project_id','canvas_id']],
   ['ping', 'Inspect the live Storycraft control connection.', {}, []],
   ['workspace.get', 'Read the live workspace document. Runtime bearer tokens are not document fields.', {}, []],

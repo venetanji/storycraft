@@ -598,6 +598,10 @@ fn clone_project(
             Some((scenes.get(scene)?.clone(), revision_list))
         })
         .collect();
+    copy.story_canvas.positions = source.story_canvas.positions.iter().filter_map(|(key, xy)| Some((nodes.get(key)?.clone(), *xy))).collect();
+    for note in &mut copy.story_canvas.notes {
+        note.concept_id = note.concept_id.as_ref().and_then(|key| nodes.get(key).cloned());
+    }
     for e in &mut copy.story_links {
         e.from = nodes.get(&e.from).ok_or("Missing linked concept")?.clone();
         e.to = nodes.get(&e.to).ok_or("Missing linked concept")?.clone();
@@ -734,6 +738,12 @@ impl App {
             let page = match params["page"].as_str().unwrap_or("storyboard") {
                 "storyboard" => Page::Storyboard,
                 "canvas" => Page::Canvas,
+                "story_canvas" => {
+                    self.design.view = design_library::DesignView::Library;
+                    self.ui.story.record = None;
+                    self.ui.story.graph = true;
+                    Page::Canvas
+                }
                 "sequencer" => Page::Sequencer,
                 "settings" => Page::Settings,
                 "library" => Page::Library,
