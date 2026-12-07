@@ -454,16 +454,34 @@ impl Chat {
             Err(e) => self.notice = e,
         }
     }
-    fn configuration_ready(&self) -> bool {
+    fn configuration_problem(&self) -> Option<&'static str> {
         match self.mode {
-            Mode::Codex => self.ready == Ready::SignedIn,
-            Mode::Responses => {
-                self.response_settings == self.responses
-                    && self.responses.verified().is_ok()
-                    && self.responses.accepts_key(&self.response_key).is_ok()
+            Mode::Codex => {
+                (self.ready != Ready::SignedIn).then_some("Sign in to Codex in Agent settings.")
             }
-            Mode::External => false,
+            Mode::Responses => {
+                if let Err(error) = self.response_settings.verified() {
+                    return Some(error);
+                }
+                if self.response_settings != self.responses {
+                    return Some("Save the endpoint and model in Agent settings.");
+                }
+                self.responses
+                    .accepts_key(&self.response_key)
+                    .err()
+                    .map(|error| {
+                        if self.response_key.trim().is_empty() {
+                            "Enter your API key in Agent settings. Keys are cleared when Storycraft quits."
+                        } else {
+                            error
+                        }
+                    })
+            }
+            Mode::External => Some("Choose an in-app agent to send from Storycraft."),
         }
+    }
+    fn configuration_ready(&self) -> bool {
+        self.configuration_problem().is_none()
     }
     fn route(&self) -> Option<String> {
         (self.mode == Mode::Responses).then(|| self.responses.route())
@@ -775,13 +793,20 @@ impl App {
             }
             ui.add_space(10.);
             let label = input_label(ui, "API key · optional for local endpoints");
-            ui.add(
+            let saved = self.chat.response_settings == self.chat.responses
+                && self.chat.responses.verified().is_ok();
+            ui.add_enabled(
+                saved,
                 form_input(&mut self.chat.response_key)
                     .password(true)
                     .hint_text("Bearer key"),
             )
             .labelled_by(label.id);
-            ui.small("The key stays in memory until you change endpoints or quit.");
+            ui.small(if saved {
+                "Paste the key itself. It stays in memory until you change endpoints or quit."
+            } else {
+                "Save the endpoint and model before entering the key."
+            });
             if !self.chat.response_key.is_empty() && ui.button("Clear key").clicked() {
                 self.chat.response_key.clear();
             }
@@ -935,16 +960,18 @@ impl App {
                 self.chat.stop(&self.store);
             }
         } else {
-            let can_send =
-                self.chat.configuration_ready() && !draft.trim().is_empty() && context.is_ok();
-            let hint = if self.chat.mode == Mode::Responses {
-                "Save a valid Responses URL and model ID, enter a key for a non-local endpoint, and check your concept tags."
-            } else {
-                "Sign in and enter a message with valid concept tags."
-            };
+            let problem = self
+                .chat
+                .configuration_problem()
+                .or_else(|| draft.trim().is_empty().then_some("Enter a message."));
+            if let Some(message) = problem {
+                ui.small(message);
+            }
             if ui
-                .add_enabled(can_send, interface::primary_button("Send"))
-                .on_disabled_hover_text(hint)
+                .add_enabled(
+                    problem.is_none() && context.is_ok(),
+                    interface::primary_button("Send"),
+                )
                 .clicked()
             {
                 let route = self.chat.route();
@@ -1248,6 +1275,35 @@ mod tests {
         assert_eq!(c.records[&pin].draft, initial_question());
         assert!(c.records[&pin].pairs.is_empty());
         assert!(store.chat_history("another-project").unwrap().is_empty());
+    }
+    #[test]
+    fn responses_send_explains_which_setting_is_blocking_it() {
+        let profile = Profile {
+            endpoint: "https://proxy.example/v1/responses".into(),
+            model: "proxy-model".into(),
+        };
+        let mut chat = Chat {
+            mode: Mode::Responses,
+            responses: profile.clone(),
+            response_settings: profile,
+            ..Default::default()
+        };
+        assert_eq!(
+            chat.configuration_problem(),
+            Some("Enter your API key in Agent settings. Keys are cleared when Storycraft quits.")
+        );
+        chat.response_key = "Bearer test-key".into();
+        assert!(chat
+            .configuration_problem()
+            .unwrap()
+            .contains("single printable token"));
+        chat.response_key = "test-key".into();
+        assert!(chat.configuration_ready());
+        chat.response_settings.model = "another-model".into();
+        assert_eq!(
+            chat.configuration_problem(),
+            Some("Save the endpoint and model in Agent settings.")
+        );
     }
     #[test]
     fn responses_endpoint_and_model_persist_but_not_key_and_history_never_changes_provider() {
