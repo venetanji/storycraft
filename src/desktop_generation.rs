@@ -1,8 +1,19 @@
 use super::*;
 use std::process::Stdio;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 impl App {
     pub(super) fn start_studio_worker(&mut self, project: &str, prep: &str, confirm: bool) {
+        self.run_studio_worker(project, prep, confirm, None);
+    }
+
+    fn run_studio_worker(
+        &mut self,
+        project: &str,
+        prep: &str,
+        confirm: bool,
+        ctx: Option<egui::Context>,
+    ) {
         if self.controller.is_none() {
             self.notice = "The native document owner is unavailable.".into();
             return;
@@ -22,11 +33,37 @@ impl App {
         }
         .into();
         self.runtime.spawn(async move {
-            let output = tokio::process::Command::new("node")
-                .arg(platform::resource("scripts/desktop-generation.mjs"))
-                .arg(root).arg(&project).arg(&prep).arg(if confirm {"confirm"} else {"recover"})
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
-                .kill_on_drop(true).output().await;
+            let mut cmd = tokio::process::Command::new("node");
+            cmd.arg(platform::resource("scripts/desktop-generation.mjs"))
+                .arg(root)
+                .arg(&project)
+                .arg(&prep)
+                .arg(if confirm { "confirm" } else { "recover" })
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if ctx.is_some() {
+                cmd.arg("--authorize");
+            }
+            let output = async {
+                let mut child = cmd.spawn()?;
+                let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+                let authorization = tokio::spawn(async move {
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(ctx) = &ctx {
+                            if line.starts_with("https://bfl-studio.preview.bfl.ai/oauth/authorize?") {
+                                ctx.open_url(egui::OpenUrl::new_tab(line));
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                });
+                let output = child.wait_with_output().await;
+                let _ = authorization.await;
+                output
+            }
+            .await;
             let result = match output {
                 Ok(out) if out.status.success() => Ok(()),
                 Ok(out) => {
@@ -137,7 +174,7 @@ impl App {
             })
             .clicked()
         {
-            self.start_studio_worker(project, &job.submission_id, initial);
+            self.run_studio_worker(project, &job.submission_id, initial, Some(ui.ctx().clone()));
         }
         if initial
             && mcp.call.is_none()

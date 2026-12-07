@@ -74,7 +74,7 @@ export function command(method, params = {}, socketPath = defaultSocket()) {
     let request;
     try { request = JSON.stringify({ id, method, params }); } catch (error) { rejectCall(error); return; }
     if (Buffer.byteLength(request) > MAX_REQUEST) { rejectCall(new Error('Control request exceeds 256 KiB')); return; }
-    const socket = net.createConnection({ path: socketPath });
+    const socket = net.createConnection({ path: resolve(socketPath) });
     let received = Buffer.alloc(0);
     let finished = false;
     const finish = (error, result) => {

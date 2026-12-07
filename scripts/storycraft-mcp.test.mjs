@@ -41,6 +41,13 @@ test('oversized requests fail before connecting', async () => {
   await assert.rejects(command('nodes.update', { prompt: 'x'.repeat(256 * 1024) }, '/not-a-socket'), /256 KiB/);
 });
 
+test('socket path is normalized before applying the Unix path length limit', async () => {
+  await fixture(async socket => {
+    const padded = socket.replace('control.sock', `${'unused/../'.repeat(16)}control.sock`);
+    assert.equal((await command('ping', {}, padded)).method, 'ping');
+  });
+});
+
 test('desktop Agent discovers scoped schemas and calls the same native bridge', async () => {
   await fixture(async (socket, requests) => {
     const request = { name: 'find_storycraft_tools', args: { query: 'concepts_create' } };

@@ -721,25 +721,40 @@ fn render_exchange(
     message_bubble(ui, "You", true, |ui| {
         ui.add(egui::Label::new(question).wrap());
     });
+    ui.add_space(4.);
     if !activity.is_empty() {
-        for item in activity {
-            ui.horizontal_wrapped(|ui| {
-                if item.state == ToolState::Running {
-                    ui.spinner();
-                }
-                let label = match item.state {
-                    ToolState::Running => "Running",
-                    ToolState::Complete => "Done",
-                    ToolState::Failed => "Failed",
-                    ToolState::Interrupted => "Interrupted",
-                };
-                ui.label(
-                    RichText::new(format!("{label} · {}", item.title))
-                        .small()
-                        .color(interface::MUTED),
-                );
-            });
-        }
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 0.;
+            ui.spacing_mut().item_spacing = Vec2::new(6., 3.);
+            for item in activity {
+                ui.horizontal_wrapped(|ui| {
+                    let label: Cow<'_, str> = match item.state {
+                        ToolState::Running => {
+                            ui.add(egui::Spinner::new().size(12.));
+                            format!("Running · {}", item.title).into()
+                        }
+                        ToolState::Complete => {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(12.), egui::Sense::hover());
+                            interface::paint_icon(
+                                ui.painter(),
+                                rect.center(),
+                                interface::Icon::Check,
+                                interface::MUTED,
+                                0.8,
+                            );
+                            item.title.as_str().into()
+                        }
+                        ToolState::Failed => format!("Failed · {}", item.title).into(),
+                        ToolState::Interrupted => format!("Interrupted · {}", item.title).into(),
+                    };
+                    let row = ui.label(RichText::new(label.into_owned()).small().color(interface::MUTED));
+                    if item.state == ToolState::Complete {
+                        row.on_hover_text("Complete");
+                    }
+                });
+            }
+        });
     }
     if !answer.is_empty() {
         let sender = if responses { "Responses API" } else { "Codex" };

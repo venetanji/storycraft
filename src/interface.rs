@@ -288,6 +288,7 @@ pub(super) enum Icon {
     Audio,
     Trash,
     Plus,
+    Check,
 }
 
 /// One optical grid and stroke weight across the desktop chrome. The icons
@@ -319,6 +320,7 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
             path(&[(-6., 0.), (6., 0.)]);
             path(&[(0., -6.), (0., 6.)]);
         }
+        Icon::Check => path(&[(-6., 0.), (-2., 4.), (6., -4.)]),
         Icon::Play => {
             p.add(egui::Shape::convex_polygon(
                 vec![point(-4., -6.), point(6., 0.), point(-4., 6.)],
