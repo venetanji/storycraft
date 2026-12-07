@@ -43,3 +43,39 @@ test('named audio from the native graph and saved sound and speed reach the vide
   assert.equal(video.videoSettings.sound,false);
   assert.equal(video.videoSettings.speed,'quality');
 });
+
+test('camera exports separately, resolves exact sheet mentions and preserves selected takes',()=>{
+  const p=structuredClone(project);
+  p.shots[0].description='Pass the bread.';
+  p.shots[0].camera='Slow push toward @actor.';
+  p.shots[1].camera='Locked wide shot.';
+  const cards=canvasPlan(p,'canvas',bindings).edits.flatMap(e=>e.card?[e.card]:[]);
+  const sheet=cards.find(c=>c.kind==='sheet');
+  const fresh=cards.find(c=>c.name==='first'),archived=cards.find(c=>c.name==='second');
+  assert.equal(fresh.prompt,'Pass the bread.');
+  assert.equal(fresh.camera,'Slow push toward @'+sheet.alias+'.');
+  assert.ok(fresh.inputs.includes(sheet.id));
+  assert.equal(fresh.videoSettings.model,'flux-3-omni');
+  assert.equal(fresh.videoSettings.mode,'references');
+  assert.equal(archived.camera,'Locked wide shot.');
+  assert.equal(archived.selections.video.assetId,'take');
+  assert.equal(project.shots[0].camera,undefined);
+});
+
+test('legacy camera defaults empty, while invalid or unresolved video guidance fails',()=>{
+  const p=structuredClone(project);
+  const first=()=>canvasPlan(p,'canvas',bindings).edits.find(e=>e.card?.name==='first').card;
+  assert.equal(first().camera,'');
+  for(const camera of ['x'.repeat(501),42,'Close on @unknown.','x'.repeat(493)+' @actor']) {
+    p.shots[0].camera=camera;
+    assert.throws(first,/camera direction|Unresolved/);
+  }
+  p.shots[0].camera='Push toward @actor.';
+  p.shots[0].use_anchor=true;
+  p.shots[0].anchor_asset='other';
+  const start=first();
+  assert.equal(start.videoSettings.model,'flux-3-omni');
+  assert.equal(start.videoSettings.mode,'start');
+  assert.equal(start.inputs.length,2); // Explicit refs are preserved for review, never silently dropped.
+  assert.equal(start.camera,'Push toward @actor.');
+});

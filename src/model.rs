@@ -200,6 +200,8 @@ pub struct Shot {
     pub title: String,
     pub description: String,
     pub duration: f32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub camera: String,
     /// An editorial picture gap, not unrendered or missing footage.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub black_gap: bool,
@@ -526,6 +528,9 @@ impl Project {
             anyhow::bail!("Duplicate scene, shot or prompt IDs");
         }
         for s in &self.shots {
+            if s.camera.chars().count() > 500 {
+                anyhow::bail!("Shot {} camera direction exceeds 500 characters", s.title);
+            }
             if !scenes.contains(s.scene.as_str()) {
                 anyhow::bail!("Shot {} has an unknown scene", s.title);
             }
@@ -536,6 +541,7 @@ impl Project {
                 && (crate::sequence::frames(f64::from(s.duration)) == 0
                     || s.carries_shot_content()
                     || !s.anchor_prompt.is_empty()
+                    || !s.camera.is_empty()
                     || self
                         .nodes
                         .iter()

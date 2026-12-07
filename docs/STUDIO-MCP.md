@@ -225,3 +225,36 @@ Preview the returned edits with Studio MCP at the current canvas revision, then
 save that preview. Quote the sheet and the intended video before running either.
 Select a sheet output before generating the dependent video. A downstream quote
 also includes connected finishing tools such as upscale.
+
+### Camera direction
+
+Shots have an optional `camera` string, up to 500 characters, separate from the
+action/dialogue in `description`. Edit it in the Storyboard details, Video
+settings or request-only Regenerate drawer. Discarding the drawer preserves the
+saved shot. `shots.create` and `shots.update` save the field; `generation.prepare`
+can override it for one video request. Omit the override to inherit the shot,
+or pass `"camera":""` to clear it for that request. Image requests ignore the
+saved video camera and reject explicit camera overrides.
+
+The native compiler freezes camera text separately and appends one `Camera:`
+paragraph to the effective video prompt. Any `@concept` in camera text must
+resolve to the same exact selected media as a prompt mention. There is no new
+provider `camera` argument: the connected Omni model schema exposes none.
+`canvas.plan` instead exports the text as the Studio card's separate `camera`
+field and resolves its aliases against the attached inputs. Existing projects
+without the field load with an empty direction; saved takes remain selected.
+
+Keep camera direction short: framing, angle and movement. For example,
+`Eye-level medium three-shot. Slow lateral drift; keep the passing bread visible.`
+Character sheets remain direct inputs; camera prose cannot replace them.
+Camera obedience and continuity require visual review of a rendered take.
+
+For new FLUX 3.1 Video nodes use `flux-3-omni` with either named references or
+one explicit start image. Do not silently discard required sheets to switch
+modes. Legacy Full/Max end frames, timed keyframes or continuation need explicit
+review before migration; Omni does not expose equivalent controls. A model
+change applies to future generation and never changes an old take's provenance.
+
+Source evidence: authenticated Studio MCP `list_models`, Canvas node reads and
+validated/saved camera edits on 7 December 2026. Context7 was unavailable in the
+session's tool catalog; the connected provider schemas were used directly.

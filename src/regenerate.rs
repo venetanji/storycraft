@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct ComposerSnapshot {
     kind: Kind,
     prompt: String,
+    camera: String,
     model: String,
     aspect_ratio: String,
     resolution: String,
@@ -19,6 +20,7 @@ impl ComposerSnapshot {
         Self {
             kind: a.kind.clone(),
             prompt: a.prompt.clone(),
+            camera: a.camera.clone(),
             model: a.model.clone(),
             aspect_ratio: a.aspect_ratio.clone(),
             resolution: a.resolution.clone(),
@@ -33,6 +35,7 @@ impl ComposerSnapshot {
     fn restore(self, a: &mut App) {
         a.kind = self.kind;
         a.prompt = self.prompt;
+        a.camera = self.camera;
         a.model = self.model;
         a.aspect_ratio = self.aspect_ratio;
         a.resolution = self.resolution;
@@ -113,14 +116,19 @@ impl App {
                                 ui.make_persistent_id(("draft-prompt", &shot_id)),
                             );
                             self.prompt = text;
-                            let inputs = inputs::compile_with_variants(
+                            if self.kind == Kind::Video {
+                                ui.add_space(8.);
+                                ui.strong("Camera direction");
+                                interface::camera_editor(ui, &mut self.camera);
+                            }
+                            let inputs = inputs::compile_with_options(
                                 self.p(),
                                 Some(&shot_id),
                                 None,
                                 &self.kind,
                                 &self.model,
                                 &self.prompt,
-                                &self.generation_variants,
+                                inputs::CompileOptions { variants: &self.generation_variants, camera: (self.kind == Kind::Video).then_some(self.camera.as_str()) },
                             );
                             match inputs {
                                 Err(e) => {
@@ -232,6 +240,7 @@ mod tests {
                 scene: "scene".into(),
                 title: "Harbour".into(),
                 description: "At dawn".into(),
+                camera: "Locked wide shot.".into(),
                 duration: 2.,
                 ..Default::default()
             });
@@ -245,9 +254,12 @@ mod tests {
                 },
             );
             app.prompt = "Separate unfinished standalone prompt".into();
+            app.camera = "Standalone camera draft.".into();
             let before = serde_json::to_value(app.p()).unwrap();
             app.stage_shot_generation(0, Kind::Video);
+            assert_eq!(app.camera, "Locked wide shot.");
             app.prompt = "Another direction".into();
+            app.camera = "Draft-only push.".into();
             app.generation_variants
                 .insert("draft-only".into(), "other".into());
             let run = || egui::RawInput {
@@ -280,10 +292,12 @@ mod tests {
             );
             app.close_regen();
             assert_eq!(app.prompt, "Separate unfinished standalone prompt");
+            assert_eq!(app.camera, "Standalone camera draft.");
             assert!(app.generation_variants.is_empty());
             assert_eq!(serde_json::to_value(app.p()).unwrap(), before);
             app.stage_shot_generation(0, Kind::Video);
             assert_eq!(app.prompt, "At dawn");
+            assert_eq!(app.camera, "Locked wide shot.");
             assert!(app.p().jobs.is_empty());
         }
     }

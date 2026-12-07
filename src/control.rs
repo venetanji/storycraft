@@ -1512,6 +1512,13 @@ fn patch_shot(shot: &mut Shot, params: &Value) -> Result<(), String> {
                     .ok_or("anchor_prompt must be a string")?
                     .into()
             }
+            "camera" => {
+                let camera = value.as_str().ok_or("camera must be a string")?;
+                if camera.chars().count() > 500 {
+                    return Err("Camera direction exceeds 500 characters".into());
+                }
+                shot.camera = camera.into();
+            }
             "duration" => {
                 shot.duration = value
                     .as_f64()
@@ -1648,6 +1655,26 @@ fn import_asset(project: &mut Project, params: &Value, root: &Path) -> Result<Va
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_patch_preserves_shot_media_and_rejects_invalid_values() {
+        let mut shot = Shot {
+            camera: "Wide.".into(),
+            video_asset: Some("take".into()),
+            use_anchor: true,
+            ..Default::default()
+        };
+        patch_shot(&mut shot, &json!({"camera":"Push in."})).unwrap();
+        assert_eq!(shot.camera, "Push in.");
+        assert_eq!(shot.video_asset.as_deref(), Some("take"));
+        assert!(shot.use_anchor);
+        for camera in [json!(null), json!(5), json!("x".repeat(501))] {
+            assert!(patch_shot(&mut shot, &json!({"camera":camera})).is_err());
+            assert_eq!(shot.camera, "Push in.");
+        }
+        patch_shot(&mut shot, &json!({"camera":""})).unwrap();
+        assert!(shot.camera.is_empty());
+    }
 
     #[test]
     fn mcp_slot_changes_retain_imported_outputs_and_template_clones_clear_them() {
