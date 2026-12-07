@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
         dst = root / "resources" / src
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / src, dst)
-    for src in ("LICENSE.md", "docs/THIRD_PARTY_NOTICES.md", "docs/DESKTOP_PREVIEWS.md"):
+    for src in ("LICENSE.md", "docs/THIRD_PARTY_NOTICES.md", "docs/DESKTOP_PREVIEWS.md", "docs/AGENT_CHAT.md"):
         shutil.copy2(source / src, root)
     shutil.copytree(source / "licenses", root / "licenses")
     file = shutil.make_archive(str(dest / f"Storycraft-{target}"), "zip" if windows else "gztar",

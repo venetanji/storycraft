@@ -2118,15 +2118,14 @@ impl App {
                 .color(MUTED),
             );
             if ui
-                .small_button("Discuss")
-                .on_hover_text("Prepare a pinned context brief for your external agent")
+                .small_button("Agent")
+                .on_hover_text("Discuss this pinned shot with your agent")
                 .clicked()
             {
                 self.close_regen();
                 self.ui.story.panel = Some(crate::storyworld::Panel::Brief(
                     self.p().id.clone(),
                     shot.id.clone(),
-                    String::new(),
                 ));
                 self.show_inspector = Some(true);
             }

@@ -99,39 +99,19 @@ impl Project {
         }
         Ok(())
     }
-    fn context_brief(&self, shot_id: &str, text: &str) -> Result<String, String> {
-        let shot = self
-            .shots
-            .iter()
-            .find(|s| s.id == shot_id)
-            .ok_or("Shot not found")?;
-        let scene = self
-            .scenes
-            .iter()
-            .find(|s| s.id == shot.scene)
-            .ok_or("Scene not found")?;
-        let nodes = mentions::referenced(self, text)?;
-        let concepts:Vec<_>=nodes.iter().map(|n|serde_json::json!({"id":n.id,"handle":mentions::concept_handle(n),"title":n.title,"writing":n.prompt,"media_ids":n.reference_asset_ids(),"source_prompts":self.prompts.iter().filter(|r|n.source_prompt_ids.contains(&r.id)).map(|r|serde_json::json!({"id":r.id,"text":r.text})).collect::<Vec<_>>() })).collect();
-        let links: Vec<_> = self
-            .story_links
-            .iter()
-            .filter(|l| nodes.iter().any(|n| n.id == l.from || n.id == l.to))
-            .collect();
-        Ok(serde_json::to_string_pretty(&serde_json::json!({"intent":"discuss; no generation or visual-reference consent","project_id":self.id,"scene":{"id":scene.id,"title":scene.title,"notes":scene.description},"shot":{"id":shot.id,"title":shot.title,"prompt":shot.description,"in_cut":shot.video_asset},"question":text,"concepts":concepts,"story_links":links})).unwrap())
-    }
 }
 
 pub(super) enum Panel {
-    Brief(String, String, String),
+    Brief(String, String),
     Scene(String, String, Option<String>),
 }
 impl Panel {
     pub(super) fn matches(&self, a: &App) -> bool {
-        if a.ui.settings_open || a.page != Page::Storyboard {
+        if a.page != Page::Storyboard {
             return false;
         }
         match self {
-            Self::Brief(p, s, _) => p == &a.p().id && a.p().shots.iter().any(|x| &x.id == s),
+            Self::Brief(p, s) => p == &a.p().id && a.p().shots.iter().any(|x| &x.id == s),
             Self::Scene(p, s, _) => p == &a.p().id && a.p().scenes.iter().any(|x| &x.id == s),
         }
     }
@@ -158,58 +138,128 @@ impl App {
         }
         let width = ctx.available_rect().width();
         let mut close = false;
-        egui::SidePanel::right("story_context").exact_width(if ctx.screen_rect().width()<900.{width}else{width.min(400.)}).show(ctx,|ui|{
-            ui.horizontal(|ui|{ui.heading(match &panel {Panel::Brief(..)=>"Discuss shot",Panel::Scene(..)=>"Scene drafts"}); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{close=ui.button("Close").clicked();});});
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui,|ui|match &mut panel {
-                Panel::Brief(_,shot,text)=>{
-                    if let Some(s)=self.p().shots.iter().find(|s|&s.id==shot){ui.strong(&s.title);ui.small(format!("Pinned to {} / {}",self.p().scene_title(&s.scene),s.title));}
-                    ui.small("Prepare a brief for your external agent. Nothing is sent and no media is attached.");
-                    let mut out=egui::TextEdit::multiline(text).desired_rows(4).hint_text("Discuss this shot… use @ for a concept").show(ui);
-                    if let Some((range,prefix))=out.cursor_range.and_then(|c|mentions::query(text,c.primary.ccursor.index)){
-                        let hits:Vec<_>=self.p().nodes.iter().filter(|n|n.concept_kind.is_some()).map(|n|(mentions::concept_handle(n),n.title.clone())).filter(|(h,_)|h.starts_with(&prefix)).take(6).collect();
-                        for (i,(handle,name)) in hits.into_iter().enumerate(){
-                            let tab=i==0&&out.response.has_focus()&&ui.input_mut(|input|input.consume_key(egui::Modifiers::NONE,egui::Key::Tab));
-                            if ui.small_button(format!("@{handle}  {name}")).clicked()||tab {
-                                text.replace_range(range.clone(),&format!("@{handle} ")); let at=text[..range.start].chars().count()+handle.len()+2;
-                                out.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at)))); out.state.store(ctx,out.response.id);out.response.request_focus();break;
+        egui::SidePanel::right("story_context")
+            .exact_width(if ctx.screen_rect().width() < 900. {
+                width
+            } else {
+                width.min(400.)
+            })
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(match &panel {
+                        Panel::Brief(..) => "Agent",
+                        Panel::Scene(..) => "Scene drafts",
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.button("Close").clicked();
+                    });
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| match &mut panel {
+                    Panel::Brief(project, shot) => self.shot_chat(ui, project, shot),
+                    Panel::Scene(p, s, selected) => {
+                        ui.small("Writing alternatives. No generation, media or cut changes.");
+                        let Some(current) = self.p().scene_writing(s) else {
+                            return;
+                        };
+                        ui.strong(&current.title);
+                        let rows = self.p().scene_revisions.get(s).cloned().unwrap_or_default();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(selected, None, "Current");
+                            for (i, r) in rows.iter().enumerate() {
+                                ui.selectable_value(
+                                    selected,
+                                    Some(r.id.clone()),
+                                    format!("Version {}", i + 1),
+                                );
+                            }
+                        });
+                        let original = selected
+                            .as_ref()
+                            .and_then(|v| rows.iter().find(|r| &r.id == v))
+                            .unwrap_or(&current);
+                        self.ui.story.edit = self
+                            .ui
+                            .story
+                            .edit
+                            .take()
+                            .filter(|(pr, sc, _)| pr == p && sc == s);
+                        if let Some((_, _, edit)) = &mut self.ui.story.edit {
+                            ui.label("Scene title");
+                            ui.text_edit_singleline(&mut edit.title);
+                            ui.label("Scene notes");
+                            ui.text_edit_multiline(&mut edit.description);
+                            for (id, prompt) in &mut edit.shots {
+                                if let Some(shot) = self.w.projects[self.w.active]
+                                    .shots
+                                    .iter()
+                                    .find(|s| &s.id == id)
+                                {
+                                    ui.collapsing(&shot.title, |ui| {
+                                        ui.text_edit_multiline(prompt);
+                                    });
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    !edit.title.trim().is_empty(),
+                                    egui::Button::new("Save draft"),
+                                )
+                                .clicked()
+                            {
+                                let mut saved = edit.clone();
+                                saved.id = id();
+                                *selected = Some(saved.id.clone());
+                                self.checkpoint();
+                                self.pm()
+                                    .scene_revisions
+                                    .entry(s.clone())
+                                    .or_default()
+                                    .push(saved);
+                                self.ui.story.edit = None;
+                            } else if ui.small_button("Discard edits").clicked() {
+                                self.ui.story.edit = None;
+                            }
+                        } else {
+                            ui.label(&original.title);
+                            ui.label(&original.description);
+                            for (id, prompt) in &original.shots {
+                                ui.collapsing(
+                                    self.p()
+                                        .shots
+                                        .iter()
+                                        .find(|s| &s.id == id)
+                                        .map(|s| s.title.as_str())
+                                        .unwrap_or("Removed shot"),
+                                    |ui| {
+                                        ui.label(prompt);
+                                    },
+                                );
+                            }
+                            if ui.button("Create writing draft").clicked() {
+                                self.ui.story.edit = Some((p.clone(), s.clone(), original.clone()));
+                            }
+                            if let Some(id) = selected.clone() {
+                                if ui.button("Use this writing").clicked() {
+                                    self.checkpoint();
+                                    match self.pm().apply_writing(s, &id) {
+                                        Ok(()) => {
+                                            *selected = None;
+                                            self.notice =
+                                                "Scene writing applied; media and cut unchanged."
+                                                    .into();
+                                        }
+                                        Err(e) => self.notice = e,
+                                    };
+                                }
                             }
                         }
-                    }
-                    match self.p().context_brief(shot,text){
-                        Ok(brief)=>{ui.collapsing("Review context",|ui|{ui.monospace(&brief);});if ui.button("Copy agent brief").clicked(){ctx.copy_text(brief);self.notice="Copied shot context. No request was sent.".into();}},
-                        Err(e)=>{ui.small(e);}
-                    };
-                },
-                Panel::Scene(p,s,selected)=>{
-                    ui.small("Writing alternatives. No generation, media or cut changes.");
-                    let Some(current)=self.p().scene_writing(s) else{return};
-                    ui.strong(&current.title);
-                    let rows=self.p().scene_revisions.get(s).cloned().unwrap_or_default();
-                    ui.horizontal_wrapped(|ui|{
-                        ui.selectable_value(selected,None,"Current");
-                        for (i,r) in rows.iter().enumerate(){ui.selectable_value(selected,Some(r.id.clone()),format!("Version {}",i+1));}
-                    });
-                    let original=selected.as_ref().and_then(|v|rows.iter().find(|r|&r.id==v)).unwrap_or(&current);
-                    self.ui.story.edit=self.ui.story.edit.take().filter(|(pr,sc,_)|pr==p&&sc==s);
-                    if let Some((_,_,edit))=&mut self.ui.story.edit{
-                        ui.label("Scene title");ui.text_edit_singleline(&mut edit.title);
-                        ui.label("Scene notes");ui.text_edit_multiline(&mut edit.description);
-                        for (id,prompt) in &mut edit.shots{
-                            if let Some(shot)=self.w.projects[self.w.active].shots.iter().find(|s|&s.id==id){ui.collapsing(&shot.title,|ui|{ui.text_edit_multiline(prompt);});}
+                        if !self.notice.is_empty() {
+                            ui.small(&self.notice);
                         }
-                        if ui.add_enabled(!edit.title.trim().is_empty(),egui::Button::new("Save draft")).clicked(){let mut saved=edit.clone();saved.id=id();*selected=Some(saved.id.clone());self.checkpoint();self.pm().scene_revisions.entry(s.clone()).or_default().push(saved);self.ui.story.edit=None;}
-                        else if ui.small_button("Discard edits").clicked(){self.ui.story.edit=None;}
-                    }else{
-                        ui.label(&original.title);ui.label(&original.description);
-                        for (id,prompt) in &original.shots{ui.collapsing(self.p().shots.iter().find(|s|&s.id==id).map(|s|s.title.as_str()).unwrap_or("Removed shot"),|ui|{ui.label(prompt);});}
-                        if ui.button("Create writing draft").clicked(){self.ui.story.edit=Some((p.clone(),s.clone(),original.clone()));}
-                        if let Some(id)=selected.clone(){if ui.button("Use this writing").clicked(){self.checkpoint();match self.pm().apply_writing(s,&id){Ok(())=>{*selected=None;self.notice="Scene writing applied; media and cut unchanged.".into();},Err(e)=>self.notice=e};}}
                     }
-                    if !self.notice.is_empty(){ui.small(&self.notice);}
-                }
+                });
             });
-        });
         if close || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.show_inspector = Some(false);
             self.ui.story.edit = None;
@@ -559,13 +609,10 @@ mod tests {
         p.story_links.push(e);
         let json = serde_json::to_string(&p).unwrap();
         let mut p: Project = serde_json::from_str(&json).unwrap();
-        let brief: serde_json::Value =
-            serde_json::from_str(&p.context_brief("shot", "Ask @writer").unwrap()).unwrap();
-        assert_eq!(brief["concepts"][0]["id"], a);
-        assert_eq!(brief["story_links"][0]["source"], "Writer’s notes");
+        assert_eq!(p.story_links[0].source, "Writer’s notes");
+        assert_eq!(p.story_links[0].note, "Fictional relationship");
         assert!(p.edges.is_empty());
         assert!(p.shots[0].concept_variants.is_empty());
-        assert!(p.context_brief("shot", "Ask @missing").is_err());
         p.remove_node(&a);
         assert!(p.story_links.is_empty());
     }

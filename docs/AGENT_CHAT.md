@@ -1,0 +1,17 @@
+# Discuss a shot
+
+Open a shot in **Production**, then choose **Agent**. The right-hand drawer stays pinned to that shot, even if the production outline or playhead moves. It shares the drawer slot with Regenerate.
+
+## Embedded Codex
+
+1. Install the [official native Codex CLI](https://developers.openai.com/codex/cli/) and verify `codex --version` in the terminal you use to launch Storycraft. This preview checks for **0.172.0** or **0.172.0-alpha.2**. Put Codex on PATH. Storycraft launches the native executable (including a discoverable native binary in standard npm installs), not a shell or script shim. Storycraft does not install it automatically. Unknown protocol versions leave chat unavailable rather than falling back to broader tools.
+2. In **Settings → Agent**, select **Codex chat**, choose **Check account**, then **Sign in with ChatGPT**. Follow the official device-verification link and enter the one-time code shown in the app. If device authorization is disabled in your ChatGPT security settings, enable it there or choose External MCP. This is a separate managed login from your usual Codex CLI. Storycraft does not read the Codex credential store or ask for a token. This ChatGPT account’s Codex usage limits apply.
+3. Back in the shot’s **Agent** drawer, ask about its prompt, staging or continuity. Type `@` and choose a concept; text-only concepts work. Click **Send** to stream a reply, or **Stop** to interrupt. Disconnection does not retry. A failed or stopped request leaves the draft available. **History** shows the project’s recent discussions, and **New chat** starts a separate discussion on the pinned shot without erasing its previous draft or transcript.
+
+**What is shared:** the message, the visible scene/shot text and their IDs, the explicitly mentioned concepts’ backstories, relationship notes/citations between those concepts, and up to five recent completed exchanges in the current discussion. Open **Context sent with this message** before sending to review the snapshot. Codex receives no attached images, assets, absolute file paths, or other project records. Authored text is sent as written, so don't paste secrets into a prompt. Storycraft keeps the transcript and draft locally in workspace SQLite, separate from the project JSON you export. Inference is not local; it uses the signed-in Codex account. Sign out stops access through this login but leaves your local history.
+
+**Limits:** an isolated, stdio-only native app-server uses ephemeral threads with no execution environments, read-only sandbox, no approvals, and no inherited MCP, browser or plugin tools. The drawer suggests edits; it does not write the project, call media providers, change takes or run shell commands. Builds support the editor on macOS/Windows/Linux, but live authentication/model playback is not covered by preview CI. CI checks the protocol and editor interactions with a synthetic local app-server. No tokens, network requests, or paid turns are used by those tests.
+
+## External MCP
+
+Choose **External MCP** in **Settings → Agent** to continue in your separately configured agent. **Copy shot context** copies the inspected text snapshot, without an embedded composer or send. The existing private local [Storycraft MCP setup](../README.md#mcp-and-automation) is separate from Codex chat. On Windows, the Unix bridge isn’t available; the snapshot can still be copied manually. Studio generation still requires an agent with the proper BFL Studio connection and does not happen in the discussion drawer.

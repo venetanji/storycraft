@@ -636,6 +636,7 @@ mod tests {
                 ..Default::default()
             });
             let app = App {
+                chat: Default::default(),
                 store: store::Store::open(std::path::Path::new(":memory:")).unwrap(),
                 w,
                 root: directory.path().into(),

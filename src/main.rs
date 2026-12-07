@@ -5,6 +5,7 @@ mod app_runtime;
 mod bfl;
 mod canvas;
 mod character_sheet;
+mod codex_chat;
 mod concept_import;
 mod concepts;
 mod continuity;
@@ -29,6 +30,7 @@ mod project_io;
 mod regenerate;
 mod sequence;
 mod sequencer_ui;
+mod shot_chat;
 mod store;
 mod storyworld;
 mod studio_mcp;
@@ -92,6 +94,7 @@ struct PreparedGeneration {
 struct App {
     store: store::Store,
     w: Workspace,
+    chat: shot_chat::Chat,
     root: PathBuf,
     page: Page,
     ui: interface::UiState,
@@ -164,6 +167,7 @@ impl App {
         egui_extras::install_image_loaders(ctx);
         interface::install_style(ctx);
         let (tx, rx) = ui_channel::channel(ctx);
+        let chat = shot_chat::Chat::load(&store);
         let selected_shot = w
             .projects
             .get(w.active)
@@ -181,6 +185,7 @@ impl App {
         let mut app = Self {
             store,
             w,
+            chat,
             root,
             page: Page::Storyboard,
             ui: Default::default(),
@@ -1374,6 +1379,8 @@ impl App {
         });
         ui.separator();
         let previous = self.w.backend;
+        self.agent_settings(ui);
+        ui.separator();
         ui.label("Generation backend");
         if cfg!(windows) {
             ui.label(platform::WINDOWS_STUDIO);
@@ -1426,6 +1433,7 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.chat.update(&self.store);
         if self.ui.regen.is_some() && !self.regen_matches() {
             self.close_regen();
         }
@@ -1501,6 +1509,7 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(if self.play { 30 } else { 250 }));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.chat.flush(&self.store);
         self.save();
     }
 }
