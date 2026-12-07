@@ -480,6 +480,7 @@ impl App {
         self.preparing = None;
         self.generation_variants.clear();
         self.prompt.clear();
+        self.camera.clear();
         self.session = 0;
         self.undo.clear();
         self.redo.clear();

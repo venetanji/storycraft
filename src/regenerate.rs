@@ -225,6 +225,52 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn switching_projects_clears_camera_even_after_restoring_a_regeneration_draft() {
+        for drawer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = egui::Context::default();
+            let mut app = App::with_context(
+                &ctx,
+                dir.path().into(),
+                store::Store::open(&dir.path().join("state.sqlite")).unwrap(),
+                Workspace::default(),
+            );
+            app.kind = Kind::Video;
+            app.prompt = "Old project prompt.".into();
+            app.camera = "Close on @old-project-character.".into();
+            if drawer {
+                app.pm().shots.push(Shot {
+                    id: "old-shot".into(),
+                    camera: "Old shot camera.".into(),
+                    ..Default::default()
+                });
+                app.stage_shot_generation(0, Kind::Video);
+                app.camera = "Request-only camera.".into();
+            }
+            app.w.projects.push(Project::new("Another project"));
+            app.w.active = 1;
+            app.reset_selection();
+            assert!(app.camera.is_empty());
+            assert!(app.prompt.is_empty());
+            assert!(app.ui.regen.is_none());
+            assert!(app.generation_shot.is_none());
+            assert!(inputs::compile_with_options(
+                app.p(),
+                None,
+                None,
+                &Kind::Video,
+                "flux-3-omni",
+                "Wait.",
+                inputs::CompileOptions {
+                    variants: &app.generation_variants,
+                    camera: Some(&app.camera)
+                }
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
     fn shot_drawer_paints_final_action_on_screen_at_both_sizes_and_discards_request() {
         for (width, height) in [(1280., 720.), (720., 600.)] {
             let dir = tempfile::tempdir().unwrap();
