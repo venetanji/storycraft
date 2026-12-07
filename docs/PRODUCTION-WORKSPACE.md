@@ -68,6 +68,9 @@ requests show their outcome in the strip.
 
 ## Asset Library preview
 
+Storycraft uses existing video posters when available. Otherwise FFmpeg extracts
+and caches a frame in the background when a video card or preview first comes into
+view, including for older imports. The cache is local and never changes the source.
 Click a video's poster to play it inside the card. The viewer has play/pause,
 scrub and mute controls; only one Library video plays at a time. Scrolling the
 viewer away pauses it. The **Asset actions** menu holds **Add to storyboard**,
