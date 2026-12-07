@@ -1,7 +1,7 @@
 //! Native discussion UI and private, per-shot discussion records. These records
 //! do not participate in production snapshots or project import/export.
 use super::*;
-use agent_responses::{Profile, Turn as ResponsesTurn};
+use agent_responses::{Profile, ToolActivity, ToolState, Turn as ResponsesTurn};
 use codex_chat::{bfl_agent, Action, Handle, Outcome, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -54,6 +54,8 @@ struct Pair {
     question: String,
     answer: String,
     state: PairState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    activity: Vec<ToolActivity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     route: Option<String>,
 }
@@ -95,6 +97,7 @@ struct Active {
     stopping: bool,
     route: Option<String>,
     tool: Option<String>,
+    activity: Vec<ToolActivity>,
     mcp_turn: Option<McpTurn>,
 }
 
@@ -297,7 +300,11 @@ impl Chat {
         }
     }
     pub(super) fn flush(&mut self, store: &store::Store) {
-        self.response_turn.take();
+        if let (Some(turn), Some(active)) = (self.response_turn.take(), &mut self.active) {
+            let snapshot = turn.progress();
+            active.answer = snapshot.answer;
+            active.activity = snapshot.activity;
+        }
         // A message already in flight is not replayed automatically. Its draft was
         // saved before sending, so process/window exit never loses the writing.
         if let Some(id) = self.active.as_ref().map(|a| a.id.clone()) {
@@ -317,6 +324,7 @@ impl Chat {
             active.started = snapshot.started;
             active.answer = snapshot.answer;
             active.tool = snapshot.tool;
+            active.activity = snapshot.activity;
             if let Some(result) = snapshot.finished {
                 let id = active.id.clone();
                 self.response_turn.take();
@@ -404,8 +412,14 @@ impl Chat {
                     }
                     // Successful exchanges or partial answers are useful history. Unsent
                     // requests stay in the editable draft, not as duplicate transcript rows.
-                    if !a.answer.trim().is_empty() {
+                    if !a.answer.trim().is_empty() || !a.activity.is_empty() {
+                        for item in &mut a.activity {
+                            if item.state == ToolState::Running {
+                                item.state = ToolState::Interrupted;
+                            }
+                        }
                         record.pairs.push(Pair {
+                            activity: a.activity,
                             question: a.question,
                             answer: a.answer,
                             route: a.route,
@@ -553,6 +567,7 @@ impl Chat {
             stopping: false,
             route: self.route(),
             tool: None,
+            activity: Vec::new(),
             mcp_turn: None,
         };
         self.notice = "";
@@ -587,6 +602,7 @@ impl Chat {
             let progress = turn.progress();
             if let Some(a) = &mut self.active {
                 a.answer = progress.answer;
+                a.activity = progress.activity;
             }
             drop(turn);
             let outcome = match progress.finished {
@@ -700,10 +716,31 @@ fn render_exchange(
     answer: &str,
     responses: bool,
     status: Option<&str>,
+    activity: &[ToolActivity],
 ) {
     message_bubble(ui, "You", true, |ui| {
         ui.add(egui::Label::new(question).wrap());
     });
+    if !activity.is_empty() {
+        for item in activity {
+            ui.horizontal_wrapped(|ui| {
+                if item.state == ToolState::Running {
+                    ui.spinner();
+                }
+                let label = match item.state {
+                    ToolState::Running => "Running",
+                    ToolState::Complete => "Done",
+                    ToolState::Failed => "Failed",
+                    ToolState::Interrupted => "Interrupted",
+                };
+                ui.label(
+                    RichText::new(format!("{label} · {}", item.title))
+                        .small()
+                        .color(interface::MUTED),
+                );
+            });
+        }
+    }
     if !answer.is_empty() {
         let sender = if responses { "Responses API" } else { "Codex" };
         message_bubble(ui, sender, false, |ui| {
@@ -875,6 +912,7 @@ impl App {
                     stopping: false,
                     route,
                     tool: None,
+                activity: Vec::new(),
                     mcp_turn: Some(receipt.clone()),
                 });
             }
@@ -1059,7 +1097,7 @@ impl App {
             if ui
                 .add(
                     form_input(&mut self.chat.response_settings.endpoint)
-                        .hint_text("https://api.openai.com/v1/responses"),
+                        .hint_text(RichText::new("https://api.openai.com/v1/responses").color(interface::MUTED)),
                 )
                 .labelled_by(label.id)
                 .changed()
@@ -1070,14 +1108,14 @@ impl App {
             let label = input_label(ui, "Model ID");
             ui.add(
                 form_input(&mut self.chat.response_settings.model)
-                    .hint_text("Model ID from your provider"),
+                    .hint_text(RichText::new("Model ID from your provider").color(interface::MUTED)),
             )
             .labelled_by(label.id);
             ui.add_space(5.);
             let label = input_label(ui, "API key environment variable");
             ui.add(
                 form_input(&mut self.chat.response_settings.key_env)
-                    .hint_text("LITELLM_API_KEY"),
+                    .hint_text(RichText::new("LITELLM_API_KEY").color(interface::MUTED)),
             )
             .labelled_by(label.id);
             ui.small("Enter the variable name, or leave it blank to use a session key.");
@@ -1106,7 +1144,7 @@ impl App {
                 saved,
                 form_input(&mut self.chat.response_key)
                     .password(true)
-                    .hint_text("Bearer key"),
+                    .hint_text(RichText::new("Bearer key").color(interface::MUTED)),
             )
             .labelled_by(label.id);
             ui.small(if saved {
@@ -1195,12 +1233,15 @@ impl App {
         }
         // Reserve the composer before laying out the scrollable transcript.
         let composer_height = (ui.available_height() * 0.24).clamp(50., 76.);
-        let footer_height = composer_height + 38. + ui.spacing().item_spacing.y;
+        let footer_height = composer_height + 40. + 2. * ui.spacing().item_spacing.y;
         let problem = egui::TopBottomPanel::bottom(ui.make_persistent_id(("agent-composer", &pin)))
             .frame(egui::Frame::NONE)
             .show_separator_line(false)
             .exact_height(footer_height)
-            .show_inside(ui, |ui| self.chat_composer(ui, &pin, composer_height))
+            .show_inside(ui, |ui| {
+                ui.separator();
+                self.chat_composer(ui, &pin, composer_height)
+            })
             .inner;
 
         let active = self.chat.active.as_ref().filter(|a| a.pin == pin);
@@ -1266,6 +1307,7 @@ impl App {
                         &row.answer,
                         row.route.is_some(),
                         status,
+                        &row.activity,
                     );
                     ui.add_space(4.);
                 }
@@ -1277,6 +1319,7 @@ impl App {
                         &a.answer,
                         a.route.is_some(),
                         None,
+                        &a.activity,
                     );
                 }
             });
@@ -1286,9 +1329,11 @@ impl App {
         let own_busy = self.chat.active.as_ref().is_some_and(|a| &a.pin == pin);
         let mut draft = self.chat.records[pin].draft.clone();
         let before = draft.clone();
-        ui.add_enabled_ui(!own_busy, |ui| {
-            self.chat_mentions(ui, &mut draft, pin, height)
-        });
+        let enter = ui
+            .add_enabled_ui(!own_busy, |ui| {
+                self.chat_mentions(ui, &mut draft, pin, height)
+            })
+            .inner;
         if draft.len() > MAX_PROMPT {
             draft = clip(&draft, MAX_PROMPT - 3);
         }
@@ -1324,13 +1369,15 @@ impl App {
                     {
                         self.chat.stop(&self.store);
                     }
-                } else if ui
-                    .add_enabled(
-                        problem.is_none() && !draft.trim().is_empty(),
-                        interface::primary_button("Send"),
-                    )
-                    .clicked()
-                {
+                } else {
+                    let ready = problem.is_none() && !draft.trim().is_empty();
+                    let send = ui
+                        .add_enabled(ready, interface::primary_button("Send"))
+                        .on_hover_text("Enter to send · Ctrl+Enter for a new line")
+                        .clicked();
+                    if !ready || !(send || enter) {
+                        return;
+                    }
                     if let Ok(mut context) = context {
                         self.chat.studio.decorate(self.chat.mode, &mut context);
                         let route = self.chat.route();
@@ -1340,7 +1387,8 @@ impl App {
                             root: self.root.clone(),
                             project: pin.0.clone(),
                         });
-                        self.chat.send(&self.store, &self.runtime, pin, request, bridge);
+                        self.chat
+                            .send(&self.store, &self.runtime, pin, request, bridge);
                         if self.chat.active.is_some() {
                             self.chat.studio.attach_next = false;
                         }
@@ -1443,7 +1491,13 @@ impl App {
             }
         });
     }
-    fn chat_mentions(&mut self, ui: &mut egui::Ui, text: &mut String, pin: &Pin, height: f32) {
+    fn chat_mentions(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &mut String,
+        pin: &Pin,
+        height: f32,
+    ) -> bool {
         let editor = ui.make_persistent_id(("discuss", &pin));
         let marker = editor.with("mention-active");
         let intercept = ui
@@ -1463,6 +1517,48 @@ impl App {
         } else {
             (false, false, false, false)
         };
+        let composing_id = editor.with("ime-preedit");
+        let focused = ui.is_enabled() && ui.memory(|m| m.has_focus(editor));
+        let mut composing =
+            focused && ui.data(|d| d.get_temp::<bool>(composing_id).unwrap_or(false));
+        let submit = focused
+            && ui.input_mut(|input| {
+                let mut ime = composing;
+                for event in &input.events {
+                    match event {
+                        egui::Event::Ime(egui::ImeEvent::Preedit(text)) => {
+                            ime = true;
+                            composing = !text.is_empty();
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled) => {
+                            ime = true;
+                            composing = false;
+                        }
+                        _ => {}
+                    }
+                }
+                let mut submit = false;
+                if !ime && !intercept {
+                    input.events.retain(|event| {
+                        if let egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            repeat,
+                            modifiers,
+                            ..
+                        } = event
+                        {
+                            if *modifiers == egui::Modifiers::NONE {
+                                submit |= !repeat;
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                }
+                submit
+            });
+        ui.data_mut(|d| d.insert_temp(composing_id, composing));
         let scroll = egui::ScrollArea::vertical()
             .id_salt(editor.with("scroll"))
             .max_height(height)
@@ -1471,10 +1567,16 @@ impl App {
             .show(ui, |ui| {
                 interface::text_area(text)
                     .id(editor)
+                    .return_key(egui::KeyboardShortcut::new(
+                        egui::Modifiers::CTRL,
+                        egui::Key::Enter,
+                    ))
                     .min_size(Vec2::new(0., height))
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Discuss this shot… @ to mention")
+                    .hint_text(
+                        RichText::new("Discuss this shot… @ to mention").color(interface::MUTED),
+                    )
                     .show(ui)
             });
         let mut out = scroll.inner;
@@ -1488,7 +1590,7 @@ impl App {
         let Some((range, prefix)) = popup else {
             ui.ctx().data_mut(|d| d.insert_temp(marker, false));
             self.chat.mention_index = 0;
-            return;
+            return submit;
         };
         let hits = self
             .p()
@@ -1502,7 +1604,7 @@ impl App {
         ui.ctx()
             .data_mut(|d| d.insert_temp(marker, !hits.is_empty()));
         if hits.is_empty() {
-            return;
+            return submit;
         }
         if next {
             self.chat.mention_index = (self.chat.mention_index + 1) % hits.len();
@@ -1540,6 +1642,7 @@ impl App {
                     }
                 });
             });
+        submit
     }
 }
 
@@ -1610,6 +1713,7 @@ mod tests {
                 question: format!("earlier {i}"),
                 answer: "Answer".into(),
                 state: PairState::Complete,
+                activity: Vec::new(),
                 route: None,
             });
         }
@@ -1617,6 +1721,7 @@ mod tests {
             question: "stopped reply".into(),
             answer: "not in new context".into(),
             state: PairState::Stopped,
+            activity: Vec::new(),
             route: None,
         });
         let v: Value = serde_json::from_str(&envelope(text, &snapshot, &record, None)).unwrap();
@@ -1668,6 +1773,7 @@ mod tests {
                 stopping: true,
                 route: None,
                 tool: None,
+                activity: Vec::new(),
                 mcp_turn: None,
             });
             c.apply(
@@ -1798,6 +1904,7 @@ mod tests {
                 question: question.into(),
                 answer: "Answer".into(),
                 state: PairState::Complete,
+                activity: Vec::new(),
                 route: provider,
             });
         }
@@ -1973,7 +2080,11 @@ mod tests {
         } else {
             "Review the scene pacing.".into()
         };
-        let expected = question.clone();
+        let expected = if reject {
+            question.clone()
+        } else {
+            format!("{question}\n")
+        };
         let worker = std::thread::spawn(move || {
             let (mut socket, _) = server.accept().unwrap();
             let (headers, request) = read_request(&mut socket);
@@ -2061,9 +2172,14 @@ mod tests {
         };
         let _ = frame(&mut app, vec![]);
         let layout = frame(&mut app, vec![]);
-        let point = text_rect(&layout, "Send")
-            .expect("Send must stay visible with a long draft")
-            .center();
+        let send = text_rect(&layout, "Send").expect("Send must stay visible");
+        let point = if reject {
+            send.center()
+        } else {
+            text_rect(&layout, &question)
+                .expect("The draft is visible")
+                .center()
+        };
         let press = |pressed| egui::Event::PointerButton {
             pos: point,
             button: egui::PointerButton::Primary,
@@ -2075,6 +2191,35 @@ mod tests {
             vec![egui::Event::PointerMoved(point), press(true)],
         );
         let _ = frame(&mut app, vec![press(false)]);
+        if !reject {
+            let key = |key, modifiers| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let _ = frame(
+                &mut app,
+                vec![
+                    key(egui::Key::End, egui::Modifiers::NONE),
+                    key(egui::Key::Enter, egui::Modifiers::CTRL),
+                ],
+            );
+            assert!(app.chat.active.is_none());
+            assert_eq!(app.chat.records[&pin].draft, format!("{question}\n"));
+            let _ = frame(
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::CTRL,
+                }],
+            );
+            let _ = frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        }
         assert!(app.chat.active.is_some());
         let layout = frame(&mut app, vec![]);
         assert!(text_rect(&layout, "Sending to Responses API…").is_some());

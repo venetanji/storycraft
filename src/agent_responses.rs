@@ -132,6 +132,21 @@ pub(super) struct Progress {
     pub answer: String,
     pub finished: Option<Result<(), &'static str>>,
     pub tool: Option<String>,
+    pub activity: Vec<ToolActivity>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ToolActivity {
+    pub title: String,
+    pub state: ToolState,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) enum ToolState {
+    Running,
+    Complete,
+    Failed,
+    Interrupted,
 }
 pub(super) struct Turn {
     progress: Arc<Mutex<Progress>>,
@@ -338,14 +353,42 @@ async fn send(
                 String::clone(value)
             } else {
                 if let Ok(mut state) = progress.lock() {
-                    state.tool = Some(if name == "find_storycraft_tools" {
-                        "Finding Storycraft tools".into()
+                    let title = if name == "find_storycraft_tools" {
+                        "Find Storycraft tools".into()
                     } else {
-                        "Running a Storycraft tool".into()
+                        arguments["tool"]
+                            .as_str()
+                            .filter(|tool| {
+                                tool.len() <= 80
+                                    && tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            })
+                            .map(|tool| {
+                                tool.strip_prefix("storycraft_")
+                                    .unwrap_or(tool)
+                                    .replace('_', " ")
+                            })
+                            .unwrap_or_else(|| "Storycraft tool".into())
+                    };
+                    state.tool = Some(format!("Running {title}…"));
+                    state.activity.push(ToolActivity {
+                        title,
+                        state: ToolState::Running,
                     });
+                    if state.activity.len() > 24 {
+                        state.activity.remove(0);
+                    }
                 }
                 let operation_id = super::model::id();
                 let result = bridge.call(name, arguments, &operation_id).await;
+                if let Ok(mut state) = progress.lock() {
+                    if let Some(activity) = state.activity.last_mut() {
+                        activity.state = if result.get("error").is_some() {
+                            ToolState::Failed
+                        } else {
+                            ToolState::Complete
+                        };
+                    }
+                }
                 let value = redact(&result.to_string(), &secret, true);
                 seen.insert(
                     call_id.to_owned(),
