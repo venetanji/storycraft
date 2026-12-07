@@ -108,6 +108,7 @@ enum Presentation {
     Standard,
     Inline,
     Audio,
+    Sequencer,
 }
 
 pub struct VideoPreview {
@@ -195,7 +196,19 @@ impl VideoPreview {
         control: PlaybackControl<'_>,
         transport: Transport,
     ) -> ControlledPreview {
-        self.show_inner(ui, path, max_size, Some(control), Some(transport), Presentation::Standard)
+        self.show_inner(
+            ui,
+            path,
+            max_size,
+            Some(control),
+            Some(transport),
+            Presentation::Sequencer,
+        )
+    }
+
+    pub fn show_sequence_movie(&mut self, ui: &mut egui::Ui, path: &str, bounds: Vec2) {
+        self.prepared.clear();
+        self.show_inner(ui, path, bounds, None, None, Presentation::Sequencer);
     }
     /// Keep two future cuts decoded at their trim-in, paused and silent. Retain
     /// matching entries across frames; edits and scoping discard obsolete ones.
@@ -237,15 +250,15 @@ impl VideoPreview {
         self.next_token
     }
 
-    pub fn show_transport_overlay(
+    pub fn show_timeline_bar(
         &mut self,
         ui: &mut egui::Ui,
-        rect: egui::Rect,
+        width: f32,
         transport: Transport,
     ) -> Actions {
-        let result = self.overlay.show(
+        let result = self.overlay.show_bar(
             ui,
-            rect,
+            width,
             transport,
             controls::Status {
                 loading: false,
@@ -274,6 +287,7 @@ impl VideoPreview {
         presentation: Presentation,
     ) -> ControlledPreview {
         let inline = matches!(presentation, Presentation::Inline);
+        let sequencer = matches!(presentation, Presentation::Sequencer);
         self.last_shown = Instant::now();
         self.hidden_paused = false;
         let path = PathBuf::from(path);
@@ -413,21 +427,29 @@ impl VideoPreview {
             max_size.x.min(ui.available_width()).max(1.),
             max_size.y.max(1.),
         );
-        let rect = if inline {
+        let rect = if inline || sequencer {
             let (rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
             let painter = ui.painter_at(rect);
             painter.rect_filled(rect, 4., Color32::BLACK);
-            if let Some(texture) = &self.texture {
+            let fitted = if let Some(texture) = &self.texture {
                 let source = texture.size_vec2();
                 let scale = (bounds.x / source.x).min(bounds.y / source.y);
+                let fitted = egui::Rect::from_center_size(rect.center(), source * scale);
                 painter.image(
                     texture.id(),
-                    egui::Rect::from_center_size(rect.center(), source * scale),
+                    fitted,
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1., 1.)),
                     Color32::WHITE,
                 );
+                fitted
+            } else {
+                rect
+            };
+            if sequencer {
+                fitted
+            } else {
+                rect
             }
-            rect
         } else if let Some(texture) = &self.texture {
             let size = texture.size_vec2();
             let scale = (bounds.x / size.x).min(bounds.y / size.y);
@@ -443,22 +465,23 @@ impl VideoPreview {
             ui.painter().rect_filled(rect, 6., Color32::BLACK);
             rect
         };
-        let result = self.overlay.show(
-            ui,
-            rect,
-            transport.unwrap_or(Transport {
-                position: self.snapshot.position,
-                duration: self.snapshot.duration,
-                playing: !self.snapshot.paused && !self.snapshot.eof,
-            }),
-            controls::Status {
-                loading: self.snapshot.loading,
-                error: self.snapshot.error.as_deref(),
-                muted: self.snapshot.muted,
-                audio_available: true,
-                timeline: transport.is_some(),
-            },
-        );
+        let clock = transport.unwrap_or(Transport {
+            position: self.snapshot.position,
+            duration: self.snapshot.duration,
+            playing: !self.snapshot.paused && !self.snapshot.eof,
+        });
+        let status = controls::Status {
+            loading: self.snapshot.loading,
+            error: self.snapshot.error.as_deref(),
+            muted: self.snapshot.muted,
+            audio_available: true,
+            timeline: transport.is_some(),
+        };
+        let result = if sequencer {
+            self.overlay.show_bar(ui, bounds.x, clock, status)
+        } else {
+            self.overlay.show(ui, rect, clock, status)
+        };
         self.apply_mute(result.muted);
         let actions = self.route_actions(result.actions, transport.is_some());
         if !self.snapshot.paused || self.snapshot.loading || self.snapshot.seeking {
@@ -1121,6 +1144,55 @@ mod tests {
     }
 
     #[test]
+    fn sequencer_keeps_the_clock_below_the_picture_during_initial_load_and_clip_changes() {
+        let (mut preview, _commands) = ready_preview();
+        let ctx = egui::Context::default();
+        for segment in ["first", "second"] {
+            let mut picture = egui::Rect::NOTHING;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let view = preview.show_timeline(
+                        ui,
+                        "new.mp4",
+                        Vec2::new(320., 180.),
+                        PlaybackControl {
+                            segment,
+                            source_start: 0.,
+                            position: 0.,
+                            playing: true,
+                            seek: false,
+                        },
+                        Transport {
+                            duration: 6.,
+                            playing: true,
+                            ..Default::default()
+                        },
+                    );
+                    assert!(view.snapshot.loading);
+                    picture = view.picture_rect;
+                });
+            });
+            let mut clock = None;
+            for shape in output.shapes {
+                match shape.shape {
+                    egui::Shape::Text(text) => {
+                        if text.galley.text() == "0:00 / 0:06" {
+                            clock = Some(text.visual_bounding_rect());
+                        }
+                        assert_ne!(text.galley.text(), "Loading preview...");
+                    }
+                    egui::Shape::Path(path) => assert!(
+                        path.points.iter().all(|point| !picture.contains(*point)),
+                        "loading must leave the picture clear of spinner strokes"
+                    ),
+                    _ => {}
+                }
+            }
+            assert!(clock.unwrap().top() >= picture.bottom());
+        }
+    }
+
+    #[test]
     fn transport_consumes_only_the_displayed_image_height() {
         for size in [Vec2::new(640., 360.), Vec2::new(320., 180.)] {
             let (mut preview, _commands) = ready_preview();
@@ -1240,7 +1312,7 @@ mod tests {
                 actions
             };
             frame(vec![]);
-            let pos = egui::Pos2::new(248., 140.);
+            let pos = egui::Pos2::new(248., if timeline { 203. } else { 140. });
             let actions = frame(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -1273,11 +1345,11 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(320., 180.), egui::Sense::hover());
+                ui.allocate_exact_size(Vec2::new(320., 180.), egui::Sense::hover());
                 assert_eq!(
-                    preview.show_transport_overlay(
+                    preview.show_timeline_bar(
                         ui,
-                        rect,
+                        320.,
                         Transport {
                             position: 4.,
                             duration: 180.,

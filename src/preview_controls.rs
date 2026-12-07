@@ -103,6 +103,37 @@ impl Overlay {
         transport: Transport,
         status: Status<'_>,
     ) -> Result {
+        self.draw(ui, rect, transport, status, false)
+    }
+
+    pub fn show_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        transport: Transport,
+        status: Status<'_>,
+    ) -> Result {
+        let height = if width < 220. { 70. } else { 60. };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+        let error = status.error;
+        let mut result = self.draw(ui, rect, transport, status, true);
+        if let Some(error) = error {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Preview unavailable: {error}"));
+                result.retry = ui.small_button("Retry preview").clicked();
+            });
+        }
+        result
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        transport: Transport,
+        status: Status<'_>,
+        bar: bool,
+    ) -> Result {
         let transport = transport.sanitized();
         let geometry = Geometry::new(rect);
         let mut overlay = ui.new_child(
@@ -115,17 +146,20 @@ impl Overlay {
         let id = overlay.id();
         let enabled = (status.timeline || !status.loading && status.error.is_none())
             && transport.duration > 0.;
-        let background = overlay.interact(rect, id.with("background"), egui::Sense::click());
-        background.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                enabled,
-                if transport.playing {
-                    "Pause video"
-                } else {
-                    "Play video"
-                },
-            )
+        let background = (!bar).then(|| {
+            let response = overlay.interact(rect, id.with("background"), egui::Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    enabled,
+                    if transport.playing {
+                        "Pause video"
+                    } else {
+                        "Play video"
+                    },
+                )
+            });
+            response
         });
         let (now, hovered, moved, pointer_down) = overlay.input(|input| {
             (
@@ -151,14 +185,17 @@ impl Overlay {
             self.last_interaction = Some(now);
         }
         self.hovered = hovered;
-        let visible = !transport.playing
+        let visible = bar
+            || !transport.playing
             || status.loading
             || status.error.is_some()
             || focused
             || now - self.last_interaction.unwrap_or(now) < IDLE_SECONDS;
         let mut result = Result::default();
         if visible {
-            paint_scrim(overlay.painter(), geometry.scrim);
+            if !bar {
+                paint_scrim(overlay.painter(), geometry.scrim);
+            }
             if icon_button(
                 &mut overlay,
                 geometry.play,
@@ -256,7 +293,7 @@ impl Overlay {
             }
         }
 
-        if status.loading {
+        if status.loading && !bar {
             overlay.painter().text(
                 rect.center() - Vec2::new(0., geometry.scrim.height() * 0.25),
                 egui::Align2::CENTER_CENTER,
@@ -266,7 +303,7 @@ impl Overlay {
             );
         }
         let mut error_rect = Rect::NOTHING;
-        if let Some(error) = status.error {
+        if let Some(error) = status.error.filter(|_| !bar) {
             error_rect = rect.shrink(8.);
             let text = overlay.painter().layout(
                 format!("Preview unavailable\n{error}"),
@@ -318,23 +355,25 @@ impl Overlay {
                 .on_hover_text(format!("{error}\n\nReload this video preview"))
                 .clicked();
         }
-        if enabled
-            && background.clicked()
-            && background.interact_pointer_pos().is_none_or(|pos| {
-                !(visible && geometry.scrim.contains(pos) || error_rect.contains(pos))
-            })
-        {
-            result.actions.toggle(transport);
+        if let Some(background) = background {
+            if enabled
+                && background.clicked()
+                && background.interact_pointer_pos().is_none_or(|pos| {
+                    !(visible && geometry.scrim.contains(pos) || error_rect.contains(pos))
+                })
+            {
+                result.actions.toggle(transport);
+            }
+            if background.has_focus() {
+                overlay.painter().rect_stroke(
+                    rect.shrink(1.),
+                    5.,
+                    Stroke::new(1.5_f32, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
-        if background.has_focus() {
-            overlay.painter().rect_stroke(
-                rect.shrink(1.),
-                5.,
-                Stroke::new(1.5_f32, ACCENT),
-                egui::StrokeKind::Inside,
-            );
-        }
-        if transport.playing && visible && !focused {
+        if !bar && transport.playing && visible && !focused {
             overlay
                 .ctx()
                 .request_repaint_after(Duration::from_millis(100));

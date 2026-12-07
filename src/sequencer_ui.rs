@@ -724,10 +724,10 @@ impl App {
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let bounds = Vec2::new(
-                    ui.available_width(),
-                    (ui.ctx().screen_rect().height() * 0.42).clamp(100., 410.),
-                );
+                ui.visuals_mut().image_loading_spinners = false;
+                let max_height = (ui.ctx().screen_rect().height() * 0.42).clamp(100., 410.);
+                let width = ui.available_width().min(max_height * 16. / 9.);
+                let bounds = Vec2::new(width, width * 9. / 16.);
                 if let Some(path) = self.sequence_editor.movie.clone() {
                     if ui.small_button("Back to live cut").clicked() {
                         self.sequence_editor.movie = None;
@@ -735,7 +735,7 @@ impl App {
                         self.sequence_seek = true;
                         return;
                     }
-                    ui.vertical_centered(|ui| self.preview.show(ui, &path, bounds));
+                    ui.vertical_centered(|ui| self.preview.show_sequence_movie(ui, &path, bounds));
                     return;
                 }
                 if let Some((clip, offset)) = cut.at(self.playhead) {
@@ -748,7 +748,7 @@ impl App {
                     let locator = locators.iter().zip(&cut.clips).find(|(_, c)| c.shot_id == clip.shot_id)
                         .and_then(|(cue, _)| cue.as_ref());
                     let cue_frame = (offset.max(0.) * FPS).floor() as u64;
-                    // Keep the overlay's child ancestry identical across video, still and empty clips.
+                    // Keep the seek widget's identity across video, still and empty clips.
                     ui.vertical_centered(|ui| {
                         if let Some(asset) = &clip.video {
                             let seek = std::mem::take(&mut self.sequence_seek);
@@ -795,28 +795,31 @@ impl App {
                             }
                         } else {
                             self.preview.pause();
-                            let width = bounds.x.min(bounds.y * 16. / 9.);
-                            let size = Vec2::new(width, width * 9. / 16.);
+                            let (frame, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
+                            ui.painter().rect_filled(frame, 4., Color32::BLACK);
                             let rect = if let Some(asset) = &clip.anchor {
-                                Self::preview_rect(ui, asset, size)
+                                let still = egui::Image::from_uri(format!("file://{}", asset.path))
+                                    .fit_to_exact_size(bounds);
+                                let size = still.load_and_calc_size(ui, bounds).unwrap_or(bounds);
+                                let fitted = Rect::from_center_size(frame.center(), size);
+                                still.paint_at(ui, fitted);
+                                fitted
                             } else {
-                                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                                ui.painter().rect_filled(rect, 6., Color32::BLACK);
                                 if !clip.black_gap {
                                     ui.painter().text(
-                                        rect.center(),
+                                        frame.center(),
                                         egui::Align2::CENTER_CENTER,
                                         "No media for this shot",
                                         egui::FontId::proportional(14.),
                                         Color32::LIGHT_GRAY,
                                     );
                                 }
-                                rect
+                                frame
                             };
                             if let Some(cue) = locator {
                                 scene_locator::paint(ui, rect, cue, cue_frame);
                             }
-                            actions = self.preview.show_transport_overlay(ui, rect, transport);
+                            actions = self.preview.show_timeline_bar(ui, bounds.x, transport);
                             if self.play {
                                 self.playhead = (self.playhead + dt.min(0.25)).min(clip.end());
                             }
@@ -2005,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn held_overlay_seek_crosses_empty_and_still_clips_without_changing_the_edit_target() {
+    fn held_seek_below_picture_crosses_empty_and_still_clips_without_changing_the_edit_target() {
         let (_directory, mut app) = app_fixture();
         for shot in &mut app.pm().shots {
             shot.video_asset = None;
@@ -2048,7 +2051,7 @@ mod tests {
         let seek = |fraction| {
             Pos2::new(
                 rect.left() + 12. + (rect.width() - 24.) * fraction,
-                rect.bottom() - 48.,
+                rect.bottom() + 15.,
             )
         };
         let first = seek(0.4);
