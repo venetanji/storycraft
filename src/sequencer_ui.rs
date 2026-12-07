@@ -695,10 +695,10 @@ impl App {
                 changed |= ui.checkbox(&mut enabled, "Scene locator").changed();
                 if enabled {
                     ui.label("Place");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut locator.place)
+                    changed |= ui.add(interface::line_edit(&mut locator.place)
                         .desired_width(150.).char_limit(42).hint_text("Stockholm")).changed();
                     ui.label("Date");
-                    changed |= ui.add(egui::TextEdit::singleline(&mut locator.date)
+                    changed |= ui.add(interface::line_edit(&mut locator.date)
                         .desired_width(120.).char_limit(32).hint_text("Winter 1393–94")).changed();
                 }
             });

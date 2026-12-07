@@ -1007,9 +1007,8 @@ impl App {
         } else {
             (false, false, false, false)
         };
-        let mut out = egui::TextEdit::multiline(text)
+        let mut out = interface::text_area(text)
             .id(editor)
-            .margin(interface::PROMPT_INSET)
             .min_size(Vec2::new(0., 104.))
             .desired_rows(3)
             .desired_width(f32::INFINITY)

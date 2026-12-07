@@ -1385,7 +1385,7 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        use interface::{form_input, input_label, settings_section, INPUT_INSET};
+        use interface::{form_input, input_label, settings_section};
         settings_section(ui, "Project", "Name and project exchange", |ui| {
             let label = input_label(ui, "Project name");
             ui.add(form_input(&mut self.pm().name))
@@ -1393,8 +1393,7 @@ impl App {
             ui.add_space(5.);
             let label = input_label(ui, "Production notes");
             ui.add(
-                egui::TextEdit::multiline(&mut self.pm().notes)
-                    .margin(INPUT_INSET)
+                interface::text_area(&mut self.pm().notes)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             )

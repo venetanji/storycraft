@@ -580,11 +580,17 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> eg
 }
 
 pub(super) const INPUT_INSET: egui::Margin = egui::Margin::symmetric(12, 9);
-pub(super) const PROMPT_INSET: egui::Margin = egui::Margin::symmetric(13, 12);
+
+pub(super) fn line_edit(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(INPUT_INSET)
+}
+
+pub(super) fn text_area(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::multiline(text).margin(INPUT_INSET)
+}
 
 pub(super) fn form_input<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
-    egui::TextEdit::singleline(text)
-        .margin(INPUT_INSET)
+    line_edit(text)
         .min_size(Vec2::new(0., 42.))
         .vertical_align(egui::Align::Center)
         .desired_width(f32::INFINITY)
@@ -1070,9 +1076,8 @@ impl App {
                             ui.add_space(4.);
                             self.collection_picker(ui);
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.ui.shot_search)
+                                line_edit(&mut self.ui.shot_search)
                                     .desired_width(f32::INFINITY)
-                                    .margin(egui::Margin::symmetric(10, 6))
                                     .min_size(Vec2::new(0., 32.))
                                     .hint_text("Find a scene or shot…"),
                             );
@@ -1314,8 +1319,7 @@ impl App {
         if self.kind == Kind::Audio {
             field_label(ui, "Lyrics");
             ui.add(
-                egui::TextEdit::multiline(&mut self.lyrics)
-                    .margin(egui::Margin::symmetric(12, 8))
+                text_area(&mut self.lyrics)
                     .desired_width(f32::INFINITY)
                     .desired_rows(4)
                     .hint_text("Lyrics for this music generation..."),
@@ -1382,8 +1386,7 @@ impl App {
         } else {
             field_label(ui, "Output size");
             ui.add(
-                egui::TextEdit::singleline(&mut self.size)
-                    .margin(egui::Margin::symmetric(12, 8))
+                line_edit(&mut self.size)
                     .desired_width(f32::INFINITY)
                     .hint_text("1280x720"),
             );
@@ -1415,11 +1418,7 @@ impl App {
         if self.w.backend == Backend::Easel {
             ui.collapsing("Advanced", |ui| {
                 ui.label(RichText::new("Easel model ID").size(12.).color(MUTED));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.model)
-                        .margin(egui::Margin::symmetric(12, 8))
-                        .desired_width(f32::INFINITY),
-                );
+                ui.add(line_edit(&mut self.model).desired_width(f32::INFINITY));
                 ui.label(
                     RichText::new("Model availability is supplied by your Easel connection.")
                         .size(12.)
@@ -1534,9 +1533,9 @@ impl App {
                             return;
                         }
                         field_label(ui, "Name");
-                        ui.add(egui::TextEdit::singleline(&mut self.pm().nodes[index].title).margin(egui::Margin::symmetric(12, 8)).desired_width(f32::INFINITY));
+                        ui.add(line_edit(&mut self.pm().nodes[index].title).desired_width(f32::INFINITY));
                         field_label(ui, "Prompt / annotation");
-                        ui.add(egui::TextEdit::multiline(&mut self.pm().nodes[index].prompt).margin(egui::Margin::symmetric(12, 8)).desired_width(f32::INFINITY).desired_rows(6));
+                        ui.add(text_area(&mut self.pm().nodes[index].prompt).desired_width(f32::INFINITY).desired_rows(6));
                         ui.add_space(12.);
                         if ui.button("Copy prompt to generator").clicked() {
                             let node = self.p().nodes[index].clone();
@@ -2119,7 +2118,7 @@ impl App {
         ui.separator();
         ui.collapsing("Shot & scene details", |ui| {
             field_label(ui, "Shot name");
-            ui.text_edit_singleline(&mut self.pm().shots[index].title);
+            ui.add(line_edit(&mut self.pm().shots[index].title));
             let scenes = self.p().scenes.clone();
             egui::ComboBox::from_id_salt("shot_scene")
                 .selected_text(self.p().scene_title(&shot.scene))
@@ -2477,8 +2476,7 @@ impl App {
         ui.add_space(10.);
         if !available.is_empty() {
             ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .margin(egui::Margin::symmetric(12, 8))
+                line_edit(&mut self.search)
                     .desired_width(ui.available_width().min(360.))
                     .hint_text("Search assets"),
             );
@@ -2637,7 +2635,7 @@ impl App {
             }
         });
         ui.add(
-            egui::TextEdit::singleline(&mut self.search)
+            line_edit(&mut self.search)
                 .desired_width(f32::INFINITY)
                 .hint_text("Find a prompt or source..."),
         );
@@ -3264,7 +3262,7 @@ impl App {
             if let Some(key) = self.selected_scene.clone() {
                 if let Some(index) = self.p().scenes.iter().position(|s| s.id == key) {
                     ui.label("Scene name");
-                    ui.text_edit_singleline(&mut self.pm().scenes[index].title);
+                    ui.add(line_edit(&mut self.pm().scenes[index].title));
                 }
             }
             return;
@@ -3483,6 +3481,52 @@ mod production_tests {
             assert!(!app.inspector_visible(581.));
             assert_eq!(app.ui.story.graph, graph);
             assert_eq!(saved, serde_json::to_value(app.p()).unwrap());
+        }
+    }
+
+    #[test]
+    fn text_fields_and_areas_have_matching_insets_in_narrow_and_wide_panels() {
+        for width in [236., 680.] {
+            let ctx = egui::Context::default();
+            install_style(&ctx);
+            for multiline in [false, true] {
+                let mut text = String::from("Klaus");
+                let fill = Color32::from_rgb(25, 48, 67);
+                let mut content = Rect::NOTHING;
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 300.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let editor = if multiline {
+                                text_area(&mut text)
+                            } else {
+                                line_edit(&mut text)
+                            };
+                            let output = editor
+                                .background_color(fill)
+                                .desired_width(f32::INFINITY)
+                                .show(ui);
+                            content = output.response.rect;
+                            assert!((content.min - output.galley_pos).length() < 1.);
+                        });
+                    },
+                );
+                let border = frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                let expected = border - INPUT_INSET;
+                assert!((content.min - expected.min).length() < 1.);
+                assert!((content.max - expected.max).length() < 1.);
+                assert!(border.right() <= width);
+            }
         }
     }
 

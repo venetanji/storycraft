@@ -189,9 +189,9 @@ impl App {
                             .filter(|(pr, sc, _)| pr == p && sc == s);
                         if let Some((_, _, edit)) = &mut self.ui.story.edit {
                             ui.label("Scene title");
-                            ui.text_edit_singleline(&mut edit.title);
+                            ui.add(interface::line_edit(&mut edit.title));
                             ui.label("Scene notes");
-                            ui.text_edit_multiline(&mut edit.description);
+                            ui.add(interface::text_area(&mut edit.description));
                             for (id, prompt) in &mut edit.shots {
                                 if let Some(shot) = self.w.projects[self.w.active]
                                     .shots
@@ -199,7 +199,7 @@ impl App {
                                     .find(|s| &s.id == id)
                                 {
                                     ui.collapsing(&shot.title, |ui| {
-                                        ui.text_edit_multiline(prompt);
+                                        ui.add(interface::text_area(prompt));
                                     });
                                 }
                             }
@@ -378,15 +378,15 @@ impl App {
                     }
                 });
             ui.add(
-                egui::TextEdit::singleline(&mut e.relation).hint_text("Relationship, e.g. mentors"),
+                interface::line_edit(&mut e.relation).hint_text("Relationship, e.g. mentors"),
             );
             ui.add(
-                egui::TextEdit::multiline(&mut e.note)
+                interface::text_area(&mut e.note)
                     .desired_rows(2)
                     .hint_text("Claim or story note"),
             );
             ui.add(
-                egui::TextEdit::singleline(&mut e.source).hint_text("Source / citation (optional)"),
+                interface::line_edit(&mut e.source).hint_text("Source / citation (optional)"),
             );
             if ui
                 .add_enabled(

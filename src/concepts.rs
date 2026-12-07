@@ -145,7 +145,7 @@ impl App {
         let mut prompt = node.prompt.clone();
         field(ui, "Name");
         let mut changed = ui
-            .add(egui::TextEdit::singleline(&mut title).desired_width(f32::INFINITY))
+            .add(interface::line_edit(&mut title).desired_width(f32::INFINITY))
             .changed();
         let mut task = node.generator_task.unwrap_or(GeneratorTask::Image);
         if role == DesignRole::Generator {
@@ -203,7 +203,7 @@ impl App {
             );
             field(ui, "Additional instructions (optional)");
             ui.add(
-                egui::TextEdit::multiline(&mut sheet_options.instruction)
+                interface::text_area(&mut sheet_options.instruction)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .hint_text("Preserve the selected identity, outfit and materials"),
@@ -244,7 +244,7 @@ impl App {
             } else {
                 changed |= ui
                     .add(
-                        egui::TextEdit::multiline(&mut prompt)
+                        interface::text_area(&mut prompt)
                             .desired_rows(6)
                             .desired_width(f32::INFINITY)
                             .hint_text(if role == DesignRole::Generator {
@@ -520,7 +520,7 @@ impl App {
         let mut description = node.prompt.clone();
         field(ui, "Name");
         let mut changed = ui
-            .add(egui::TextEdit::singleline(&mut title).desired_width(f32::INFINITY))
+            .add(interface::line_edit(&mut title).desired_width(f32::INFINITY))
             .changed();
         field(ui, "Category");
         egui::ComboBox::from_id_salt("concept_category")
@@ -536,7 +536,7 @@ impl App {
         field(ui, "Reference name");
         changed |= ui
             .add(
-                egui::TextEdit::singleline(&mut handle)
+                interface::line_edit(&mut handle)
                     .hint_text("klaus-front")
                     .desired_width(f32::INFINITY),
             )
@@ -549,7 +549,7 @@ impl App {
         field(ui, "Description");
         changed |= ui
             .add(
-                egui::TextEdit::multiline(&mut description)
+                interface::text_area(&mut description)
                     .desired_rows(5)
                     .hint_text("Appearance, costume, materials or visual direction")
                     .desired_width(f32::INFINITY),

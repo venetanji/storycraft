@@ -216,9 +216,8 @@ fn highlighted_prompt_editor(
         let job = prompt_layout(project, text, font, color, wrap_width);
         ui.fonts(|fonts| fonts.layout_job(job))
     };
-    egui::TextEdit::multiline(text)
+    interface::text_area(text)
         .id(editor_id)
-        .margin(crate::interface::PROMPT_INSET)
         .min_size(Vec2::new(0., 155.))
         .desired_width(f32::INFINITY)
         .desired_rows(7)

@@ -96,7 +96,16 @@ struct Card {
     pos: Pos2,
     note: bool,
 }
-const CARD: Vec2 = Vec2::new(244., 168.);
+impl Card {
+    fn size(&self) -> Vec2 {
+        if self.image.is_some() {
+            // A 282-point media well, with a gutter in the production graph's 300-point columns.
+            Vec2::new(294., 210.)
+        } else {
+            Vec2::new(244., 168.)
+        }
+    }
+}
 impl App {
     fn story_canvas_sync_controls(&mut self, ui: &mut egui::Ui) {
         let project_id = self.p().id.clone();
@@ -209,7 +218,7 @@ impl App {
         }
         ui.collapsing("Project notes", |ui| {
             ui.add(
-                egui::TextEdit::multiline(&mut self.pm().notes)
+                interface::text_area(&mut self.pm().notes)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY),
             );
@@ -229,7 +238,7 @@ impl App {
         let view = &mut self.ui.story.canvas;
         if fit && !cards.is_empty() {
             let bounds = cards.iter().fold(Rect::NOTHING, |r, c| {
-                r.union(Rect::from_min_size(c.pos, CARD))
+                r.union(Rect::from_min_size(c.pos, c.size()))
             });
             view.zoom = ((rect.width() - 24.) / bounds.width())
                 .min((height - 24.) / bounds.height())
@@ -238,8 +247,11 @@ impl App {
         }
         if view.recenter {
             if let Some(c) = cards.iter().find(|c| c.id == self.ui.story.focus) {
-                view.zoom = 0.85;
-                view.pan = rect.size() * 0.5 - (c.pos.to_vec2() + CARD * 0.5) * view.zoom;
+                let available = (rect.size() - Vec2::splat(10.)).max(Vec2::splat(1.));
+                view.zoom = (available.x / c.size().x)
+                    .min(available.y / c.size().y)
+                    .clamp(0.035, 1.15);
+                view.pan = rect.size() * 0.5 - (c.pos.to_vec2() + c.size() * 0.5) * view.zoom;
             }
             view.recenter = false;
         }
@@ -281,7 +293,7 @@ impl App {
             .map(|c| {
                 (
                     c.id.as_str(),
-                    origin + (c.pos.to_vec2() + CARD * 0.5) * zoom,
+                    origin + (c.pos.to_vec2() + c.size() * 0.5) * zoom,
                 )
             })
             .collect();
@@ -299,7 +311,7 @@ impl App {
             }
         }
         for c in &cards {
-            let card = Rect::from_min_size(origin + c.pos.to_vec2() * zoom, CARD * zoom);
+            let card = Rect::from_min_size(origin + c.pos.to_vec2() * zoom, c.size() * zoom);
             if !rect.intersects(card) {
                 continue;
             }
@@ -340,9 +352,9 @@ impl App {
             if let Some(path) = &c.image {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card));
                 child.set_clip_rect(rect.intersect(card));
-                let frame = Rect::from_min_size(
-                    card.min + Vec2::new(8., 60.) * zoom,
-                    Vec2::new(CARD.x - 16., CARD.y - 68.) * zoom,
+                let frame = Rect::from_min_max(
+                    card.min + Vec2::new(6., 32.) * zoom,
+                    card.max - Vec2::splat(6. * zoom),
                 );
                 interface::paint_reference(&child, path, frame);
             }
@@ -359,12 +371,15 @@ impl App {
                 (12., &c.title, 16., Color32::WHITE),
                 (44., &c.detail, 13., interface::MUTED),
             ] {
+                if c.image.is_some() && y > 12. {
+                    continue;
+                }
                 if c.note && y > 12. {
                     let layout = text.layout(
                         label.clone(),
                         egui::FontId::proportional(size * zoom),
                         color,
-                        (CARD.x - 20.) * zoom,
+                        (c.size().x - 20.) * zoom,
                     );
                     text.galley(card.min + Vec2::new(10., y) * zoom, layout, color);
                     continue;
@@ -385,6 +400,7 @@ impl App {
                     color,
                 );
             }
+            r.clone().on_hover_text(&c.title);
             if r.clicked() {
                 if c.note {
                     self.ui.story.canvas.note = Some(c.id.clone());
@@ -435,9 +451,9 @@ impl App {
                 .show(ui.ctx(), |ui| {
                     let choices: Vec<_> = cards.iter().filter(|c| !c.note).collect();
                     let note = &mut self.pm().story_canvas.notes[i];
-                    ui.text_edit_singleline(&mut note.title);
+                    ui.add(interface::line_edit(&mut note.title));
                     ui.add(
-                        egui::TextEdit::multiline(&mut note.text)
+                        interface::text_area(&mut note.text)
                             .hint_text("Note")
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),

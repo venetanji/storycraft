@@ -200,7 +200,7 @@ impl App {
                 ui.menu_button("Categories", |ui| {
                     ui.label("New category");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.design.category_name)
+                        interface::line_edit(&mut self.design.category_name)
                             .hint_text("Category name"),
                     );
                     egui::ComboBox::from_id_salt("new_category_role")
@@ -248,7 +248,7 @@ impl App {
                         d.get_temp::<String>(rename_id)
                             .unwrap_or_else(|| category.name.clone())
                     });
-                    ui.text_edit_singleline(&mut name);
+                    ui.add(interface::line_edit(&mut name));
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(rename_id, name.clone()));
                     if ui
@@ -274,7 +274,7 @@ impl App {
         }
         ui.add_space(10.);
         ui.add(
-            egui::TextEdit::singleline(&mut self.design.search)
+            interface::line_edit(&mut self.design.search)
                 .hint_text("Search concepts")
                 .desired_width(ui.available_width().min(360.)),
         );
