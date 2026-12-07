@@ -5,6 +5,7 @@ use agent_responses::{Profile, Turn as ResponsesTurn};
 use codex_chat::{bfl_agent, Action, Handle, Outcome, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 type Pin = (String, String);
 
@@ -450,7 +451,9 @@ impl Chat {
                 if !self.persist_settings(store, self.mode, &profile) {
                     return;
                 }
-                if profile.endpoint != self.responses.endpoint {
+                if profile.endpoint != self.responses.endpoint
+                    || profile.key_env != self.responses.key_env
+                {
                     self.response_key.clear();
                 }
                 self.response_settings = profile.clone();
@@ -473,18 +476,25 @@ impl Chat {
                 if self.response_settings != self.responses {
                     return Some("Save the endpoint and model in Agent settings.");
                 }
-                self.responses
-                    .accepts_key(&self.response_key)
-                    .err()
-                    .map(|error| {
-                        if self.response_key.trim().is_empty() {
-                            "Enter your API key in Agent settings. Keys are cleared when Storycraft quits."
+                match self.response_credential() {
+                    Ok(key) => self.responses.accepts_key(&key).err().map(|error| {
+                        if key.trim().is_empty() {
+                            "Set an API key or an environment variable in Agent settings."
                         } else {
                             error
                         }
-                    })
+                    }),
+                    Err(error) => Some(error),
+                }
             }
             Mode::External => Some("Choose an in-app agent to send from Storycraft."),
+        }
+    }
+    fn response_credential(&self) -> Result<Cow<'_, str>, &'static str> {
+        if self.responses.key_env.is_empty() {
+            Ok(Cow::Borrowed(&self.response_key))
+        } else {
+            self.responses.environment_key().map(Cow::Owned)
         }
     }
     fn configuration_ready(&self) -> bool {
@@ -522,7 +532,10 @@ impl Chat {
                 }
             }
             Mode::Responses => {
-                match ResponsesTurn::start(runtime, &self.responses, &self.response_key, input) {
+                let turn = self.response_credential().and_then(|key| {
+                    ResponsesTurn::start(runtime, &self.responses, &key, input)
+                });
+                match turn {
                     Ok(turn) => {
                         self.response_turn = Some(turn);
                         self.active = Some(a);
@@ -884,11 +897,16 @@ impl App {
         ui.add_space(7.);
         ui.add_enabled_ui(self.chat.active.is_none(), |ui| {
             let label = input_label(ui, "Responses endpoint");
-            ui.add(
-                form_input(&mut self.chat.response_settings.endpoint)
-                    .hint_text("https://api.openai.com/v1/responses"),
-            )
-            .labelled_by(label.id);
+            if ui
+                .add(
+                    form_input(&mut self.chat.response_settings.endpoint)
+                        .hint_text("https://api.openai.com/v1/responses"),
+                )
+                .labelled_by(label.id)
+                .changed()
+            {
+                self.chat.response_settings.key_env.clear();
+            }
             ui.add_space(5.);
             let label = input_label(ui, "Model ID");
             ui.add(
@@ -897,13 +915,34 @@ impl App {
             )
             .labelled_by(label.id);
             ui.add_space(5.);
+            let label = input_label(ui, "API key environment variable");
+            ui.add(
+                form_input(&mut self.chat.response_settings.key_env)
+                    .hint_text("LITELLM_API_KEY"),
+            )
+            .labelled_by(label.id);
+            ui.small("Enter the variable name, or leave it blank to use a session key.");
+            ui.add_space(5.);
             if ui.button("Save connection settings").clicked() {
                 self.chat.save_response_settings(&self.store);
             }
             ui.add_space(10.);
-            let label = input_label(ui, "API key · optional for local endpoints");
             let saved = self.chat.response_settings == self.chat.responses
                 && self.chat.responses.verified().is_ok();
+            if !self.chat.response_settings.key_env.trim().is_empty() {
+                if saved {
+                    match self.chat.responses.environment_key() {
+                        Ok(_) => {
+                            ui.small(format!("Using {}.", self.chat.responses.key_env));
+                        }
+                        Err(error) => {
+                            ui.small(error);
+                        }
+                    }
+                }
+                return;
+            }
+            let label = input_label(ui, "Session API key · optional for local endpoints");
             ui.add_enabled(
                 saved,
                 form_input(&mut self.chat.response_key)
@@ -1492,6 +1531,7 @@ mod tests {
         let profile = Profile {
             endpoint: "https://proxy.example/v1/responses".into(),
             model: "proxy-model".into(),
+            ..Default::default()
         };
         let mut chat = Chat {
             mode: Mode::Responses,
@@ -1501,7 +1541,7 @@ mod tests {
         };
         assert_eq!(
             chat.configuration_problem(),
-            Some("Enter your API key in Agent settings. Keys are cleared when Storycraft quits.")
+            Some("Set an API key or an environment variable in Agent settings.")
         );
         chat.response_key = "Bearer test-key".into();
         assert!(chat
@@ -1517,6 +1557,27 @@ mod tests {
         );
     }
     #[test]
+    fn responses_persists_the_variable_name_and_reports_a_missing_environment_value() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store::Store::open(&temp.path().join("prefs.sqlite")).unwrap();
+        let mut chat = Chat::default();
+        chat.set_mode(&store, Mode::Responses);
+        chat.response_settings.model = "test-model".into();
+        chat.response_settings.key_env = "STORYCRAFT_TEST_MISSING_RESPONSES_KEY".into();
+        chat.response_key = "unused-session-secret".into();
+        chat.save_response_settings(&store);
+        let saved = store.chat_mode().unwrap().unwrap();
+        assert!(saved.contains("STORYCRAFT_TEST_MISSING_RESPONSES_KEY"));
+        assert!(!saved.contains("unused-session-secret"));
+        let reloaded = Chat::load(&store);
+        assert!(reloaded.response_key.is_empty());
+        assert_eq!(
+            reloaded.configuration_problem(),
+            Some("The saved API key variable is missing from Storycraft's environment.")
+        );
+    }
+
+    #[test]
     fn responses_endpoint_and_model_persist_but_not_key_and_history_never_changes_provider() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("prefs.sqlite");
@@ -1527,6 +1588,7 @@ mod tests {
         c.response_settings = Profile {
             endpoint: "https://models.example/v1/responses".into(),
             model: "example-model".into(),
+            ..Default::default()
         };
         assert!(
             !c.configuration_ready(),
