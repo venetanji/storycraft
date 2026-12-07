@@ -38,7 +38,7 @@ impl Default for DesignState {
 
 impl App {
     pub(super) fn design_library(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        interface::graph_header(ui, self.is_graph_workspace(), |ui| {
             ui.heading("Concepts");
             ui.add_space(8.);
             if interface::list_graph_switch(ui, &mut self.ui.story.graph) && self.ui.story.graph {

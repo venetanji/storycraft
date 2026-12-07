@@ -26,6 +26,27 @@ async function readOptional(file) {
   catch(error){if(error.code!=='ENOENT') throw error;}
 }
 
+export async function savedOriginal(dir, assetId) {
+  const saved = await readOptional(join(dir,'original.json'));
+  if (saved?.assetId !== assetId || !/^output\.[a-z0-9]+$/.test(saved.file)) return null;
+  const info = await stat(join(dir,saved.file)).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  return info?.isFile() && info.size > 0 && info.size === saved.bytes ? saved : null;
+}
+
+export function mediaDiagnostic(error, mode) {
+  if (/^Studio (sign-in|did not return a sign-in|returned an unexpected authorization)/.test(error.message)) return error.message;
+  if (/insufficient scope|forbidden|unauthori[sz]ed/i.test(error.message)) {
+    return mode === 'original'
+      ? 'Studio MCP lacks permission to download originals. Download this asset in Studio or reconnect with download access.'
+      : 'Studio MCP lacks permission to preview this asset.';
+  }
+  return /^(Studio (returned|downloads|has no)|Downloaded file|Cached file)/.test(error.message)
+    ? error.message : 'Could not retrieve or confirm the media with the connected Studio account.';
+}
+
 export async function savePreview(call,assetId,dir) {
   const raw=await call('get_asset',{assetId,preview:true},{raw:true});
   const record=raw.structuredContent ?? JSON.parse(raw.content.find(c=>c.type==='text')?.text ?? '{}');
@@ -44,6 +65,8 @@ export async function savePreview(call,assetId,dir) {
 // The receipt survives a failed acknowledgement. Reuse its download ID for
 // the same save and confirm the file already on disk without downloading again.
 export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
+  const saved = await savedOriginal(dir, assetId);
+  if (saved) return saved;
   const idPath=join(dir,'download-id');
   try {await writeFile(idPath,randomUUID(),{mode:0o600,flag:'wx'});}
   catch(error){if(error.code!=='EEXIST')throw error;}
@@ -86,20 +109,17 @@ export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
 }
 
 if(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url) {
+  const [mode,server,assetId,dir]=process.argv.slice(2);
   try{
-    const [mode,server,assetId,dir]=process.argv.slice(2);
-    if(!uuid.test(assetId) || !dir || !['original','preview'].includes(mode))throw Error('Invalid media request.');
+    if(!uuid.test(assetId) || !dir || !['original','preview','reconnect'].includes(mode))throw Error('Invalid media request.');
     await mkdir(dir,{recursive:true,mode:0o700});
-    const original=mode==='original';
+    const original=mode!=='preview';
     await withStudioCanvas(server,call=>(original?saveOriginal:savePreview)(call,assetId,dir),
-      {tools:original?['get_asset','confirm_download']:['get_asset']});
+      {tools:original?['get_asset','confirm_download']:['get_asset'],
+       authorize:mode==='reconnect' ? url=>process.stdout.write(url+'\n') : undefined});
   }catch(error){
     // Never put transport details, signed links or receipts in the native UI.
-    const message=/scope|forbidden|unauthori[sz]ed/i.test(error.message)
-      ? 'The connected Studio account lacks permission for this media request.'
-      : /^(Studio (returned|downloads|has no)|Downloaded file|Cached file)/.test(error.message)
-        ? error.message : 'Could not retrieve or confirm the media with the connected Studio account.';
-    console.error(message);
+    console.error(mediaDiagnostic(error, mode==='preview'?'preview':'original'));
     process.exitCode=1;
   }
 }

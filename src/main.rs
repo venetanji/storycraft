@@ -1667,6 +1667,13 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll_studio_nodes(ctx);
+        if let Some(asset) = self.ui.canvas_media.poll(ctx) {
+            self.ui.boards.invalidate_media(&asset);
+            self.notice = self.ui.canvas_media.error(&asset).unwrap_or("Studio media is available on this device.").into();
+            if let Some((project, preparation)) = self.ui.canvas_media.take_shot_recovery(&asset) {
+                self.start_studio_worker(&project, &preparation, false);
+            }
+        }
         let animation_time = if self.ui.reduce_motion { 0. } else { 0.15 };
         if ctx.style().animation_time != animation_time {
             ctx.style_mut(|style| style.animation_time = animation_time);
@@ -1705,11 +1712,12 @@ impl eframe::App for App {
             self.inspector(ctx);
         }
         if !self.ui.settings_open {
+            let margin = if self.is_graph_workspace() { 0 } else { 20 };
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
                         .fill(interface::BACKGROUND)
-                        .inner_margin(egui::Margin::same(20)),
+                        .inner_margin(egui::Margin::same(margin)),
                 )
                 .show(ctx, |ui| {
                     if self.ui.settings_open {

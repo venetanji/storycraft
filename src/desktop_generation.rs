@@ -104,6 +104,39 @@ impl App {
         if !mcp.desktop && mcp.call.is_none() && mcp.receipt.is_none() {
             return;
         }
+        if let Some(asset) = mcp
+            .receipt
+            .as_ref()
+            .filter(|r| r.state == "completed")
+            .and_then(|r| r.output_ids.first())
+        {
+            if job
+                .download_error
+                .starts_with("Studio permission is missing")
+            {
+                let busy = self.ui.canvas_media.busy();
+                if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(if self.ui.canvas_media.downloading(asset) {
+                            "Waiting for Studio sign-in…"
+                        } else {
+                            "Reconnect Studio and import"
+                        }),
+                    )
+                    .clicked()
+                    && self.ui.canvas_media.reconnect_for_shot(
+                        ui.ctx(),
+                        &self.root,
+                        asset,
+                        project,
+                        &job.submission_id,
+                    )
+                {
+                    self.notice = "Authorize Studio download access in your browser.".into();
+                }
+            }
+        }
         let initial = mcp.desktop && mcp.receipt.is_none() && job.status == "awaiting_agent";
         if self.busy.contains(&format!("studio:{}", job.submission_id)) {
             ui.weak("Working with Studio…");
