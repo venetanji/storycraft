@@ -8,6 +8,8 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ReferenceInput {
+    #[serde(default, skip_serializing_if = "is_image")]
+    pub kind: Kind,
     pub asset_id: String,
     pub concept_id: Option<String>,
     pub role: String,
@@ -20,6 +22,12 @@ pub struct ReferenceInput {
     #[serde(default)]
     pub ai_generated: bool,
 }
+fn is_image(kind: &Kind) -> bool {
+    *kind == Kind::Image
+}
+#[cfg(test)]
+#[path = "inputs_typed_tests.rs"]
+mod typed_tests;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TimedKeyframe {
     pub seconds: f64,
@@ -68,10 +76,15 @@ pub(crate) fn reference(
     name: String,
     role: &str,
 ) -> Result<ReferenceInput, String> {
-    if asset.kind != Kind::Image || !Path::new(&asset.path).is_file() {
+    if asset.kind == Kind::Text || !Path::new(&asset.path).is_file() {
         return Err(format!(
-            "{} needs a downloaded image. Generate or import the image before review.",
-            node.map_or(asset.name.as_str(), |n| n.title.as_str())
+            "{} needs a downloaded {}. Generate or import it before review.",
+            node.map_or(asset.name.as_str(), |n| n.title.as_str()),
+            if asset.kind == Kind::Image {
+                "image"
+            } else {
+                "media reference"
+            }
         ));
     }
     let binding = node.and_then(|node| {
@@ -81,6 +94,7 @@ pub(crate) fn reference(
             .find(|binding| binding.status == "mcp_bound" && binding.variant_asset_id == asset.id)
     });
     Ok(ReferenceInput {
+        kind: asset.kind.clone(),
         asset_id: asset.id.clone(),
         concept_id: node
             .filter(|n| n.concept_kind.is_some())
@@ -164,6 +178,17 @@ pub fn compile_with_variants(
     } else {
         vec![]
     };
+    let attached: Vec<_> = upstream
+        .iter()
+        .filter(|n| n.concept_kind.is_none() && !n.reference_name.is_empty())
+        .map(|n| n.reference_name.as_str())
+        .collect();
+    let mut unique = HashSet::new();
+    for name in &attached {
+        if !crate::mentions::valid_handle(name) || !unique.insert(*name) {
+            return Err("Attached reference aliases must be unique valid lowercase handles".into());
+        }
+    }
     for node in &upstream {
         if node.concept_kind.is_some() && !concepts.iter().any(|n| n.id == node.id) {
             concepts.push(node);
@@ -175,7 +200,12 @@ pub fn compile_with_variants(
             .filter(|n| n.concept_kind.is_none())
             .map(|n| n.prompt.as_str()),
     ) {
-        for node in crate::mentions::referenced(project, text)? {
+        let mentioned = if attached.is_empty() {
+            crate::mentions::referenced(project, text)?
+        } else {
+            crate::mentions::referenced_with_aliases(project, text, &attached)?
+        };
+        for node in mentioned {
             if !concepts.iter().any(|n| n.id == node.id) {
                 concepts.push(node);
             }
@@ -271,6 +301,9 @@ pub fn compile_with_variants(
         } else {
             project.reference_assets_for_node(&node.id)?
         };
+        if !node.reference_name.is_empty() && assets.len() != 1 {
+            return Err("A named media input must select exactly one reference asset".into());
+        }
         result.graph_inputs.push(GraphInputSnapshot {
             id: node.id.clone(),
             title: node.title.clone(),
@@ -281,24 +314,49 @@ pub fn compile_with_variants(
             directions.push(format!("{}: {}", node.title, node.prompt));
         }
         for asset in assets {
-            let number = result.references.len() + 1;
-            let mut name = format!("graph-image-{number}");
-            while names.contains(&name) {
-                name.push('x');
+            if asset.kind != Kind::Image && (*kind != Kind::Video || model != "flux-3-omni") {
+                return Err("Audio and video references require FLUX 3.1 Omni video".into());
             }
-            names.insert(name.clone());
+            let number = result.references.len() + 1;
+            let explicit = !node.reference_name.is_empty();
+            let name = if explicit {
+                node.reference_name.clone()
+            } else {
+                let mut name = format!("graph-image-{number}");
+                while names.contains(&name) {
+                    name.push('x');
+                }
+                name
+            };
+            if !names.insert(name.clone()) {
+                return Err(format!("The reference handle @{name} is ambiguous"));
+            }
             let target = if *kind == Kind::Image {
                 format!("image {number}")
             } else {
                 format!("@{name}")
             };
-            directions.push(format!(
-                "Use {target} as the visual input for {}.",
-                node.title
-            ));
-            result
-                .references
-                .push(reference(asset, Some(node), name, "Graph image input")?);
+            if !explicit {
+                directions.push(format!(
+                    "Use {target} as the {} input for {}.",
+                    if asset.kind == Kind::Image {
+                        "visual"
+                    } else {
+                        asset.kind.label()
+                    },
+                    node.title
+                ));
+            }
+            result.references.push(reference(
+                asset,
+                Some(node),
+                name,
+                if asset.kind == Kind::Image {
+                    "Graph image input"
+                } else {
+                    "Graph media input"
+                },
+            )?);
         }
     }
     if *kind == Kind::Video {
@@ -476,24 +534,32 @@ pub fn freeze_files(root: &Path, inputs: &mut CompiledInputs) -> Result<(), Stri
             .canonicalize()
             .map_err(|e| format!("{} is missing or unreadable: {e}", reference.name))?;
         if !path.starts_with(&assets) || !path.is_file() {
-            return Err(format!("{} must be a local image inside this workspace's assets directory. Import it again.",reference.name));
+            return Err(format!("{} must be local reference media inside this workspace's assets directory. Import it again.",reference.name));
         }
         let metadata = std::fs::metadata(&path)
             .map_err(|e| format!("Could not inspect {}: {e}", reference.name))?;
         if metadata.len() == 0 || metadata.len() > 32 * 1024 * 1024 {
             return Err(format!(
-                "{} must be a nonempty image no larger than 32 MiB.",
+                "{} must be nonempty reference media no larger than 32 MiB.",
                 reference.name
             ));
         }
-        if !matches!(
-            path.extension()
-                .and_then(|s| s.to_str())
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("png" | "jpg" | "jpeg" | "webp")
-        ) {
-            return Err(format!("{} must be PNG, JPEG or WebP.", reference.name));
+        let extension = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let allowed = match reference.kind {
+            Kind::Image => matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp"),
+            Kind::Video => extension == "mp4",
+            Kind::Audio => matches!(extension.as_str(), "mp3" | "wav" | "flac"),
+            Kind::Text => false,
+        };
+        if !allowed {
+            return Err(format!("{} has an unsupported reference file type; images must be PNG, JPEG or WebP, video MP4, and audio MP3, WAV or FLAC.", reference.name));
+        }
+        if reference.kind != Kind::Image {
+            validate_media_reference(&path, &reference.kind, &extension)?;
         }
         let output = Command::new("sha256sum")
             .arg("--")
@@ -519,6 +585,55 @@ pub fn freeze_files(root: &Path, inputs: &mut CompiledInputs) -> Result<(), Stri
         reference.sha256 = Some(digest.to_ascii_lowercase());
     }
     *inputs = frozen;
+    Ok(())
+}
+
+fn validate_media_reference(path: &Path, kind: &Kind, extension: &str) -> Result<(), String> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-show_entries",
+            "stream=codec_type:format=duration,format_name",
+            "-of",
+            "json",
+            "-i",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Could not probe reference media: {e}"))?;
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Reference media has no readable probe metadata")?;
+    let expected = if *kind == Kind::Video {
+        "video"
+    } else {
+        "audio"
+    };
+    let has_stream = value["streams"].as_array().is_some_and(|streams| {
+        streams
+            .iter()
+            .any(|stream| stream["codec_type"] == expected)
+    });
+    let duration = value["format"]["duration"]
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok());
+    let container = value["format"]["format_name"].as_str().unwrap_or("");
+    let correct_container = container.split(',').any(|name| name == extension);
+    if !output.status.success()
+        || !has_stream
+        || !correct_container
+        || !duration.is_some_and(|seconds| seconds.is_finite() && seconds > 0.)
+    {
+        return Err(
+            "Reference media must contain its declared audio/video kind and match its file type"
+                .into(),
+        );
+    }
+    if *kind == Kind::Video && duration.unwrap() > 20.000001 {
+        return Err("Omni video references must be at most 20 seconds".into());
+    }
     Ok(())
 }
 
