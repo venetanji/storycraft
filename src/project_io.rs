@@ -45,6 +45,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_round_trips_and_legacy_shots_default_to_empty() {
+        let mut project = Project::new("Camera fixture");
+        project.scenes.push(Scene {
+            id: "scene".into(),
+            ..Default::default()
+        });
+        project.shots.push(Shot {
+            id: "shot".into(),
+            scene: "scene".into(),
+            duration: 8.,
+            camera: "Eye-level tracking shot.".into(),
+            ..Default::default()
+        });
+        let saved = encode(&project).unwrap();
+        assert_eq!(
+            decode(&saved).unwrap().shots[0].camera,
+            project.shots[0].camera
+        );
+        let mut legacy: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        legacy["project"]["shots"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("camera");
+        assert!(decode(&legacy.to_string()).unwrap().shots[0]
+            .camera
+            .is_empty());
+        project.shots[0].camera = "x".repeat(501);
+        assert!(encode(&project).is_err());
+    }
+
+    #[test]
     fn legacy_scene_names_migrate_to_shared_scene_and_round_trip() {
         let mut p = Project::new("Klaus");
         for title in ["The question", "The reply"] {

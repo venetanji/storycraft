@@ -670,6 +670,7 @@ mod tests {
                 session: 0,
                 kind: Kind::Image,
                 prompt: String::new(),
+                camera: String::new(),
                 lyrics: String::new(),
                 model: "flux-3-1-image".into(),
                 size: String::new(),

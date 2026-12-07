@@ -106,8 +106,7 @@ export function canvasPlan(project, canvasId, bindings = {}) {
         }
       }
       for(const ref of mapping.references || []) addInput(ref.asset,ref.name);
-      let prompt=shot.description || shot.anchor_prompt || '';
-      prompt=prompt.replace(/(?<![\w-])@([a-zA-Z0-9_-]+)/g,(token,word)=>{
+      const resolveMentions = text => text.replace(/(?<![\w-])@([a-zA-Z0-9_-]+)/g,(token,word)=>{
         if(handles.has(word)) return '@'+handles.get(word);
         const matches=project.nodes.filter(n=>n.concept_kind && n.reference_name===word);
         if(matches.length===1) {
@@ -117,12 +116,18 @@ export function canvasPlan(project, canvasId, bindings = {}) {
         }
         throw Error('Unresolved '+token+' in '+name);
       });
+      const prompt=resolveMentions(shot.description || shot.anchor_prompt || '');
+      const camera=kind==='video' ? (shot.camera ?? '') : '';
+      if(typeof camera!=='string' || [...camera].length>500) throw Error(name+' camera direction must be a string of at most 500 characters');
+      const resolvedCamera=resolveMentions(camera);
+      if([...resolvedCamera].length>500) throw Error(name+' camera direction exceeds 500 characters after resolving references');
       if(inputs.length>14) throw Error(name+' exceeds the canvas limit of 14 inputs');
       const key='shot/'+shot.id;
       const alias=aliasFor(key,bindings.aliases?.[key] || 'shot-'+shot.id.slice(0,8));
       const fields={scene:sceneId,alias,inputs,prompt};
       if(chosen) Object.assign(fields,{supplied:true,selections:{[kind]:{assetId:chosen}}});
       if(kind==='video') {
+        fields.camera=resolvedCamera;
         const options=shot.generation || {};
         const saved = options.studio_options || {};
         const controls = {};

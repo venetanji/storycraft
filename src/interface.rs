@@ -10,6 +10,17 @@ pub(super) const BLUE: Color32 = Color32::from_rgb(108, 181, 238);
 pub(super) const ACTIVE: Color32 = Color32::from_rgb(31, 54, 74);
 pub(super) const CARD: Color32 = Color32::from_rgb(27, 31, 36);
 
+pub(super) fn camera_editor(ui: &mut egui::Ui, camera: &mut String) {
+    ui.add(
+        egui::TextEdit::multiline(camera)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY)
+            .char_limit(500)
+            .hint_text("Framing, angle and movement"),
+    );
+    ui.small("Optional, up to 500 characters. Keep action and dialogue in the prompt.");
+}
+
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum ShotMedia {
     Image,
@@ -1286,6 +1297,10 @@ impl App {
                 );
                 self.prompt = prompt;
             });
+        if self.kind == Kind::Video {
+            field_label(ui, "Camera direction");
+            camera_editor(ui, &mut self.camera);
+        }
         if self.kind == Kind::Audio {
             field_label(ui, "Lyrics");
             ui.add(
@@ -1330,14 +1345,17 @@ impl App {
                         }
                     });
             }
-            match inputs::compile_with_variants(
+            match inputs::compile_with_options(
                 self.p(),
                 self.generation_shot.as_deref(),
                 self.generation_node.as_deref(),
                 &self.kind,
                 &self.model,
                 &self.prompt,
-                &self.generation_variants,
+                inputs::CompileOptions {
+                    variants: &self.generation_variants,
+                    camera: (self.kind == Kind::Video).then_some(self.camera.as_str()),
+                },
             ) {
                 Ok(inputs) => {
                     ui.label(
@@ -1571,6 +1589,9 @@ impl App {
                             egui::Id::new(("board_video_prompt", &shot.id)),
                         );
                         self.pm().shots[index].description = prompt;
+                    });
+                    ui.collapsing("Camera direction", |ui| {
+                        camera_editor(ui, &mut self.pm().shots[index].camera);
                     });
                     ui.add_space(4.);
                     self.shot_concept_inputs(ui, index);
@@ -2061,6 +2082,8 @@ impl App {
                     );
                     self.pm().shots[index].description = prompt;
                 });
+            field_label(ui, "Camera direction");
+            camera_editor(ui, &mut self.pm().shots[index].camera);
             let jobs: Vec<_> = self
                 .p()
                 .jobs

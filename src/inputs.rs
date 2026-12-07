@@ -55,6 +55,8 @@ pub struct GraphInputSnapshot {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CompiledInputs {
     pub authored_prompt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub camera: String,
     pub effective_prompt: String,
     pub concepts: Vec<ConceptSnapshot>,
     pub references: Vec<ReferenceInput>,
@@ -149,11 +151,35 @@ pub fn compile_with_variants(
     prompt: &str,
     variants: &BTreeMap<String, String>,
 ) -> Result<CompiledInputs, String> {
-    let mut result = CompiledInputs {
-        authored_prompt: prompt.into(),
-        effective_prompt: prompt.into(),
-        ..Default::default()
-    };
+    compile_with_options(
+        project,
+        shot_id,
+        node_id,
+        kind,
+        model,
+        prompt,
+        CompileOptions {
+            variants,
+            camera: None,
+        },
+    )
+}
+
+pub struct CompileOptions<'a> {
+    pub variants: &'a BTreeMap<String, String>,
+    /// None inherits the saved shot; Some("") clears it for this request only.
+    pub camera: Option<&'a str>,
+}
+
+pub fn compile_with_options(
+    project: &Project,
+    shot_id: Option<&str>,
+    node_id: Option<&str>,
+    kind: &Kind,
+    model: &str,
+    prompt: &str,
+    options: CompileOptions<'_>,
+) -> Result<CompiledInputs, String> {
     let shot = shot_id
         .map(|id| {
             project
@@ -163,6 +189,30 @@ pub fn compile_with_variants(
                 .ok_or("The target shot no longer exists. Prepare this request again.")
         })
         .transpose()?;
+    let camera = if *kind == Kind::Video {
+        options
+            .camera
+            .unwrap_or_else(|| shot.map_or("", |s| s.camera.as_str()))
+    } else {
+        if options.camera.is_some() {
+            return Err("Camera direction is only supported for video generation".into());
+        }
+        ""
+    };
+    if camera.chars().count() > 500 {
+        return Err("Camera direction exceeds 500 characters".into());
+    }
+    let mut result = CompiledInputs {
+        authored_prompt: prompt.into(),
+        camera: camera.into(),
+        effective_prompt: if camera.trim().is_empty() {
+            prompt.into()
+        } else {
+            format!("{prompt}\n\nCamera: {}", camera.trim())
+        },
+        ..Default::default()
+    };
+    let variants = options.variants;
     let mut concepts = shot.map_or_else(Vec::new, |s| project.concepts_for_shot(&s.id));
     let upstream_node_id = node_id.or_else(|| {
         shot.and_then(|shot| {
@@ -194,7 +244,7 @@ pub fn compile_with_variants(
             concepts.push(node);
         }
     }
-    for text in std::iter::once(prompt).chain(
+    for text in [prompt, camera].into_iter().chain(
         upstream
             .iter()
             .filter(|n| n.concept_kind.is_none())
@@ -640,6 +690,85 @@ fn validate_media_reference(path: &Path, kind: &Kind, extension: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_is_frozen_separately_and_only_added_to_video_prompts() {
+        let (_dir, mut p, _, _) = fixture();
+        p.shots[0].camera = "Slow push toward @young-klaus.".into();
+        let video = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "Pass the bread.",
+        )
+        .unwrap();
+        assert_eq!(video.authored_prompt, "Pass the bread.");
+        assert_eq!(video.camera, p.shots[0].camera);
+        assert_eq!(video.effective_prompt.matches("Camera:").count(), 1);
+        assert!(video
+            .effective_prompt
+            .contains("Camera: Slow push toward @young-klaus."));
+        assert!(video.references.iter().any(|r| r.name == "young-klaus"));
+        let image = compile(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Image,
+            "flux-3-1-image",
+            "Pass the bread.",
+        )
+        .unwrap();
+        assert!(image.camera.is_empty());
+        assert!(!image.effective_prompt.contains("Camera:"));
+        p.shots[0].camera = "Locked wide shot.".into();
+        assert_eq!(video.camera, "Slow push toward @young-klaus.");
+    }
+
+    #[test]
+    fn camera_mentions_require_real_inputs_and_request_override_can_clear_saved_direction() {
+        let (_dir, mut p, _, _) = fixture();
+        let variants = BTreeMap::new();
+        let compile_camera = |p: &Project, camera, kind| {
+            compile_with_options(
+                p,
+                None,
+                None,
+                &kind,
+                "flux-3-omni",
+                "Wait.",
+                CompileOptions {
+                    variants: &variants,
+                    camera: Some(camera),
+                },
+            )
+        };
+        let input = compile_camera(&p, "Close on @young-klaus.", Kind::Video).unwrap();
+        assert_eq!(input.references.len(), 1);
+        assert_eq!(input.references[0].asset_id, "face");
+        assert!(compile_camera(&p, "Close on @missing.", Kind::Video).is_err());
+        let oversized = "x".repeat(501);
+        assert!(compile_camera(&p, &oversized, Kind::Video).is_err());
+        assert!(compile_camera(&p, "Close.", Kind::Image).is_err());
+        p.shots[0].camera = "Slow push.".into();
+        let cleared = compile_with_options(
+            &p,
+            Some("shot"),
+            None,
+            &Kind::Video,
+            "flux-3-omni",
+            "Wait.",
+            CompileOptions {
+                variants: &variants,
+                camera: Some(""),
+            },
+        )
+        .unwrap();
+        assert!(cleared.camera.is_empty());
+        assert!(!cleared.effective_prompt.contains("Camera:"));
+        assert_eq!(p.shots[0].camera, "Slow push.");
+    }
 
     #[test]
     fn a_saved_source_that_requires_images_cannot_be_submitted_as_text_only() {

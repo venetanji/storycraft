@@ -8,6 +8,12 @@ transport. Those preserved receipts do not qualify new paid MCP generation.
 
 ## Working locally
 
+Saved video shots also carry a separate optional Camera direction (500
+characters). Storyboard details, Video settings, the request-only Regenerate
+drawer and typed MCP expose it. Native generation freezes it into the effective
+prompt; Studio Canvas export preserves its separate camera field. See
+[camera direction](STUDIO-MCP.md#camera-direction) for reference and mode rules.
+
 | Area | Available behavior | Remaining limit |
 | --- | --- | --- |
 | Desktop | Storycraft name, native application ID and Omarchy launcher. The launcher builds the latest local source, refuses stale fallback and prevents a second workspace owner. | Existing instances need a normal restart to load changes. |
