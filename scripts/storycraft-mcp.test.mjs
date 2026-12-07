@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { command, tools } from './storycraft-mcp.mjs';
 import { mcpSdkDirectory } from './runtime-paths.mjs';
 
-async function fixture(run) {
+async function fixture(run, project) {
   const dir = await mkdtemp(join(tmpdir(), 'storycraft-mcp-'));
   const socket = join(dir, 'control.sock');
   const requests = [];
@@ -20,7 +20,10 @@ async function fixture(run) {
       if (end < 0) return;
       const request = JSON.parse(bytes.slice(0, end));
       requests.push(request);
-      stream.end(JSON.stringify({ id: request.id, result: { method: request.method, params: request.params } }) + '\n');
+      let result={method:request.method,params:request.params};
+      if(project&&request.method==='projects.get')result={project:structuredClone(project)};
+      if(project&&request.method==='canvas.import_board'){project.board_library.boards[0]=structuredClone(request.params.board);result={imported:true};}
+      stream.end(JSON.stringify({ id: request.id, result }) + '\n');
     });
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve); });
@@ -77,6 +80,59 @@ test('official SDK initializes, lists typed tools and calls generic and typed me
   });
 });
 
+test('packaged MCP performs bulk inspect/preview/apply through the official SDK without provider generation',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'storycraft-bulk-sdk-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const scripts=join(dir,'app','scripts');await mkdir(scripts,{recursive:true});
+  const packaging=await readFile(new URL('./package-preview.py',import.meta.url),'utf8');
+  const shipped=[...packaging.matchAll(/"(scripts\/[^"\n]+\.mjs)"/g)].map(m=>m[1]);
+  assert.ok(shipped.includes('scripts/studio-workflow.mjs'));
+  for(const path of shipped)await copyFile(new URL('../'+path,import.meta.url),join(dir,'app',path));
+  const raw={revision:1,scenes:[{id:'s',name:'Sea',position:{x:0,y:0},size:{width:900,height:600},inputs:[]}],nodes:[
+    {id:'sheet',kind:'image',name:'Sheet',alias:'cast',scene:'s',position:{x:0,y:0},inputs:[],supplied:true,selections:{image:{assetId:'chosen-sheet'}}},
+    {id:'shot',kind:'video',name:'Shot',scene:'s',position:{x:300,y:0},inputs:['sheet'],prompt:'@cast waits.',camera:'Wide.',supplied:false,videoSettings:{model:'flux-3-omni',mode:'references',resolution:'uhd'},selections:{video:{assetId:'prior-take'}}}
+  ]};
+  const project={id:'project',shots:[{id:'native-shot',video_asset:'keep-local'}],nodes:[],board_library:{boards:[{id:'board',title:'Sea',revision:1,groups:[{id:'s',name:'Sea',xy:[0,0],size:[900,600],inputs:[]}],cards:raw.nodes.map(n=>({id:n.id,name:n.name,kind:n.kind,alias:n.alias,scene:n.scene,xy:[n.position.x,n.position.y],inputs:n.inputs,text:n.prompt??'',selected_asset:Object.values(n.selections)[0].assetId,...(n.id==='shot'?{local_shot:'native-shot',runs:[{run_id:'prior-run',status:'ready'}]}:{})}))}]}};
+  const data=join(dir,'provider.json'),log=join(dir,'calls.jsonl'),bin=join(dir,'bin');await mkdir(bin);await writeFile(data,JSON.stringify(raw));
+  await writeFile(join(bin,'codex'),'#!'+process.execPath+'\n'+String.raw`
+import {createInterface} from 'node:readline';
+import {readFileSync,writeFileSync,appendFileSync} from 'node:fs';
+const lines=createInterface({input:process.stdin});
+lines.on('line',line=>{
+ const q=JSON.parse(line);if(q.id==null)return;let result={};
+ if(q.method==='thread/start')result={thread:{id:'synthetic'}};
+ if(q.method==='mcpServerStatus/list')result={data:[{name:q.params.serverName,tools:Object.fromEntries(['read_canvas','get_asset','preview_canvas_edits','update_canvas'].map(t=>[t,{}]))}]};
+ if(q.method==='mcpServer/tool/call') {
+  const {tool,arguments:a}=q.params;appendFileSync(process.env.FIXTURE_LOG,JSON.stringify({tool,args:a})+'\n');
+  const d=JSON.parse(readFileSync(process.env.FIXTURE_DATA));let value;
+  if(tool==='read_canvas')value=a.nodeId?{projectId:'board',revision:d.revision,node:d.nodes.find(n=>n.id===a.nodeId)}:{projectId:'board',revision:d.revision,title:'Sea',scenes:d.scenes,nodes:d.nodes};
+  if(tool==='get_asset')value={id:a.assetId,kind:'image',state:'ready'};
+  if(tool==='preview_canvas_edits')value={projectId:'board',baseNumber:d.revision,proposalHash:'reviewed'};
+  if(tool==='update_canvas'){for(const e of a.edits)if(e.type==='put_card')d.nodes[d.nodes.findIndex(n=>n.id===e.card.id)]=e.card;d.revision++;writeFileSync(process.env.FIXTURE_DATA,JSON.stringify(d));value={projectId:'board',revision:d.revision};}
+  if(!value)throw Error('Unexpected provider tool '+tool);result={structuredContent:value,content:[{type:'text',text:JSON.stringify(value)},...(tool==='get_asset'?[{type:'image',mimeType:'image/png',data:'c3ludGhldGlj'}]:[])]};
+ }
+ process.stdout.write(JSON.stringify({id:q.id,result})+'\n');
+});
+`,{mode:0o700});
+  const sdk=mcpSdkDirectory(),{Client}=await import(pathToFileURL(join(sdk,'client/index.js')).href),{StdioClientTransport}=await import(pathToFileURL(join(sdk,'client/stdio.js')).href);
+  await fixture(async(socket,requests)=>{
+    const client=new Client({name:'packaged-bulk-qa',version:'1'});
+    try {
+      await client.connect(new StdioClientTransport({command:process.execPath,args:[join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture'},stderr:'pipe'}));
+      const tools=await client.listTools();assert.ok(tools.tools.some(t=>t.name==='storycraft_canvas_inspect'));
+      const inspect=await client.callTool({name:'storycraft_canvas_inspect',arguments:{project_id:'project',canvas_id:'board',node_ids:['shot'],previews:[{node_id:'sheet',asset_id:'chosen-sheet'}]}});
+      assert.equal(inspect.isError,undefined,JSON.stringify(inspect));assert.equal(inspect.structuredContent.references[0].selections.image.assetId,'chosen-sheet');
+      assert.equal(inspect.content.filter(c=>c.type==='image').length,1);assert.equal(inspect.structuredContent.preview_content,undefined);
+      const params={project_id:'project',canvas_id:'board',base_revision:1,operation_id:'stable-edit',edits:[{type:'put_card',card:{...raw.nodes[1],prompt:'@cast grips the rail.'}}]};
+      const preview=await client.callTool({name:'storycraft_canvas_preview_edits',arguments:params});assert.equal(preview.isError,undefined,JSON.stringify(preview));
+      const apply=await client.callTool({name:'storycraft_canvas_apply_edits',arguments:{...params,proposal_hash:preview.structuredContent.proposal_hash}});assert.equal(apply.isError,undefined,JSON.stringify(apply));assert.equal(apply.structuredContent.cached,true);
+      const card=project.board_library.boards[0].cards.find(c=>c.id==='shot');assert.equal(card.text,'@cast grips the rail.');assert.equal(card.selected_asset,'prior-take');assert.equal(card.local_shot,'native-shot');assert.equal(card.runs[0].run_id,'prior-run');
+      assert.equal(project.shots[0].video_asset,'keep-local');assert.equal(requests.filter(r=>r.method==='canvas.import_board').length,1);
+      const calls=(await readFile(log,'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(calls.filter(c=>c.tool==='read_canvas').length,4);assert.equal(calls.filter(c=>c.tool==='update_canvas').length,1);assert.ok(!calls.some(c=>['generate','run_canvas'].includes(c.tool)));
+    } finally {await client.close();}
+  },project);
+});
+
 test('mutating and paid tools expose their distinct confirmation contracts', () => {
   const create = tools.find(t => t.name === 'storycraft_concepts_create');
   assert.ok(create.inputSchema.required.includes('operation_id'));
@@ -96,6 +152,17 @@ test('batch tools expose bounded scope, one confirmation and read-only recovery'
   const status=tools.find(t=>t.name==='storycraft_canvas_batch_status').inputSchema;
   assert.equal(status.properties.recoveries.maxItems,8);
   assert.ok(!Object.hasOwn(status.properties,'confirm'));
+});
+
+test('bulk authoring tools expose bounded scopes and explicit revision/proposal identities',()=>{
+  const inspect=tools.find(t=>t.name==='storycraft_canvas_inspect').inputSchema;
+  assert.equal(inspect.properties.node_ids.maxItems,8);assert.ok(!inspect.properties.confirm);
+  const apply=tools.find(t=>t.name==='storycraft_canvas_apply_edits').inputSchema;
+  assert.ok(apply.required.includes('operation_id'));assert.ok(apply.required.includes('proposal_hash'));
+  assert.equal(apply.properties.edits.maxItems,64);
+  const select=tools.find(t=>t.name==='storycraft_canvas_select_outputs').inputSchema;
+  assert.equal(select.properties.selections.maxItems,8);
+  assert.ok(tools.some(t=>t.name==='storycraft_canvas_sync'));
 });
 
 test('Character Sheet preparation exposes one selected source and strict tool options',()=>{

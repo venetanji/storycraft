@@ -1,5 +1,9 @@
 # Efficient Studio batches
 
+For grouped reference inspection, inline previews, authoring and take selection,
+use the [Storycraft MCP workflow](MCP-WORKFLOW.md). Keep those phases inside
+Storycraft too; they do not require a direct per-node Studio tool loop.
+
 Use the batch MCP tools for independent, already-wired Canvas shots. One quote
 call covers up to eight explicit targets; one confirmed run call submits them
 with bounded concurrency. One status call returns the entire batch. Each phase

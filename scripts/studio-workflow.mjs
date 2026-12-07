@@ -1,0 +1,224 @@
+import {concurrent} from './studio-batch.mjs';
+import {loadStudio} from './load-studio-board.mjs';
+import {operate} from './studio-node.mjs';
+
+const check=(ok,message)=>{if(!ok)throw Error(message);};
+const nonempty=s=>typeof s==='string'&&s.length>0;
+const selected=c=>Object.values(c.selections??{}).find(s=>s?.assetId)?.assetId??c.selected??null;
+const pair=v=>Array.isArray(v)&&v.length===2&&v.every(Number.isFinite);
+async function parallel(values,work) {
+  let failed=false;
+  const results=await concurrent(values,4,async value=>{
+    if(failed)throw Error('Stopped after an earlier read failure.');
+    try{return await work(value);}catch(error){failed=true;throw error;}
+  });
+  const errors=results.filter(r=>!r.ok);
+  check(!errors.length,errors[0]?.error);
+  return results.map(r=>r.value);
+}
+function bounded(values,max,label) {
+  check(Array.isArray(values)&&values.length>0&&values.length<=max,`Choose 1-${max} ${label}.`);
+}
+
+// Merge only the exact full records accepted by Studio, preserving native links/history.
+export function mergeBoardEdits(board,edits,revision,links=[]) {
+  const next=structuredClone(board),original=new Map(next.groups.map(g=>[g.id,[...g.xy]]));
+  for(const e of edits)if(e.type==='put_scene') {
+    const s=e.scene;
+    check(s&&nonempty(s.id)&&Number.isFinite(s.position?.x)&&Number.isFinite(s.position?.y)&&
+      Number.isFinite(s.size?.width)&&Number.isFinite(s.size?.height)&&
+      s.size.width>0&&s.size.height>0,'Full scene geometry is required.');
+    const group={id:s.id,name:s.name,xy:[s.position.x,s.position.y],size:[s.size.width,s.size.height],inputs:s.inputs??[]};
+    const i=next.groups.findIndex(g=>g.id===s.id);
+    if(i<0)next.groups.push(group);else next.groups[i]=group;
+  }
+  const origins=new Map(next.groups.map(g=>[g.id,g.xy]));
+  for(const c of next.cards)if(c.scene&&original.has(c.scene)&&origins.has(c.scene))
+    c.xy=c.xy.map((x,i)=>x+origins.get(c.scene)[i]-original.get(c.scene)[i]);
+  for(const e of edits) {
+    if(e.type==='put_card') {
+      const c=e.card;
+      check(c&&nonempty(c.id)&&['text','image','sheet','video','audio','tool'].includes(c.kind)&&
+        Number.isFinite(c.position?.x)&&Number.isFinite(c.position?.y),'Full card identity and geometry are required.');
+      const origin=c.scene?origins.get(c.scene):[0,0];check(origin,'Card scene is missing.');
+      const old=next.cards.find(n=>n.id===c.id),asset=selected(c);
+      const card={...old,id:c.id,name:c.name,kind:c.kind,alias:c.alias,scene:c.scene??null,
+        xy:[origin[0]+c.position.x,origin[1]+c.position.y],inputs:c.inputs??[],text:c.text??c.prompt??'',selected_asset:asset};
+      if(asset!==old?.selected_asset||c.kind!==old?.kind)delete card.local_asset;
+      const i=next.cards.findIndex(n=>n.id===c.id);if(i<0)next.cards.push(card);else next.cards[i]=card;
+    } else if(e.type==='select') {
+      const c=next.cards.find(c=>c.id===e.id);check(c,'Selection target is missing.');
+      const asset=e.selection?.assetId??null;if(asset!==c.selected_asset)delete c.local_asset;c.selected_asset=asset;
+    } else check(e.type==='put_scene','Use full put_card/put_scene records or select edits.');
+  }
+  for(const c of next.cards) {
+    check(pair(c.xy),'Invalid card position.');
+    check(Array.isArray(c.inputs)&&c.inputs.every(id=>next.cards.some(n=>n.id===id)),'A card input is missing from this canvas.');
+  }
+  for(const g of next.groups)check(g.inputs.every(id=>next.cards.some(n=>n.id===id)),'A scene input is missing from this canvas.');
+  const ids=[...next.groups,...next.cards].map(x=>x.id);
+  check(new Set(ids).size===ids.length,'Duplicate canvas identity.');
+  for(const link of links) {
+    const c=next.cards.find(c=>c.id===link.node_id);check(c,'Native link target is missing.');
+    if(link.shot_id)c.local_shot=link.shot_id;
+    if(link.concept_id)c.local_concept=link.concept_id;
+  }
+  next.revision=revision;next.source='Studio MCP revision '+revision;return next;
+}
+
+function editsFor(params,project,board) {
+  const edits=params.edits;bounded(edits,64,'canvas edits');
+  check(nonempty(params.operation_id),'A stable operation_id is required.');
+  check(Number.isInteger(params.base_revision)&&board.revision===params.base_revision,'Sync this canvas before editing its new revision.');
+  check(Buffer.byteLength(JSON.stringify(params))<240*1024,'Canvas edit request exceeds limit.');
+  for(const e of edits) {
+    check(['put_card','put_scene','select'].includes(e.type),'Use full put_card/put_scene records or select edits.');
+    const before=board.cards.find(c=>c.id===(e.card?.id??e.id));
+    const after=e.type==='put_card'?selected(e.card):e.type==='select'?e.selection?.assetId:before?.selected_asset;
+    check(!(before?.selected_asset&&!after)||params.confirm_removal===true,'Clearing a selected take requires explicit confirm_removal.');
+  }
+  const links=params.links??[];check(Array.isArray(links)&&links.length<=64,'Too many native links.');
+  check(new Set(links.map(l=>l.node_id)).size===links.length,'Duplicate native link target.');
+  for(const l of links) {
+    check(l.shot_id||l.concept_id,'A native link needs a shot or concept.');
+    if(l.shot_id)check(project.shots.some(s=>s.id===l.shot_id),'Native shot belongs to another project.');
+    if(l.concept_id)check(project.nodes.some(n=>n.id===l.concept_id&&n.concept_kind),'Native concept belongs to another project.');
+  }
+  const proposed=mergeBoardEdits(board,edits,params.base_revision+1,links);
+  check(Buffer.byteLength(JSON.stringify(proposed))<240*1024,'Updated canvas exceeds native cache limit.');
+  return proposed;
+}
+
+async function cache(local,params,board,result) {
+  try {
+    await local('canvas.import_board',{project_id:params.project_id,operation_id:params.operation_id+':cache',board,
+      ...(params.episode?{episode:params.episode}:{})});
+    return {...result,cached:true};
+  } catch(error) {
+    return {...result,cached:false,cache_error:error.message,
+      recovery:'Studio edit is applied. Use canvas.sync to refresh the cache; do not submit the edit again.'};
+  }
+}
+function editArgs(p) {
+  return {projectId:p.canvas_id,baseNumber:p.base_revision,operationId:p.operation_id,edits:p.edits,
+    ...(p.confirm_removal===true?{confirmRemoval:true}:{})};
+}
+
+export async function workflowCommand(method,p,{local,withStudio}) {
+  const {project}=await local('projects.get',{project_id:p.project_id});
+  check(project.id===p.project_id,'Native project identity mismatch.');
+  const board=project.board_library?.boards.find(b=>b.id===p.canvas_id);
+  check(board,'Load this Studio canvas into the native project first.');
+  if(method==='canvas.sync') {
+    check(nonempty(p.operation_id),'A stable operation_id is required.');
+    return withStudio(async call=>{
+      const loaded=await loadStudio(call,p.canvas_id,board);
+      return cache(local,p,loaded,{project_id:p.project_id,canvas_id:p.canvas_id,revision:loaded.revision,cards:loaded.cards.length});
+    },['read_canvas']);
+  }
+  if(method==='canvas.inspect') {
+    bounded(p.node_ids,8,'target nodes');check(new Set(p.node_ids).size===p.node_ids.length,'Duplicate target node.');
+    const requested=p.previews??[];
+    check(Array.isArray(requested)&&requested.length<=8,'Choose at most eight exact asset previews.');
+    return withStudio(async call=>{
+      const outline=await call('read_canvas',{projectId:p.canvas_id});
+      check(outline.projectId===p.canvas_id&&Number.isInteger(outline.revision),'Incomplete canvas identity/revision.');
+      const revision=outline.revision,memo=new Map();
+      const node=id=>{
+        if(!memo.has(id))memo.set(id,(async()=>{
+          const brief=outline.nodes.find(n=>n.id===id);check(brief,'Node is not on this canvas.');
+          const r=await call('read_canvas',{projectId:p.canvas_id,section:'node',nodeId:id,limit:10000});
+          check(r.projectId===p.canvas_id&&r.revision===revision&&r.node?.id===id,'Canvas revision changed during inspection.');
+          const n={...r.node};
+          while(n.kind==='text'&&(n.text??'').length<(brief.textLength??0)) {
+            const more=await call('read_canvas',{projectId:p.canvas_id,section:'node',nodeId:id,offset:n.text.length,limit:10000});
+            check(more.revision===revision&&more.node?.id===id&&more.node.text,'Incomplete or changed text.');n.text+=more.node.text;
+          }
+          return n;
+        })());
+        return memo.get(id);
+      };
+      const nodes=await parallel(p.node_ids,node);
+      const ids=p.include_references===false?[]:[...new Set(nodes.flatMap(n=>[...(n.inputs??[]),...(outline.scenes.find(s=>s.id===n.scene)?.inputs??[])]))].filter(id=>!p.node_ids.includes(id));
+      check(ids.length<=96,'Narrow the inspection to fewer reference inputs.');
+      const references=await parallel(ids,node);
+      const previews=[],preview_content=[],assets=new Map();
+      for(const item of requested) {
+        const n=[...nodes,...references].find(n=>n.id===item.node_id);
+        const saved=board.cards.find(c=>c.id===item.node_id);
+        check(n&&nonempty(item.asset_id)&&
+          (selected(n)===item.asset_id||saved?.runs?.some(r=>r.outputs?.some(o=>o.assetId===item.asset_id))),
+        'Preview asset must be selected on this inspected node or recorded in its native run history.');
+        if(!assets.has(item.asset_id))assets.set(item.asset_id,item);
+      }
+      const pictures=await parallel([...assets.values()],async item=>{
+        const reply=await call('get_asset',{assetId:item.asset_id,preview:true},{raw:true});
+        const asset=reply.structuredContent??JSON.parse(reply.content.find(c=>c.type==='text').text);
+        check(asset.id===item.asset_id&&asset.state==='ready','Preview asset identity/readiness mismatch.');
+        const kind=[...nodes,...references].find(n=>n.id===item.node_id).kind;
+        if(['image','sheet','video','audio'].includes(kind))check(asset.kind===(kind==='sheet'?'image':kind),'Preview media role does not match its node.');
+        return {item,asset,images:(reply.content??[]).filter(c=>c.type==='image')};
+      });
+      for(const {item,asset,images} of pictures) {
+        previews.push({node_id:item.node_id,asset_id:item.asset_id,asset,inline_images:images.length});
+        preview_content.push({type:'text',text:'Preview: '+item.node_id+' / asset:'+item.asset_id},...images);
+      }
+      let latest;
+      if(p.latest_run===true) {
+        latest=await call('get_canvas_run',{projectId:p.canvas_id});
+        check(latest.projectId===p.canvas_id,'Latest run belongs to another canvas.');
+      }
+      const end=await call('read_canvas',{projectId:p.canvas_id});check(end.revision===revision,'Canvas revision changed during inspection.');
+      return {project_id:p.project_id,canvas_id:p.canvas_id,revision,nodes,references,previews,
+        ...(preview_content.length?{preview_content}:{}),
+        ...(latest?{latest_run_candidate:latest,recovery_note:'A latest run is evidence to inspect, not proof of a batch operation. No receipt was rebound or generation retried.'}:{})};
+    },['read_canvas',...(p.latest_run?['get_canvas_run']:[]),...(p.previews?.length?['get_asset']:[])]);
+  }
+  if(method==='canvas.preview_edits'||method==='canvas.apply_edits') {
+    const proposed=editsFor(p,project,board);
+    if(method==='canvas.apply_edits')check(nonempty(p.proposal_hash),'Use the exact proposal_hash returned by canvas.preview_edits.');
+    return withStudio(async call=>{
+      if(method==='canvas.preview_edits') {
+        const preview=await call('preview_canvas_edits',editArgs(p));
+        check(preview.projectId===p.canvas_id&&preview.baseNumber===p.base_revision&&nonempty(preview.proposalHash),'Incomplete or mismatched edit preview.');
+        return {project_id:p.project_id,canvas_id:p.canvas_id,base_revision:p.base_revision,operation_id:p.operation_id,proposal_hash:preview.proposalHash,preview};
+      }
+      let result;
+      try {result=await call('update_canvas',{...editArgs(p),proposalHash:p.proposal_hash});}
+      catch(error){throw Error(`Canvas edit response unavailable for operation ${p.operation_id}. Inspect its revision before recovery; no retry was made. ${error.message}`);}
+      check(result.projectId===p.canvas_id&&Number.isInteger(result.revision)&&result.revision>p.base_revision,'Incomplete edit receipt; inspect the saved operation before recovery.');
+      proposed.revision=result.revision;proposed.source='Studio MCP revision '+result.revision;
+      return cache(local,p,proposed,{project_id:p.project_id,canvas_id:p.canvas_id,revision:result.revision,operation_id:p.operation_id});
+    },method==='canvas.preview_edits'?['preview_canvas_edits']:['update_canvas']);
+  }
+  if(method==='canvas.select_outputs') {
+    bounded(p.selections,8,'output selections');check(nonempty(p.operation_id),'A stable operation_id is required.');
+    check(new Set(p.selections.map(s=>s.node_id)).size===p.selections.length,'Duplicate selection target.');
+    return withStudio(async call=>{
+      const memo=new Map(),cachedCall=(name,args)=>{
+        const key=JSON.stringify([name,args]);if(!memo.has(key))memo.set(key,call(name,args));return memo.get(key);
+      };
+      const reads=await parallel(p.selections,async s=>{
+        check(nonempty(s.node_id)&&nonempty(s.run_id)&&nonempty(s.asset_id),'A node, verified run and output asset are required.');
+        const r={projectId:p.canvas_id,nodeId:s.node_id,runId:s.run_id};
+        const run=await operate(cachedCall,{...r,action:'status'});
+        check(['ready','completed'].includes(run.status),'Selected run has not completed.');
+        const output=run.outputs.find(o=>o.assetId===s.asset_id);check(output,'Asset is not an output of this node/run.');
+        const state=await operate(cachedCall,{...r,action:'read'});
+        return {state,edit:{type:'select',id:s.node_id,selection:{assetId:s.asset_id,...(output.requestId?{requestId:output.requestId}:{})}}};
+      });
+      const revision=reads[0].state.revision;check(reads.every(r=>r.state.revision===revision),'Canvas revision changed during output selection.');
+      const params={...p,base_revision:revision,edits:reads.map(r=>r.edit)};
+      const proposed=editsFor(params,project,board),args=editArgs(params);
+      const preview=await call('preview_canvas_edits',args);
+      check(preview.projectId===p.canvas_id&&preview.baseNumber===revision&&nonempty(preview.proposalHash),'Incomplete or mismatched output-selection preview.');
+      let result;
+      try {result=await call('update_canvas',{...args,proposalHash:preview.proposalHash});}
+      catch(error){throw Error(`Output selection response unavailable for ${p.operation_id}; inspect before recovery. No generation was submitted. ${error.message}`);}
+      check(result.projectId===p.canvas_id&&Number.isInteger(result.revision)&&result.revision>revision,'Incomplete output-selection receipt.');
+      proposed.revision=result.revision;proposed.source='Studio MCP revision '+result.revision;
+      return cache(local,p,proposed,{project_id:p.project_id,canvas_id:p.canvas_id,revision:result.revision,selected:p.selections});
+    },['read_canvas','get_canvas_run','preview_canvas_edits','update_canvas']);
+  }
+  throw Error('Unknown Studio authoring method.');
+}

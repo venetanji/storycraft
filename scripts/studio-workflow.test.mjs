@@ -1,0 +1,131 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {workflowCommand,mergeBoardEdits} from './studio-workflow.mjs';
+
+function fixture({count=2,loseReply=false,cacheFails=false,failRead=false}={}) {
+  const group={id:'g',name:'Sea',position:{x:100,y:200},size:{width:1200,height:900},inputs:[]};
+  const sheet={id:'sheet',kind:'image',name:'Klaus sheet',alias:'klaus',scene:'g',position:{x:10,y:10},inputs:[],supplied:true,selections:{image:{assetId:'exact-sheet'}}};
+  const audio={id:'audio',kind:'audio',name:'Dialogue',alias:'dialogue',scene:'g',position:{x:10,y:100},inputs:[],supplied:true,selections:{audio:{assetId:'exact-mp3'}}};
+  const videos=Array.from({length:count},(_,i)=>({id:'v'+i,kind:'video',name:'Shot '+i,alias:'shot-'+i,scene:'g',position:{x:20+i*300,y:350},
+    inputs:['sheet','audio'],prompt:'@klaus braces. Voices from @dialogue.',camera:'Slow push.',supplied:false,
+    videoSettings:{model:'flux-3-omni',resolution:'uhd',speed:'quality',mode:'references',sound:true},selections:{video:{assetId:'old-'+i}}}));
+  const cards=[sheet,audio,...videos],rows=cards.map(c=>({id:c.id,kind:c.kind,name:c.name,alias:c.alias,scene:c.scene,
+    xy:[100+c.position.x,200+c.position.y],inputs:c.inputs,text:c.prompt??'',selected_asset:Object.values(c.selections)[0].assetId,
+    ...(c.kind==='video'?{local_shot:'native-'+c.id,runs:[{run_id:'prior-'+c.id,status:'ready'}]}:{})}));
+  const board={id:'b',title:'Boats',revision:1,groups:[{id:'g',name:'Sea',xy:[100,200],size:[1200,900],inputs:[]}],cards:rows};
+  const project={id:'p',shots:videos.map(c=>({id:'native-'+c.id,video_asset:'kept-local-'+c.id})),nodes:[{id:'cast',concept_kind:'Character'}],board_library:{boards:[board]}};
+  let revision=1,opens=0,active=0,peak=0;
+  const calls=[],localCalls=[];
+  const runs=new Map([['run',{projectId:'b',run:{id:'run',state:'ready',steps:videos.map((c,i)=>({key:c.id+':video',state:'ready',outputIds:['new-'+i],requestId:'request-'+i}))}}]]);
+  async function local(name,args) {
+    localCalls.push({name,args:structuredClone(args)});
+    if(name==='projects.get')return {project:structuredClone(project)};
+    assert.equal(name,'canvas.import_board');if(cacheFails)throw Error('cache unavailable');
+    project.board_library.boards[0]=structuredClone(args.board);return {imported:true};
+  }
+  async function studio(name,args) {
+    calls.push({name,args:structuredClone(args)});
+    assert.ok(!['generate','run_canvas'].includes(name),'authoring cannot buy a generation');
+    if(name==='read_canvas') {
+      if(!args.nodeId)return {projectId:'b',revision,title:'Boats',scenes:[structuredClone(group)],nodes:cards.map(c=>({id:c.id,kind:c.kind,scene:c.scene,inputs:c.inputs,alias:c.alias,selected:Object.values(c.selections??{})[0]?.assetId}))};
+      if(failRead)throw Error('read unavailable');
+      active++;peak=Math.max(peak,active);await new Promise(r=>setTimeout(r,3));active--;
+      return {projectId:'b',revision,node:structuredClone(cards.find(c=>c.id===args.nodeId))};
+    }
+    if(name==='get_canvas_run')return structuredClone(runs.get(args.runId??'run'));
+    if(name==='get_asset')return {structuredContent:{id:args.assetId,state:'ready',kind:args.assetId==='exact-mp3'?'audio':'image'},content:[{type:'image',mimeType:'image/png',data:'c3ludGhldGlj'}]};
+    if(name==='preview_canvas_edits')return {projectId:'b',baseNumber:revision,proposalHash:'exact-proposal',added:[],changed:args.edits.map(e=>e.card?.id??e.id),removed:[]};
+    assert.equal(name,'update_canvas');assert.equal(args.baseNumber,revision);assert.equal(args.proposalHash,'exact-proposal');
+    for(const e of args.edits)if(e.type==='put_card') {
+      const i=cards.findIndex(c=>c.id===e.card.id);if(i<0)cards.push(structuredClone(e.card));else cards[i]=structuredClone(e.card);
+    } else if(e.type==='select')cards.find(c=>c.id===e.id).selections={video:e.selection};
+    revision++;if(loseReply)throw Error('accepted edit, lost response');return {projectId:'b',revision};
+  }
+  const deps={local,withStudio:async(work,allowed)=>{opens++;return work((name,args)=>{assert.ok(allowed.includes(name));return studio(name,args);});}};
+  const invoke=(method,p={})=>workflowCommand(method,{project_id:'p',canvas_id:'b',...p},deps);
+  const edits=()=>[{type:'put_card',card:{...structuredClone(cards.find(c=>c.id==='v0')),prompt:'@klaus waits. Dialogue from @dialogue.',camera:'Wide track.'}}];
+  return {project,board,cards,videos,runs,calls,localCalls,deps,invoke,edits,get opens(){return opens;},get peak(){return peak;},set revision(n){revision=n;}};
+}
+
+test('one inspection returns several targets and deduplicated exact image/audio bindings in parallel',async()=>{
+  const f=fixture({count:8}),result=await f.invoke('canvas.inspect',{node_ids:f.videos.map(v=>v.id)});
+  assert.equal(f.opens,1);assert.equal(f.peak,4);assert.equal(result.nodes.length,8);assert.equal(result.references.length,2);
+  assert.equal(f.calls.filter(c=>c.name==='read_canvas'&&c.args.nodeId==='sheet').length,1);
+  assert.deepEqual(result.nodes[0].videoSettings,f.videos[0].videoSettings);
+  assert.equal(result.nodes[0].camera,'Slow push.');assert.equal(result.references.find(r=>r.kind==='audio').selections.audio.assetId,'exact-mp3');
+  assert.equal(f.localCalls.filter(c=>c.name!=='projects.get').length,0);
+});
+test('inspection rejects duplicate/excess targets without opening Studio',async()=>{
+  const f=fixture();await assert.rejects(f.invoke('canvas.inspect',{node_ids:['v0','v0']}),/Duplicate/);
+  await assert.rejects(f.invoke('canvas.inspect',{node_ids:Array.from({length:9},(_,i)=>'v'+i)}),/1-8/);assert.equal(f.opens,0);
+});
+test('inspection previews exact bound references inline and refuses unrelated Library assets',async()=>{
+  const f=fixture(),r=await f.invoke('canvas.inspect',{node_ids:['v0'],previews:[{node_id:'sheet',asset_id:'exact-sheet'}]});
+  assert.equal(r.previews[0].asset_id,'exact-sheet');assert.equal(r.preview_content.filter(c=>c.type==='image').length,1);
+  await assert.rejects(f.invoke('canvas.inspect',{node_ids:['v0'],previews:[{node_id:'sheet',asset_id:'unrelated'}]}),/must be selected/);
+  assert.equal(f.calls.filter(c=>c.name==='get_asset').length,1);
+});
+test('inspection rejects changed revisions and does not silently return cached prompts',async()=>{
+  const f=fixture();const original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(async call=>work(async(name,args)=>{const r=await call(name,args);if(args.nodeId)r.revision++;return r;}),allowed);
+  await assert.rejects(f.invoke('canvas.inspect',{node_ids:['v0']}),/revision changed/);
+});
+test('latest run is an explicit unbound candidate and never records or resubmits an operation',async()=>{
+  const f=fixture(),r=await f.invoke('canvas.inspect',{node_ids:['v0'],latest_run:true,include_references:false});
+  assert.equal(r.latest_run_candidate.run.id,'run');assert.match(r.recovery_note,/No receipt was rebound/);assert.equal(r.references.length,0);
+  assert.deepEqual(f.localCalls.map(c=>c.name),['projects.get']);
+});
+test('a reviewed multi-card edit applies once and updates native cache without a full reload',async()=>{
+  const f=fixture(),original=structuredClone(f.project.shots),params={base_revision:1,operation_id:'edit',edits:f.edits()};
+  const preview=await f.invoke('canvas.preview_edits',params);assert.equal(f.project.board_library.boards[0].revision,1);
+  const result=await f.invoke('canvas.apply_edits',{...params,proposal_hash:preview.proposal_hash});
+  assert.equal(result.cached,true);assert.equal(f.opens,2);assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);
+  assert.equal(f.calls.filter(c=>c.name==='read_canvas').length,0);
+  const card=f.project.board_library.boards[0].cards.find(c=>c.id==='v0');
+  assert.equal(card.text,'@klaus waits. Dialogue from @dialogue.');assert.equal(card.selected_asset,'old-0');
+  assert.deepEqual(card.inputs,['sheet','audio']);assert.equal(card.local_shot,'native-v0');assert.equal(card.runs[0].run_id,'prior-v0');
+  assert.deepEqual(f.project.shots,original);
+});
+test('stale native revisions, missing proposal hash and cleared selections fail before write',async()=>{
+  const f=fixture(),params={base_revision:0,operation_id:'edit',edits:f.edits(),proposal_hash:'exact-proposal'};
+  await assert.rejects(f.invoke('canvas.apply_edits',params),/Sync/);
+  await assert.rejects(f.invoke('canvas.apply_edits',{...params,base_revision:1,proposal_hash:''}),/proposal_hash/);
+  await assert.rejects(f.invoke('canvas.preview_edits',{...params,base_revision:1,edits:[{type:'select',id:'v0',selection:null}]}),/confirm_removal/);
+  assert.equal(f.opens,0);
+});
+test('lost edit reply preserves uncertainty and does not mutate native cache or retry',async()=>{
+  const f=fixture({loseReply:true});await assert.rejects(f.invoke('canvas.apply_edits',{base_revision:1,operation_id:'frozen-edit',edits:f.edits(),proposal_hash:'exact-proposal'}),/frozen-edit.*no retry/i);
+  assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);assert.equal(f.localCalls.filter(c=>c.name==='canvas.import_board').length,0);
+  assert.equal(f.project.board_library.boards[0].revision,1);
+});
+test('accepted edit followed by failed cache import returns an honest sync-only recovery',async()=>{
+  const f=fixture({cacheFails:true}),r=await f.invoke('canvas.apply_edits',{base_revision:1,operation_id:'edit',edits:f.edits(),proposal_hash:'exact-proposal'});
+  assert.equal(r.cached,false);assert.equal(r.revision,2);assert.match(r.recovery,/do not submit the edit again/);
+  assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);
+});
+test('bulk output selection verifies each node, coalesces its run and uses one provider edit',async()=>{
+  const f=fixture(),old=structuredClone(f.project.shots),r=await f.invoke('canvas.select_outputs',{operation_id:'choose',selections:[{node_id:'v0',run_id:'run',asset_id:'new-0'},{node_id:'v1',run_id:'run',asset_id:'new-1'}]});
+  assert.equal(r.cached,true);assert.equal(f.opens,1);assert.equal(f.calls.filter(c=>c.name==='get_canvas_run').length,1);
+  assert.equal(f.calls.filter(c=>c.name==='preview_canvas_edits').length,1);assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);
+  assert.equal(f.localCalls.filter(c=>c.name==='canvas.import_board').length,1);assert.deepEqual(f.project.shots,old);
+  assert.deepEqual(f.project.board_library.boards[0].cards.filter(c=>c.kind==='video').map(c=>c.selected_asset),['new-0','new-1']);
+});
+test('cross-node and unfinished outputs cannot be selected',async()=>{
+  const f=fixture();await assert.rejects(f.invoke('canvas.select_outputs',{operation_id:'choose',selections:[{node_id:'v0',run_id:'run',asset_id:'new-1'}]}),/not an output/);
+  f.runs.get('run').run.steps[0].state='submitted';
+  await assert.rejects(f.invoke('canvas.select_outputs',{operation_id:'choose',selections:[{node_id:'v0',run_id:'run',asset_id:'new-0'}]}),/not completed/);
+  assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,0);
+});
+test('native links must exist in the explicit project',async()=>{
+  const f=fixture();await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'edit',edits:f.edits(),links:[{node_id:'v0',shot_id:'foreign'}]}),/another project/);assert.equal(f.opens,0);
+});
+test('scene moves preserve relative positions, native media links and selection geometry',()=>{
+  const f=fixture(),b=mergeBoardEdits(f.board,[{type:'put_scene',scene:{id:'g',name:'Moved sea',position:{x:500,y:600},size:{width:1200,height:900},inputs:[]}}],2);
+  assert.deepEqual(b.cards.find(c=>c.id==='v0').xy,[520,950]);assert.equal(b.cards.find(c=>c.id==='v0').local_shot,'native-v0');
+  assert.equal(f.board.revision,1);assert.deepEqual(f.board.groups[0].xy,[100,200]);
+});
+test('a full sync overlaps reads but stops starting network calls after an outage',async()=>{
+  const f=fixture({count:8});await f.invoke('canvas.sync',{operation_id:'sync'});assert.equal(f.opens,1);assert.equal(f.peak,4);
+  const down=fixture({count:8,failRead:true});await assert.rejects(down.invoke('canvas.sync',{operation_id:'sync'}),/read unavailable/);
+  assert.ok(down.calls.filter(c=>c.name==='read_canvas'&&c.args.nodeId).length<=4);assert.equal(down.localCalls.filter(c=>c.name==='canvas.import_board').length,0);
+});

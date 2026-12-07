@@ -53,6 +53,9 @@ Typed MCP names replace method dots with underscores. `storycraft_command` accep
 `{method,params}`. The current complete schemas are exported by
 `scripts/storycraft-mcp.mjs` and MCP tools/list. Main methods:
 
+- `canvas.inspect/sync`, `canvas.preview_edits/apply_edits` and
+  `canvas.select_outputs`: [bulk authoring and reference review](MCP-WORKFLOW.md).
+- `canvas.quote_batch/run_batch/batch_status`: bounded generation and backoff.
 - `projects.list/get/create/clone/activate`; scenes and shots `create/update`.
 - `concepts.create/graph/update/bind`; `nodes.create/update/connect`; custom categories.
 - `assets.import`: canonical local media under workspace assets or
