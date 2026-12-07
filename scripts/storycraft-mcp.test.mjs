@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { command, tools } from './storycraft-mcp.mjs';
+import { agentTool, command, tools } from './storycraft-mcp.mjs';
 import { mcpSdkDirectory } from './runtime-paths.mjs';
 
 async function fixture(run) {
@@ -39,6 +39,30 @@ test('socket adapter preserves method, params and operation identity', async () 
 
 test('oversized requests fail before connecting', async () => {
   await assert.rejects(command('nodes.update', { prompt: 'x'.repeat(256 * 1024) }, '/not-a-socket'), /256 KiB/);
+});
+
+test('desktop Agent discovers scoped schemas and calls the same native bridge', async () => {
+  await fixture(async (socket, requests) => {
+    const request = { name: 'find_storycraft_tools', args: { query: 'concepts_create' } };
+    const schemas = await agentTool(request, socket);
+    assert.equal(schemas[0].name, 'storycraft_concepts_create');
+    assert.equal(requests.length, 0);
+    const call = {
+      name: 'call_storycraft_tool', project_id: 'pinned-project', operation_id: 'fixture-operation',
+      args: { tool: 'storycraft_concepts_create', arguments: { title: 'Crewed cog' } },
+    };
+    const result = await agentTool(call, socket);
+    assert.deepEqual(result, { method: 'concepts.create', params: {
+      title: 'Crewed cog', project_id: 'pinned-project', operation_id: 'fixture-operation',
+    }});
+    assert.deepEqual(await agentTool({
+      ...call, args: {tool:'storycraft_generation_submit',arguments:{preparation_id:'prep',confirm:true}},
+    }, socket), {method:'generation.submit_desktop',params:{preparation_id:'prep',confirm:true}});
+    for (const tool of ['storycraft_command', 'storycraft_agent_send']) {
+      await assert.rejects(agentTool({...call,args:{tool,arguments:{}}}, socket), /Discover the exact/);
+    }
+    assert.equal(requests.length, 2);
+  });
 });
 
 test('official SDK initializes, lists typed tools and calls generic and typed methods', async () => {

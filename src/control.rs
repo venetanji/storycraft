@@ -760,6 +760,9 @@ impl App {
         let _ = call.reply.send(message);
     }
     pub(super) fn control_command(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if matches!(method, "agent.send" | "agent.status") {
+            return self.agent_mcp_command(method, params);
+        }
         if method == "ui.navigate" {
             let page = match params["page"].as_str().unwrap_or("storyboard") {
                 "storyboard" => {

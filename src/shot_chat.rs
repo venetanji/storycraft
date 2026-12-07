@@ -1,5 +1,5 @@
 //! Native discussion UI and private, per-shot discussion records. These records
-//! do not participate in production snapshots, project import/export, or MCP.
+//! do not participate in production snapshots or project import/export.
 use super::*;
 use agent_responses::{Profile, Turn as ResponsesTurn};
 use codex_chat::{bfl_agent, Action, Handle, Outcome, Update};
@@ -94,6 +94,19 @@ struct Active {
     started: bool,
     stopping: bool,
     route: Option<String>,
+    tool: Option<String>,
+    mcp_turn: Option<McpTurn>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct McpTurn {
+    pub operation_id: String,
+    project_id: String,
+    shot_id: String,
+    message: String,
+    status: String,
+    answer: String,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -303,6 +316,7 @@ impl Chat {
             let snapshot = turn.progress();
             active.started = snapshot.started;
             active.answer = snapshot.answer;
+            active.tool = snapshot.tool;
             if let Some(result) = snapshot.finished {
                 let id = active.id.clone();
                 self.response_turn.take();
@@ -364,13 +378,28 @@ impl Chat {
                 }
             }
             Update::Finished { id, outcome } => {
-                let Some(a) = self.active.take() else { return };
+                let Some(mut a) = self.active.take() else { return };
                 if a.id != id {
                     self.active = Some(a);
                     return;
                 }
+                let external = a.mcp_turn.is_some();
+                if let Some(mut turn) = a.mcp_turn.take() {
+                    turn.answer.clone_from(&a.answer);
+                    turn.status = match outcome {
+                        Outcome::Complete => "completed",
+                        Outcome::Interrupted => "stopped",
+                        Outcome::Failed(_) => "failed",
+                    }.into();
+                    if let Outcome::Failed(error) = outcome {
+                        turn.error = Some(error.into());
+                    }
+                    if store.save_agent_turn(&turn).is_err() {
+                        self.notice = "Could not save the Agent tool receipt.";
+                    }
+                }
                 if let Some(record) = self.records.get_mut(&a.pin) {
-                    if outcome == Outcome::Complete {
+                    if outcome == Outcome::Complete && !external {
                         record.draft.clear();
                     }
                     // Successful exchanges or partial answers are useful history. Unsent
@@ -509,6 +538,7 @@ impl Chat {
         runtime: &tokio::runtime::Runtime,
         pin: &Pin,
         input: String,
+        bridge: Option<agent_mcp::Bridge>,
     ) {
         if self.active.is_some() || !self.configuration_ready() || !self.save(store, pin) {
             return;
@@ -522,6 +552,8 @@ impl Chat {
             started: false,
             stopping: false,
             route: self.route(),
+            tool: None,
+            mcp_turn: None,
         };
         self.notice = "";
         self.turn_notice.take_if(|(shot, _)| shot == pin);
@@ -533,7 +565,7 @@ impl Chat {
             }
             Mode::Responses => {
                 let turn = self.response_credential().and_then(|key| {
-                    ResponsesTurn::start(runtime, &self.responses, &key, input)
+                    ResponsesTurn::start(runtime, &self.responses, &key, input, bridge)
                 });
                 match turn {
                     Ok(turn) => {
@@ -730,6 +762,133 @@ fn envelope(question: &str, context: &Value, c: &Conversation, route: Option<&st
     json!({"pinned_context":context,"previous_messages":history,"question":question}).to_string()
 }
 impl App {
+    pub(super) fn agent_mcp_command(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let id = params["operation_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 200)
+            .ok_or("Supply a stable operation_id.")?;
+        if let Some(mut turn) = self
+            .store
+            .agent_turn(id)
+            .map_err(|_| "Could not read the Agent operation.")?
+        {
+            if method == "agent.send"
+                && (params["project_id"] != turn.project_id
+                    || params["shot_id"] != turn.shot_id
+                    || params["message"] != turn.message)
+            {
+                return Err("That operation ID belongs to a different Agent message.".into());
+            }
+            if turn.status == "accepted" {
+                if let Some(active) = self.chat.active.as_ref().filter(|active| active.id == id) {
+                    turn.answer.clone_from(&active.answer);
+                    turn.status = if active.tool.is_some() {
+                        "running_tool"
+                    } else {
+                        "responding"
+                    }
+                    .into();
+                } else {
+                    turn.status = "interrupted".into();
+                }
+            }
+            return serde_json::to_value(turn).map_err(|e| e.to_string());
+        }
+        if method == "agent.status" {
+            return Err("Agent operation not found.".into());
+        }
+        if self.chat.mode != Mode::Responses || self.controller.is_none() {
+            return Err(
+                "Choose Responses API in Storycraft Agent settings and open its native MCP bridge."
+                    .into(),
+            );
+        }
+        if self.chat.active.is_some() {
+            return Err("The desktop Agent is already responding.".into());
+        }
+        if let Some(problem) = self.chat.configuration_problem() {
+            return Err(problem.into());
+        }
+        if std::env::var_os("STORYCRAFT_OFFLINE_QA").is_some() {
+            return Err("Offline QA does not contact live Responses endpoints.".into());
+        }
+        let project = params["project_id"]
+            .as_str()
+            .and_then(|id| self.w.projects.iter().find(|p| p.id == id))
+            .ok_or("Project not found.")?;
+        let shot = params["shot_id"].as_str().ok_or("Supply the shot ID.")?;
+        let message = params["message"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .ok_or("Supply an Agent message.")?;
+        let pin = (project.id.clone(), shot.to_owned());
+        let context = pinned_context(project, shot, message)?;
+        if !self.chat.prepare_record(&self.store, &pin) {
+            return Err(self.chat.notice.into());
+        }
+        let mut receipt = McpTurn {
+            operation_id: id.into(),
+            project_id: pin.0.clone(),
+            shot_id: pin.1.clone(),
+            message: message.into(),
+            status: "accepted".into(),
+            answer: String::new(),
+            error: None,
+        };
+        let route = self.chat.route();
+        let input = envelope(
+            message,
+            &context,
+            &self.chat.records[&pin],
+            route.as_deref(),
+        );
+        self.store
+            .save_agent_turn(&receipt)
+            .map_err(|_| "Could not reserve the Agent operation.")?;
+        let bridge = agent_mcp::Bridge {
+            root: self.root.clone(),
+            project: pin.0.clone(),
+        };
+        let turn = self.chat.response_credential().and_then(|key| {
+            ResponsesTurn::start(
+                &self.runtime,
+                &self.chat.responses,
+                &key,
+                input,
+                Some(bridge),
+            )
+        });
+        match turn {
+            Ok(turn) => {
+                self.chat.turn_notice.take_if(|(shot, _)| shot == &pin);
+                self.chat.response_turn = Some(turn);
+                self.chat.active = Some(Active {
+                    pin,
+                    id: id.into(),
+                    question: message.into(),
+                    answer: String::new(),
+                    started: false,
+                    stopping: false,
+                    route,
+                    tool: None,
+                    mcp_turn: Some(receipt.clone()),
+                });
+            }
+            Err(error) => {
+                receipt.status = "failed".into();
+                receipt.error = Some(error.into());
+                self.store
+                    .save_agent_turn(&receipt)
+                    .map_err(|_| "Could not save the Agent failure.")?;
+            }
+        }
+        serde_json::to_value(receipt).map_err(|e| e.to_string())
+    }
+
     pub(super) fn agent_settings(&mut self, ui: &mut egui::Ui) {
         interface::settings_section(ui, "Controller", "", |ui| {
             ui.add_enabled_ui(
@@ -1000,6 +1159,8 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.small(if self.chat.mode == Mode::Codex {
                 "Codex · text only"
+            } else if self.controller.is_some() {
+                "Responses API · Storycraft MCP"
             } else {
                 "Responses API · text only"
             });
@@ -1051,6 +1212,8 @@ impl App {
         if let Some(a) = active {
             ui.weak(if a.stopping {
                 "Stopping…"
+            } else if let Some(tool) = &a.tool {
+                tool
             } else if !a.answer.is_empty() {
                 "Receiving reply…"
             } else if a.started {
@@ -1173,7 +1336,11 @@ impl App {
                         let route = self.chat.route();
                         let request =
                             envelope(&draft, &context, &self.chat.records[pin], route.as_deref());
-                        self.chat.send(&self.store, &self.runtime, pin, request);
+                        let bridge = self.controller.as_ref().map(|_| agent_mcp::Bridge {
+                            root: self.root.clone(),
+                            project: pin.0.clone(),
+                        });
+                        self.chat.send(&self.store, &self.runtime, pin, request, bridge);
                         if self.chat.active.is_some() {
                             self.chat.studio.attach_next = false;
                         }
@@ -1227,7 +1394,11 @@ impl App {
                 self.chat.responses.endpoint, self.chat.responses.model
             ));
         }
-        ui.small("Text only. Files, images, and project-wide notes stay local.");
+        if self.chat.mode == Mode::Responses && self.controller.is_some() {
+            ui.small("The provider receives this context and the results of Storycraft tools called in this turn.");
+        } else {
+            ui.small("Only the previewed text and recent exchanges are sent.");
+        }
     }
 
     fn chat_history(&mut self, ui: &mut egui::Ui, project: &str, shot: &mut String) {
@@ -1496,6 +1667,8 @@ mod tests {
                 started: false,
                 stopping: true,
                 route: None,
+                tool: None,
+                mcp_turn: None,
             });
             c.apply(
                 &store,
