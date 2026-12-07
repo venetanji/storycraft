@@ -4016,9 +4016,9 @@ mod production_tests {
         }).unwrap_or_else(||panic!("Missing {label}"));
         assert!(x("List") < x("Graph"));
         assert!(x("Graph") < x("Ship at anchor"));
-        assert!(x("List") < x("Graph"));
+        assert!(x("Graph") < x("Inspector"));
         assert!(app.agent_shot_target().is_some());
-        assert!(app.show_inspector == Some(true));
+        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
         assert!(app.p().jobs.is_empty());
     }
 
