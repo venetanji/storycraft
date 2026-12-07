@@ -200,6 +200,9 @@ pub struct Shot {
     pub title: String,
     pub description: String,
     pub duration: f32,
+    /// An editorial picture gap, not unrendered or missing footage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub black_gap: bool,
     pub asset: Option<String>,
     #[serde(default)]
     pub prompt_ids: Vec<String>,
@@ -227,6 +230,20 @@ pub struct Shot {
     pub continuity: Option<crate::continuity::BoundaryReference>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub concept_variants: std::collections::BTreeMap<String, String>,
+}
+impl Shot {
+    fn carries_shot_content(&self) -> bool {
+        self.asset.is_some()
+            || self.anchor_asset.is_some()
+            || self.video_asset.is_some()
+            || !self.output_assets.is_empty()
+            || !self.prompt_ids.is_empty()
+            || self.use_anchor
+            || self.edit.is_some()
+            || !self.take_edits.is_empty()
+            || self.continuity.is_some()
+            || !self.concept_variants.is_empty()
+    }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Scene {
@@ -426,6 +443,68 @@ impl Project {
             shot.scene = key;
         }
     }
+    /// The old Klaus bridge wrote an assetless synthetic "Black" shot for a
+    /// null source span. Migrate only the documented conform footprint, never
+    /// assume a file, a shot name, or dark pixels mean intentional empty time.
+    pub fn normalize_black_gaps(&mut self) {
+        // Stable UUIDv5 used by selected-cut/replay.py. It survives project
+        // renames and review-note edits but never appears in ordinary projects.
+        const KLAUS_CONFORM_SCENE: &str = "7cc23d09-401e-53c1-b8d9-0e9ae860710e";
+        if !self
+            .scenes
+            .iter()
+            .any(|scene| scene.id == KLAUS_CONFORM_SCENE)
+        {
+            return;
+        }
+        for shot in &mut self.shots {
+            let null_source_id = shot.unit.parse::<u64>().ok().and_then(|unit| {
+                use sha1::{Digest, Sha1};
+                let zero_based = unit.checked_sub(1)?;
+                let mut hash = Sha1::new();
+                hash.update(Uuid::NAMESPACE_URL.as_bytes());
+                hash.update(format!("urn:klaus:selected-cut:conform/{zero_based}/None"));
+                let bytes: [u8; 16] = hash.finalize()[..16].try_into().ok()?;
+                Some(uuid::Builder::from_sha1_bytes(bytes).into_uuid())
+            });
+            if shot.black_gap
+                || shot.title != "Black"
+                || shot.description != "Black"
+                || !matches!(shot.anchor_prompt.as_str(), "" | "Black")
+                || shot.carries_shot_content()
+                || shot.scene != KLAUS_CONFORM_SCENE
+                || Uuid::parse_str(&shot.id)
+                    .ok()
+                    .zip(null_source_id)
+                    .is_none_or(|(actual, synthetic)| actual != synthetic)
+                || self
+                    .jobs
+                    .iter()
+                    .any(|job| job.shot.as_deref() == Some(&shot.id))
+                || self
+                    .nodes
+                    .iter()
+                    .any(|node| node.shot_id.as_deref() == Some(&shot.id))
+            {
+                continue;
+            }
+            let frames = shot
+                .source_status
+                .strip_prefix("FilmCraft frames ")
+                .and_then(|value| value.strip_suffix(" (exclusive)"))
+                .and_then(|value| value.split_once(" to "))
+                .and_then(|(start, end)| end.parse::<u64>().ok()?.checked_sub(start.parse().ok()?));
+            if frames.is_some_and(|frames| {
+                frames > 0
+                    && (frames as f64 / crate::sequence::FPS - f64::from(shot.duration)).abs()
+                        < 0.0001
+            }) {
+                shot.black_gap = true;
+                shot.anchor_prompt.clear();
+            }
+        }
+    }
+
     pub fn scene_title(&self, key: &str) -> &str {
         self.scenes
             .iter()
@@ -450,6 +529,24 @@ impl Project {
             }
             if !s.duration.is_finite() || s.duration <= 0. {
                 anyhow::bail!("Shot {} has invalid duration", s.title);
+            }
+            if s.black_gap
+                && (crate::sequence::frames(f64::from(s.duration)) == 0
+                    || s.carries_shot_content()
+                    || !s.anchor_prompt.is_empty()
+                    || self
+                        .nodes
+                        .iter()
+                        .any(|node| node.shot_id.as_deref() == Some(&s.id))
+                    || self
+                        .jobs
+                        .iter()
+                        .any(|job| job.shot.as_deref() == Some(&s.id)))
+            {
+                anyhow::bail!(
+                    "Black gap {} must be a timed span without shot content",
+                    s.title
+                );
             }
             if s.prompt_ids.iter().any(|p| !prompts.contains(p.as_str())) {
                 anyhow::bail!("Shot {} has missing prompt history", s.title);
@@ -676,7 +773,7 @@ impl Project {
         let title = self
             .shots
             .iter()
-            .find(|s| s.id == shot_id)
+            .find(|s| s.id == shot_id && !s.black_gap)
             .ok_or_else(|| "That storyboard shot no longer exists".to_string())?
             .title
             .clone();

@@ -101,7 +101,7 @@ impl Project {
         let index = self
             .shots
             .iter()
-            .position(|shot| shot.id == shot_id)
+            .position(|shot| shot.id == shot_id && !shot.black_gap)
             .ok_or("Shot not found")?;
         let kind = self
             .shot_outputs(shot_id)
@@ -145,7 +145,7 @@ impl Project {
 
     pub fn normalize_shot_outputs(&mut self) {
         for shot in &mut self.shots {
-            if shot.anchor_prompt.is_empty() {
+            if !shot.black_gap && shot.anchor_prompt.is_empty() {
                 shot.anchor_prompt = shot
                     .description
                     .split("\n\n")

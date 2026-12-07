@@ -2,7 +2,7 @@
 //! do not participate in production snapshots, project import/export, or MCP.
 use super::*;
 use agent_responses::{Profile, Turn as ResponsesTurn};
-use codex_chat::{Action, Handle, Outcome, Update};
+use codex_chat::{bfl_agent, Action, Handle, Outcome, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -93,10 +93,84 @@ struct Active {
 }
 
 #[derive(Default)]
+enum StudioState {
+    #[default]
+    Idle,
+    Checking,
+    NeedSignIn,
+    Waiting(String),
+    Connected,
+    Reading,
+    Failed(&'static str),
+}
+#[derive(Default)]
+struct StudioCatalog {
+    channel: Option<bfl_agent::Channel>,
+    state: StudioState,
+    ids: Vec<String>,
+    attach_next: bool,
+}
+impl StudioCatalog {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+    fn action(&mut self, operation: bfl_agent::Operation) {
+        if self.channel.is_none() {
+            self.channel = Some(bfl_agent::Channel::start());
+        }
+        self.state = if matches!(operation, bfl_agent::Operation::ReadCatalog) {
+            StudioState::Reading
+        } else {
+            StudioState::Checking
+        };
+        self.ids.clear();
+        self.attach_next = false;
+        if !self.channel.as_ref().is_some_and(|c| c.send(operation)) {
+            self.fail("Could not start the Studio connection.");
+        }
+    }
+    fn fail(&mut self, error: &'static str) {
+        self.channel.take();
+        self.ids.clear();
+        self.attach_next = false;
+        self.state = StudioState::Failed(error);
+    }
+    fn update(&mut self) {
+        for _ in 0..16 {
+            match self.channel.as_ref().and_then(bfl_agent::Channel::receive) {
+                Some(bfl_agent::Event::NeedSignIn) => self.state = StudioState::NeedSignIn,
+                Some(bfl_agent::Event::Connected) => self.state = StudioState::Connected,
+                Some(bfl_agent::Event::Authorize(link)) => self.state = StudioState::Waiting(link),
+                Some(bfl_agent::Event::Catalog(ids)) => {
+                    self.ids = ids;
+                    self.state = StudioState::Connected;
+                }
+                Some(bfl_agent::Event::Failed(e)) => {
+                    self.fail(e);
+                    break;
+                }
+                None => break,
+            }
+        }
+    }
+    fn decorate(&self, mode: Mode, context: &mut Value) {
+        if self.attach_next
+            && mode == Mode::Codex
+            && matches!(self.state, StudioState::Connected)
+            && !self.ids.is_empty()
+        {
+            context["bfl_studio_model_catalog"] =
+                json!({"source":"BFL Studio MCP list_models","model_ids":self.ids});
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Chat {
     mode: Mode,
     ready: Ready,
     runtime: Option<Handle>,
+    studio: StudioCatalog,
     response_turn: Option<ResponsesTurn>,
     responses: Profile,
     response_settings: Profile,
@@ -196,6 +270,7 @@ impl Chat {
         }
     }
     pub(super) fn update(&mut self, store: &store::Store) {
+        self.studio.update();
         if let (Some(turn), Some(active)) = (&self.response_turn, &mut self.active) {
             let snapshot = turn.progress();
             active.started = snapshot.started;
@@ -522,8 +597,77 @@ impl App {
             );
         });
         interface::settings_section(ui, "Connection", "", |ui| self.agent_connection(ui));
+        interface::settings_section(ui, "BFL Studio", "Read-only model catalog", |ui| {
+            self.studio_catalog_settings(ui)
+        });
     }
 
+    fn studio_catalog_settings(&mut self, ui: &mut egui::Ui) {
+        use bfl_agent::Operation;
+        let studio = &mut self.chat.studio;
+        ui.label("Sign in separately to check which FLUX models Studio offers. This connection cannot upload files or generate media.");
+        ui.add_space(7.);
+        match &studio.state {
+            StudioState::Idle | StudioState::NeedSignIn | StudioState::Failed(_) => {
+                if let StudioState::Failed(message) = studio.state {
+                    ui.small(message);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Sign in to BFL Studio").clicked() {
+                        studio.action(Operation::SignIn);
+                    }
+                    if ui.button("Check connection").clicked() {
+                        studio.action(Operation::Check);
+                    }
+                });
+            }
+            StudioState::Checking => {
+                ui.label("Checking Studio connection…");
+                if ui.button("Cancel").clicked() {
+                    studio.reset();
+                }
+            }
+            StudioState::Waiting(link) => {
+                ui.label("Open the official Black Forest Labs authorization page. Only model catalog access is requested.");
+                ui.hyperlink_to("Continue on bfl-studio.preview.bfl.ai", link);
+                if ui.button("Cancel sign-in").clicked() {
+                    studio.reset();
+                }
+            }
+            StudioState::Connected | StudioState::Reading => {
+                ui.label(if matches!(studio.state, StudioState::Reading) {
+                    "Reading BFL Studio catalog…"
+                } else {
+                    "Connected · models only"
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            matches!(studio.state, StudioState::Connected),
+                            egui::Button::new("Read model catalog"),
+                        )
+                        .clicked()
+                    {
+                        studio.action(Operation::ReadCatalog);
+                    }
+                    if ui.button("Close connection").clicked() {
+                        studio.reset();
+                    }
+                });
+                if !studio.ids.is_empty() {
+                    ui.label(format!(
+                        "{} models available to include in a Codex discussion.",
+                        studio.ids.len()
+                    ));
+                    ui.collapsing("Show model IDs", |ui| {
+                        ui.label(studio.ids.join(", "));
+                    });
+                }
+            }
+        }
+        ui.small("Only Codex chat can include the catalog. The separately reviewed media queue is unchanged.");
+        ui.small("To revoke a saved grant, use your BFL account settings.");
+    }
     fn agent_connection(&mut self, ui: &mut egui::Ui) {
         if self.chat.mode == Mode::Responses {
             self.responses_settings(ui);
@@ -729,7 +873,19 @@ impl App {
             self.chat.records.get_mut(&pin).unwrap().draft = draft.clone();
             self.chat.save(&self.store, &pin);
         }
-        let context = pinned_context(self.p(), shot, &draft);
+        if self.chat.mode == Mode::Codex && !self.chat.studio.ids.is_empty() {
+            ui.add_enabled(
+                !own_busy,
+                egui::Checkbox::new(
+                    &mut self.chat.studio.attach_next,
+                    "Include BFL Studio model catalog",
+                ),
+            );
+        }
+        let context = pinned_context(self.p(), shot, &draft).map(|mut context| {
+            self.chat.studio.decorate(self.chat.mode, &mut context);
+            context
+        });
         match &context {
             Ok(snapshot) => {
                 ui.collapsing("Context sent with this message",|ui|{
@@ -781,6 +937,9 @@ impl App {
                     route.as_deref(),
                 );
                 self.chat.send(&self.store, &self.runtime, &pin, request);
+                if self.chat.active.is_some() {
+                    self.chat.studio.attach_next = false;
+                }
             }
         }
 
@@ -1127,6 +1286,28 @@ mod tests {
         assert!(output.contains("Same provider"));
         assert!(!output.contains("Codex private"));
         assert!(!output.contains("Other model"));
+    }
+    #[test]
+    fn studio_catalog_is_attached_only_by_opted_in_codex_discussion() {
+        let mut studio = StudioCatalog {
+            ids: vec!["flux-3-omni".into()],
+            state: StudioState::Connected,
+            ..Default::default()
+        };
+        let mut c = json!({"shot":{"id":"A"}});
+        studio.decorate(Mode::Codex, &mut c);
+        assert!(c.get("bfl_studio_model_catalog").is_none());
+        studio.attach_next = true;
+        studio.decorate(Mode::Responses, &mut c);
+        studio.decorate(Mode::External, &mut c);
+        assert!(c.get("bfl_studio_model_catalog").is_none());
+        studio.decorate(Mode::Codex, &mut c);
+        assert_eq!(
+            c["bfl_studio_model_catalog"]["model_ids"],
+            json!(["flux-3-omni"])
+        );
+        studio.reset();
+        assert!(studio.ids.is_empty() && !studio.attach_next);
     }
     fn initial_question() -> String {
         "A draft that must survive".into()

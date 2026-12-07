@@ -59,3 +59,8 @@ Sequencer preloads up to two upcoming video takes at their trim-in while the
 current cut plays. A missing take does not stop the transport. The first clip
 after a cold open or jump can still wait for the decoder; no source media is
 rewritten.
+
+The shot workspace shows the viewer before the take strip and reserves room
+for the take controls below it. Selecting a thumbnail only previews the take;
+**Use in cut** remains the separate editing action. With no media, the empty
+message sits next to the Generate action instead of filling the canvas.

@@ -24,14 +24,6 @@ pub(super) enum StoryboardView {
     Generations,
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum OutputFilter {
-    #[default]
-    All,
-    Images,
-    Videos,
-}
-
 #[derive(Default)]
 pub(super) struct UiState {
     pub story: crate::storyworld::StoryUi,
@@ -40,7 +32,6 @@ pub(super) struct UiState {
     pub composer: Option<crate::regenerate::ComposerSnapshot>,
     pub shot_media: ShotMedia,
     pub storyboard_view: StoryboardView,
-    pub output_filter: OutputFilter,
     pub settings_open: bool,
     pub shot_search: String,
     pub preview_output: Option<(String, String)>,
@@ -167,125 +158,140 @@ enum Icon {
     Import,
 }
 
+/// One optical grid and stroke weight across the desktop chrome. The icons
+/// follow the FigCraft roles: film, edit tracks, relationships, folder, gear.
 fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale: f32) {
-    let s = Stroke::new(1.5_f32, color);
+    let stroke = Stroke::new(1.4_f32, color);
     let point = |x: f32, y: f32| center + Vec2::new(x, y) * scale;
-    let line = |a: (f32, f32), b: (f32, f32)| {
-        p.line_segment([point(a.0, a.1), point(b.0, b.1)], s);
+    let path = |points: &[(f32, f32)]| {
+        p.line(points.iter().map(|&(x, y)| point(x, y)).collect(), stroke);
     };
-    let outline = |a: (f32, f32), b: (f32, f32)| {
+    let box_at = |a: (f32, f32), b: (f32, f32)| {
         p.rect_stroke(
             Rect::from_min_max(point(a.0, a.1), point(b.0, b.1)),
             2,
-            s,
+            stroke,
             egui::StrokeKind::Inside,
         );
     };
+    let circle = |x, y, radius| p.circle_stroke(point(x, y), radius * scale, stroke);
     match icon {
         Icon::Close => {
-            line((-6., -6.), (6., 6.));
-            line((6., -6.), (-6., 6.));
+            path(&[(-5., -5.), (5., 5.)]);
+            path(&[(-5., 5.), (5., -5.)]);
         }
         Icon::Back | Icon::Forward => {
             let d = if matches!(icon, Icon::Back) { -1. } else { 1. };
-            line((-7. * d, 0.), (7. * d, 0.));
-            line((7. * d, 0.), (1. * d, -6.));
-            line((7. * d, 0.), (1. * d, 6.));
+            path(&[(-7. * d, 0.), (7. * d, 0.)]);
+            path(&[(2. * d, -5.), (7. * d, 0.), (2. * d, 5.)]);
         }
         Icon::Agent => {
-            p.line(
-                vec![
-                    point(-8., -7.),
-                    point(8., -7.),
-                    point(8., 5.),
-                    point(-1., 5.),
-                    point(-6., 9.),
-                    point(-6., 5.),
-                    point(-8., 5.),
-                    point(-8., -7.),
-                ],
-                s,
-            );
-            line((-4., -2.), (4., -2.));
-            line((-4., 1.), (1., 1.));
+            path(&[
+                (-7., -6.),
+                (7., -6.),
+                (8., -5.),
+                (8., 4.),
+                (7., 5.),
+                (-2., 5.),
+                (-6., 8.),
+                (-6., 5.),
+                (-7., 5.),
+                (-8., 4.),
+                (-8., -5.),
+                (-7., -6.),
+            ]);
+            path(&[(-4., -2.), (4., -2.)]);
+            path(&[(-4., 1.), (1., 1.)]);
         }
         Icon::Import => {
-            line((0., -9.), (0., 3.));
-            line((-4., -1.), (0., 3.));
-            line((4., -1.), (0., 3.));
-            p.line(
-                vec![point(-8., 1.), point(-8., 8.), point(8., 8.), point(8., 1.)],
-                s,
-            );
+            path(&[(0., -8.), (0., 3.)]);
+            path(&[(-4., -1.), (0., 3.), (4., -1.)]);
+            path(&[
+                (-8., 2.),
+                (-8., 7.),
+                (-7., 8.),
+                (7., 8.),
+                (8., 7.),
+                (8., 2.),
+            ]);
         }
         Icon::Board => {
-            outline((-9., -9.), (9., 9.));
-            line((-3., -9.), (-3., 9.));
-            line((3., -9.), (3., 9.));
-            line((-9., -3.), (9., -3.));
-            line((-9., 3.), (9., 3.));
+            box_at((-9., -7.5), (9., 7.5));
+            path(&[(-5., -7.), (-5., 7.)]);
+            path(&[(5., -7.), (5., 7.)]);
+            for y in [-3.5, 3.5] {
+                path(&[(-8., y), (-5., y)]);
+                path(&[(5., y), (8., y)]);
+            }
         }
         Icon::Concepts => {
-            line((-4., 3.), (-1., -3.));
-            line((3., -4.), (6., 1.));
-            line((-3., 5.), (5., 4.));
-            for (x, y) in [(-6., 5.), (0., -6.), (7., 4.)] {
-                p.circle_filled(point(x, y), 3. * scale, PANEL);
-                p.circle_stroke(point(x, y), 3. * scale, s);
+            path(&[(0., -3.5), (0., 0.), (-5.5, 0.), (-5.5, 3.)]);
+            path(&[(0., 0.), (5.5, 0.), (5.5, 3.)]);
+            for (x, y) in [(0., -6.), (-5.5, 5.5), (5.5, 5.5)] {
+                circle(x, y, 2.5);
             }
         }
         Icon::Generate => {
-            line((0., -10.), (2., -2.));
-            line((2., -2.), (10., 0.));
-            line((10., 0.), (2., 2.));
-            line((2., 2.), (0., 10.));
-            line((0., 10.), (-2., 2.));
-            line((-2., 2.), (-10., 0.));
-            line((-10., 0.), (-2., -2.));
-            line((-2., -2.), (0., -10.));
+            let arc = (0..=16)
+                .map(|i| {
+                    let angle = (-32. + 300. * i as f32 / 16.).to_radians();
+                    (6.5 * angle.cos(), 6.5 * angle.sin())
+                })
+                .collect::<Vec<_>>();
+            path(&arc);
+            path(&[(-1., -9.), (-0.23, -6.5), (-3.5, -4.2)]);
         }
         Icon::Library => {
-            line((-10., -5.), (-3., -5.));
-            line((-3., -5.), (0., -2.));
-            line((0., -2.), (10., -2.));
-            line((10., -2.), (8., 8.));
-            line((8., 8.), (-10., 8.));
-            line((-10., 8.), (-10., -5.));
+            path(&[
+                (-8., 7.),
+                (-9., 6.),
+                (-9., -6.),
+                (-8., -7.),
+                (-3., -7.),
+                (-1., -4.),
+                (8., -4.),
+                (9., -3.),
+                (9., 6.),
+                (8., 7.),
+                (-8., 7.),
+            ]);
         }
         Icon::Sequence => {
-            outline((-10., -7.), (10., 8.));
-            line((-10., -2.), (10., -2.));
-            line((-6., -7.), (-2., -2.));
-            line((1., -7.), (5., -2.));
-            line((-3., 1.), (3., 3.));
-            line((3., 3.), (-3., 5.));
-            line((-3., 5.), (-3., 1.));
+            path(&[(-9., -4.), (9., -4.)]);
+            path(&[(-9., 4.), (9., 4.)]);
+            path(&[(-1., -8.), (-1., 8.)]);
+            box_at((-7., -6.), (-3., -2.));
+            box_at((3., 2.), (7., 6.));
         }
         Icon::Settings => {
-            for (x, y) in [(-7., -3.), (0., 4.), (7., -5.)] {
-                line((x, -9.), (x, 9.));
-                p.circle_filled(point(x, y), 3. * scale, PANEL);
-                p.circle_stroke(point(x, y), 3. * scale, s);
+            let mut teeth = Vec::with_capacity(33);
+            for i in 0..32 {
+                let theta = (i as f32 * std::f32::consts::TAU / 32.) - std::f32::consts::FRAC_PI_2;
+                let r = if i % 4 >= 2 { 8.3 } else { 6.6 };
+                teeth.push((theta.cos() * r, theta.sin() * r));
             }
+            teeth.push(teeth[0]);
+            path(&teeth);
+            circle(0., 0., 2.7);
         }
         Icon::Outline | Icon::Inspector => {
-            outline((-10., -8.), (10., 8.));
-            let x = if matches!(icon, Icon::Outline) {
-                -3.
+            box_at((-9., -7.), (9., 7.));
+            let d = if matches!(icon, Icon::Outline) {
+                -1.
             } else {
-                3.
+                1.
             };
-            line((x, -8.), (x, 8.));
+            path(&[(2.5 * d, -6.5), (2.5 * d, 6.5)]);
+            for y in [-3., 0., 3.] {
+                path(&[(4.5 * d, y), (6.8 * d, y)]);
+            }
         }
         Icon::Image => {
-            outline((-12., -10.), (12., 10.));
-            p.circle_stroke(point(-5., -3.), 2.5 * scale, s);
-            line((-10., 7.), (-2., 0.));
-            line((-2., 0.), (3., 4.));
-            line((3., 4.), (7., 0.));
-            line((7., 0.), (11., 5.));
+            box_at((-9., -7.5), (9., 7.5));
+            circle(-3.7, -2.6, 1.55);
+            path(&[(-8., 6.), (-2., 0.), (1., 3.), (4.5, -0.5), (8., 3.)]);
         }
-    }
+    };
 }
 
 fn action_row(
@@ -867,6 +873,7 @@ impl App {
                                             .iter()
                                             .filter(|s| {
                                                 s.scene == scene.id
+                                                    && !s.black_gap
                                                     && (scene_matches
                                                         || s.title.to_lowercase().contains(&query))
                                             })
@@ -2062,8 +2069,9 @@ impl App {
             .show(ui, |ui| {
                 if !self.p().jobs.is_empty() {
                     ui.heading("Generation activity");
+                    ui.add_space(5.);
                     self.jobs(ui);
-                    ui.add_space(18.);
+                    ui.add_space(10.);
                 }
                 if assets.is_empty() {
                     empty_state(
@@ -2284,8 +2292,7 @@ impl App {
                     .as_ref()
                     .and_then(|id| self.p().shots.iter().find(|shot| &shot.id == id))
                 {
-                    ui.add_sized(
-                        [ui.available_width(), 32.],
+                    ui.add(
                         egui::Label::new(RichText::new(&shot.title).size(21.).strong()).truncate(),
                     )
                     .on_hover_text(&shot.title);
@@ -2444,144 +2451,95 @@ impl App {
                 self.open_scene_preview(&shot.scene);
             }
         });
-        ui.add_space(4.);
         let outputs: Vec<_> = self
             .p()
             .shot_outputs(&shot.id)
             .into_iter()
             .cloned()
             .collect();
-        ui.horizontal(|ui| {
-            ui.strong("Takes");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let editing = self.ui.regen.as_ref().is_some_and(|(_, id)| id == &shot.id);
-                let label = if shot.video_asset.is_some() {
-                    "Regenerate"
-                } else {
-                    "Generate take"
-                };
-                if !editing
-                    && action_row(
-                        ui,
-                        Vec2::new(133., 32.),
-                        Icon::Generate,
-                        label,
-                        Some(label),
-                        false,
-                        true,
-                    )
-                    .clicked()
-                {
-                    if let Some(index) = self.p().shots.iter().position(|s| s.id == shot.id) {
-                        self.stage_shot_generation(index, Kind::Video);
-                    }
-                }
-            });
-        });
-        if let Some(job) = self
-            .p()
-            .jobs
-            .iter()
-            .rev()
-            .find(|j| j.shot.as_ref() == Some(&shot.id))
-        {
-            ui.small(if job.status == "awaiting_agent" {
-                "Waiting for external Studio agent".into()
-            } else {
-                format!("Latest request: {}", job.status_label())
-            });
-        }
-        ui.separator();
-        let filtered: Vec<_> = outputs.iter().collect();
+        let takes: Vec<_> = outputs.iter().collect();
         let mut preview_id = self
             .ui
             .preview_output
             .as_ref()
-            .filter(|(id, asset)| id == &shot.id && filtered.iter().any(|a| &a.id == asset))
+            .filter(|(id, asset)| id == &shot.id && takes.iter().any(|a| &a.id == asset))
             .map(|(_, asset)| asset.clone())
             .or_else(|| {
-                filtered
+                takes
                     .iter()
                     .find(|a| a.kind == Kind::Video && Some(&a.id) == shot.video_asset.as_ref())
                     .or_else(|| {
-                        filtered
+                        takes
                             .iter()
                             .find(|a| Some(&a.id) == shot.anchor_asset.as_ref())
                     })
-                    .or_else(|| filtered.last())
+                    .or_else(|| takes.last())
                     .map(|a| a.id.clone())
             });
-        let previous_preview = preview_id.clone();
-        if filtered.len() > 1 {
-            self.shot_take_strip(ui, &shot, &filtered, &mut preview_id);
-        }
-        let output = filtered
-            .iter()
-            .find(|a| Some(&a.id) == preview_id.as_ref())
-            .map(|a| (*a).clone());
-        if preview_id != previous_preview {
-            self.ui.preview_output = preview_id.map(|asset| (shot.id.clone(), asset));
-        }
-        if let Some(asset) = output {
-            ui.add_space(8.);
-            egui::ScrollArea::vertical()
-                .id_salt(("shot_output", &shot.id))
-                .show(ui, |ui| {
-                    let selected = if asset.kind == Kind::Video {
-                        shot.video_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
-                    } else {
-                        shot.anchor_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(if selected { "In cut" } else { "Previewing take" }).size(12.).color(MUTED))
-                            .on_hover_text(&asset.name);
-                        if !selected {
-                            let label = if asset.kind == Kind::Video { "Use in cut" } else { "Use as anchor" };
-                            if ui.button(label).clicked() {
-                                self.notice = match self.pm().select_shot_output(&shot.id, &asset.id) {
-                                    Ok(()) => {
-                                        self.ui.preview_output = None;
-                                        if asset.kind == Kind::Video {
-                                        "Selected video for this shot. Review its source range before export.".into()
-                                    } else {
-                                        "Selected anchor image for this shot.".into()
-                                    }
-                                    },
-                                    Err(error) => error,
-                                };
-                            }
+        let before = preview_id.clone();
+        let output = outputs.iter().find(|a| Some(&a.id) == preview_id.as_ref());
+        // Reserve enough room for a complete take thumbnail, its label and
+        // promotion controls before sizing the viewer, not after scrolling.
+        let viewer_height = (ui.available_height() - 212.).clamp(104., 520.);
+        ui.add_space(4.);
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt(("shot_output", &shot.id)).show(ui, |ui| {
+            if let Some(asset) = output {
+                ui.add_space(8.);
+                let width = ui.available_width().min(viewer_height * 16. / 9.);
+                if asset.kind == Kind::Video {
+                    self.video_preview(ui, asset, Vec2::new(width, viewer_height));
+                } else {
+                    frame_preview(ui, Some(asset), width);
+                }
+                ui.add_space(12.);
+            }
+            ui.horizontal(|ui| {
+                ui.strong("Takes");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let editing = self.ui.regen.as_ref().is_some_and(|(_, id)| id == &shot.id);
+                    let label = if shot.video_asset.is_some() { "Regenerate" } else { "Generate take" };
+                    if !editing && action_row(ui, Vec2::new(133., 32.), Icon::Generate, label,
+                        Some(label), false, true).clicked() {
+                        if let Some(index) = self.p().shots.iter().position(|s| s.id == shot.id) {
+                            self.stage_shot_generation(index, Kind::Video);
                         }
-                        if asset.kind != Kind::Video && ui.small_button("Open original").clicked() {
-                            self.open_output(&asset.path);
-                        }
-                    });
-                    let width = ui.available_width();
-                    if asset.kind == Kind::Video {
-                        self.video_preview(
-                            ui,
-                            &asset,
-                            Vec2::new(width, (ui.available_height() - 62.).max(100.)),
-                        );
-                    } else {
-                        frame_preview(ui, Some(&asset), width);
                     }
                 });
-        } else {
-            let (title, body) = match self.ui.output_filter {
-                OutputFilter::Images => (
-                    "No anchor image yet",
-                    "Choose Image in the inspector to create this shot's anchor.",
-                ),
-                OutputFilter::Videos => (
-                    "No video generated yet",
-                    "Choose Video in the inspector to generate this shot.",
-                ),
-                OutputFilter::All => (
-                    "No outputs generated yet",
-                    "Generate the first take for this shot.",
-                ),
-            };
-            empty_state(ui, title, body, Icon::Image);
+            });
+            if let Some(job) = self.p().jobs.iter().rev().find(|j| j.shot.as_ref() == Some(&shot.id)) {
+                ui.small(if job.status == "awaiting_agent" { "Waiting for Studio agent".into() }
+                    else { format!("Latest request: {}", job.status_label()) });
+            }
+            if !takes.is_empty() {
+                ui.add_space(3.);
+                self.shot_take_strip(ui, &shot, &takes, &mut preview_id);
+            } else {
+                ui.label(RichText::new("No takes yet. Generate one to preview it here.").color(MUTED));
+            }
+            if let Some(asset) = outputs.iter().find(|a| Some(&a.id) == preview_id.as_ref()) {
+                let selected = if asset.kind == Kind::Video {
+                    shot.video_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
+                } else {
+                    shot.anchor_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(if selected {
+                        if asset.kind == Kind::Video { "In cut" } else { "Selected anchor" }
+                    } else { "Preview only" }).size(12.).color(MUTED)).on_hover_text(&asset.name);
+                    if !selected && ui.button(if asset.kind == Kind::Video { "Use in cut" } else { "Use as anchor" }).clicked() {
+                        self.notice = match self.pm().select_shot_output(&shot.id, &asset.id) {
+                            Ok(()) if asset.kind == Kind::Video => "Selected video for this shot. Review its source range before export.".into(),
+                            Ok(()) => "Selected anchor image for this shot.".into(),
+                            Err(error) => error,
+                        };
+                    }
+                    if asset.kind != Kind::Video && ui.button("Open original").clicked() { self.open_output(&asset.path); }
+                });
+            }
+        });
+        if preview_id != before {
+            self.ui.preview_output = preview_id.map(|asset| (shot.id.clone(), asset));
         }
     }
 
@@ -2974,6 +2932,67 @@ mod production_tests {
             collect(&shape.shape, &mut text);
         }
         text
+    }
+
+    #[test]
+    fn intentional_black_gap_is_not_a_production_outline_shot() {
+        let (_dir, ctx, mut app) = fixture();
+        app.add_scene();
+        let scene = app.visible_scenes()[0].id.clone();
+        app.pm().shots.extend([
+            Shot {
+                id: "editorial-gap".into(),
+                scene: scene.clone(),
+                title: "Black gap".into(),
+                duration: 1.,
+                black_gap: true,
+                ..Default::default()
+            },
+            Shot {
+                id: "night".into(),
+                scene,
+                title: "Night exterior".into(),
+                duration: 2.,
+                ..Default::default()
+            },
+        ]);
+        app.page = Page::Storyboard;
+        app.show_outline = Some(true);
+        let labels = outline_text(&ctx, &mut app);
+        assert!(!labels.iter().any(|label| label == "Black gap"));
+        assert!(labels.iter().any(|label| label == "Night exterior"));
+    }
+
+    #[test]
+    fn empty_generations_message_stays_below_take_actions() {
+        let (_dir, ctx, mut app) = fixture();
+        app.add_scene();
+        app.add_shot();
+        app.ui.storyboard_view = StoryboardView::Generations;
+        for width in [742., 1536.] {
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 620.))),
+                ..Default::default()
+            };
+            let mut draw = |ctx: &egui::Context| {
+                app.header(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.storyboard(ui));
+            };
+            let _ = ctx.run(input(), &mut draw);
+            let output = ctx.run(input(), draw);
+            let positions = |title: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == title => Some(text.pos.y),
+                    _ => None,
+                })
+            };
+            let takes = positions("Takes").unwrap();
+            let empty = positions("No takes yet. Generate one to preview it here.").unwrap();
+            assert!(
+                empty > takes && empty - takes < 55.,
+                "take section must not leave a blank panel"
+            );
+        }
     }
 
     #[test]

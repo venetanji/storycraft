@@ -32,19 +32,21 @@ impl Project {
             shots: self
                 .shots
                 .iter()
-                .filter(|s| s.scene == scene_id)
+                .filter(|s| s.scene == scene_id && !s.black_gap)
                 .map(|s| (s.id.clone(), s.description.clone()))
                 .collect(),
         })
     }
     fn apply_writing(&mut self, scene_id: &str, rev_id: &str) -> Result<(), String> {
         let current = self.scene_writing(scene_id).ok_or("Scene not found")?;
-        let rev = self
+        let mut rev = self
             .scene_revisions
             .get(scene_id)
             .and_then(|rows| rows.iter().find(|r| r.id == rev_id))
             .cloned()
             .ok_or("Draft not found")?;
+        rev.shots
+            .retain(|id, _| !self.shots.iter().any(|s| &s.id == id && s.black_gap));
         if current.shots.keys().ne(rev.shots.keys()) {
             return Err(
                 "The scene’s shots changed. Keep this draft for reference and start a new one."
@@ -68,7 +70,11 @@ impl Project {
         let s = self.scenes.iter_mut().find(|s| s.id == scene_id).unwrap();
         s.title = rev.title;
         s.description = rev.description;
-        for shot in self.shots.iter_mut().filter(|s| s.scene == scene_id) {
+        for shot in self
+            .shots
+            .iter_mut()
+            .filter(|s| s.scene == scene_id && !s.black_gap)
+        {
             shot.description = rev.shots[&shot.id].clone();
         }
         Ok(())

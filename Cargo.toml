@@ -13,6 +13,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "process"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+sha1 = "0.10"
 rfd = "0.15"
 directories = "6"
 anyhow = "1"

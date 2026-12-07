@@ -56,7 +56,7 @@ pub(super) fn build_prepared(
         let shot = project
             .shots
             .iter()
-            .find(|s| s.id == shot_id)
+            .find(|s| s.id == shot_id && !s.black_gap)
             .ok_or("Shot not found")?;
         let prompt = if kind == Kind::Image {
             &shot.anchor_prompt
@@ -846,7 +846,7 @@ impl App {
         let shots: Vec<_> = project
             .shots
             .iter()
-            .filter(|s| scenes.contains(s.scene.as_str()))
+            .filter(|s| !s.black_gap && scenes.contains(s.scene.as_str()))
             .collect();
         if shots.is_empty() {
             return Err("No shots in selected scene or collection".into());
@@ -1079,6 +1079,16 @@ impl App {
         let timeline = sequence::Timeline::new(&shots, &project.assets);
         let mut clips = Vec::new();
         for clip in timeline.clips {
+            if clip.black_gap {
+                if alternate.is_some() {
+                    return Err("Dialogue auditions require a selected video take".into());
+                }
+                clips.push(
+                    json!({"shot_id": clip.shot_id, "title":clip.title, "kind":"BlackGap",
+                    "source_start":0., "duration":clip.timeline_duration()}),
+                );
+                continue;
+            }
             let media = clip
                 .video
                 .or(clip.anchor)
