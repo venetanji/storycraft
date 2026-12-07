@@ -137,13 +137,7 @@ impl App {
                                         .chain(&input.references)
                                     {
                                         ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::Image::from_uri(format!(
-                                                    "file://{}",
-                                                    r.path.display()
-                                                ))
-                                                .fit_to_exact_size(Vec2::new(56., 40.)),
-                                            );
+                                            interface::reference_preview(ui, &r.path.to_string_lossy(), Vec2::new(88., 60.));
                                             ui.label(format!("@{} · {}", r.name, r.role));
                                         });
                                     }
@@ -196,7 +190,7 @@ impl App {
                 if ui
                     .add_enabled(
                         valid && !pending && !blocked && occupied.is_none(),
-                        egui::Button::new(if pending {
+                        interface::primary_button(if pending {
                             "Checking inputs…"
                         } else {
                             "Generate new take"

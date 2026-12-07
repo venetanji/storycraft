@@ -56,8 +56,9 @@ impl App {
             }
             self.ui.story.record = None;
         }
-        ui.heading("Concepts");
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Concepts");
+            ui.add_space(8.);
             ui.selectable_value(&mut self.ui.story.graph, false, "List");
             ui.selectable_value(&mut self.ui.story.graph, true, "Story graph");
         });
@@ -65,7 +66,7 @@ impl App {
             self.story_graph(ui);
             return;
         }
-        ui.small("Backstories, media and reference variants for the production.");
+        ui.separator();
         ui.add_space(8.);
         let categories = self.p().concept_categories();
         if !categories.iter().any(|c| c.id == self.design.category) {
@@ -95,7 +96,6 @@ impl App {
             .cloned()
             .unwrap();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Import saved concepts").on_hover_text("Review saved image prompts, category mappings and grouped identities before creating their graphs").clicked(){self.design.import_mapping=crate::concept_import::default_mapping(self.p());self.design.import_review=true;}
             ui.menu_button("New concept", |ui| {
                 for (workflow, label) in [
                     (ConceptWorkflow::Blank, "Blank canvas"),
@@ -122,139 +122,164 @@ impl App {
                         ui.close_menu();
                     }
                 }
-            });
-            ui.menu_button("From saved prompt", |ui| {
-                let prompts = self.p().prompts.iter().filter(|p|crate::concept_import::eligible(self.p(),p)).cloned().collect::<Vec<_>>();
-                if prompts.is_empty() {
-                    ui.label("No saved prompts in this project.");
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(280.)
-                    .show(ui, |ui| {
-                        for prompt in prompts {
-                            if ui
-                                .add(
-                                    egui::Button::new(format!(
-                                        "{} / {}",
-                                        prompt.title, prompt.category
-                                    ))
-                                    .wrap(),
-                                )
-                                .clicked()
-                            {
-                                self.checkpoint();
-                                if let Ok(id) = self.pm().add_concept_in_category(&category.id) {
-                                    if let Some(node) =
-                                        self.pm().nodes.iter_mut().find(|n| n.id == id)
-                                    {
-                                        node.title = prompt.title.clone();
-                                        node.source_prompt_ids=vec![prompt.id.clone()];
-                                    }
-                                    if let Err(error) =
-                                        self.pm().create_concept_graph(&id, ConceptWorkflow::Simple)
-                                    {
-                                        self.notice = error;
-                                    }
-                                    self.open_concept_graph(&id);
-                                    let generator = self
-                                        .p()
-                                        .nodes
-                                        .iter()
-                                        .find(|n| {
-                                            n.graph_scope.as_deref() == Some(id.as_str())
-                                                && n.design_role == Some(DesignRole::Generator)
-                                        })
-                                        .map(|n| n.id.clone());
-                                    if let Some(key) = generator {
-                                        self.pm()
-                                            .nodes
-                                            .iter_mut()
-                                            .find(|n| n.id == key)
-                                            .unwrap()
-                                            .prompt = prompt.text;
-                                        self.selected = Some(key);
-                                    }
-                                }
-                                ui.close_menu();
-                            }
-                        }
-                    });
-            });
-            if ui
-                .button("Project graph")
-                .on_hover_text("Open the preserved global graph and concept-to-shot bindings")
-                .clicked()
-            {
-                self.design.view = DesignView::Project;
-                self.selected = None;
-                self.selected_edge = None;
-                self.design.fit_requested = true;
-            }
-            ui.menu_button("Categories", |ui| {
-                ui.label("New category");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.design.category_name)
-                        .hint_text("Category name"),
-                );
-                egui::ComboBox::from_id_salt("new_category_role")
-                    .selected_text(self.design.category_kind.label())
-                    .show_ui(ui, |ui| {
-                        for kind in ConceptKind::ALL {
-                            ui.selectable_value(&mut self.design.category_kind, kind, kind.label());
-                        }
-                    });
-                ui.label(
-                    RichText::new("The role guides generation; the category name is yours.")
-                        .small(),
-                );
-                if ui
-                    .add_enabled(
-                        !self.design.category_name.trim().is_empty(),
-                        egui::Button::new("Add category"),
-                    )
-                    .clicked()
-                {
-                    let definition = DesignCategory {
-                        id: id(),
-                        name: self.design.category_name.trim().into(),
-                        kind: self.design.category_kind,
-                        workflow: None,
-                    };
-                    self.checkpoint();
-                    match self.pm().upsert_design_category(definition.clone()) {
-                        Ok(()) => {
-                            self.design.category = definition.id;
-                            self.design.category_name.clear();
-                        }
-                        Err(error) => self.notice = error,
-                    }
-                    ui.close_menu();
-                }
                 ui.separator();
-                ui.label("Rename current category");
-                let rename_id = egui::Id::new(("category_rename", &category.id));
-                let mut name = ui.ctx().data_mut(|d| {
-                    d.get_temp::<String>(rename_id)
-                        .unwrap_or_else(|| category.name.clone())
+                ui.menu_button("From saved prompt", |ui| {
+                    let prompts = self
+                        .p()
+                        .prompts
+                        .iter()
+                        .filter(|p| crate::concept_import::eligible(self.p(), p))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if prompts.is_empty() {
+                        ui.label("No saved prompts in this project.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(280.)
+                        .show(ui, |ui| {
+                            for prompt in prompts {
+                                if ui
+                                    .add(
+                                        egui::Button::new(format!(
+                                            "{} / {}",
+                                            prompt.title, prompt.category
+                                        ))
+                                        .wrap(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.checkpoint();
+                                    if let Ok(id) = self.pm().add_concept_in_category(&category.id)
+                                    {
+                                        if let Some(node) =
+                                            self.pm().nodes.iter_mut().find(|n| n.id == id)
+                                        {
+                                            node.title = prompt.title.clone();
+                                            node.source_prompt_ids = vec![prompt.id.clone()];
+                                        }
+                                        if let Err(error) = self
+                                            .pm()
+                                            .create_concept_graph(&id, ConceptWorkflow::Simple)
+                                        {
+                                            self.notice = error;
+                                        }
+                                        self.open_concept_graph(&id);
+                                        let generator = self
+                                            .p()
+                                            .nodes
+                                            .iter()
+                                            .find(|n| {
+                                                n.graph_scope.as_deref() == Some(id.as_str())
+                                                    && n.design_role == Some(DesignRole::Generator)
+                                            })
+                                            .map(|n| n.id.clone());
+                                        if let Some(key) = generator {
+                                            self.pm()
+                                                .nodes
+                                                .iter_mut()
+                                                .find(|n| n.id == key)
+                                                .unwrap()
+                                                .prompt = prompt.text;
+                                            self.selected = Some(key);
+                                        }
+                                    }
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                 });
-                ui.text_edit_singleline(&mut name);
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(rename_id, name.clone()));
+            });
+            ui.menu_button("Manage", |ui| {
                 if ui
-                    .add_enabled(
-                        !name.trim().is_empty() && name != category.name,
-                        egui::Button::new("Rename category"),
-                    )
+                    .button("Import saved concepts")
+                    .on_hover_text("Review saved prompts and category mappings before import")
                     .clicked()
                 {
-                    let mut definition = category.clone();
-                    definition.name = name.trim().into();
-                    self.checkpoint();
-                    if let Err(error) = self.pm().upsert_design_category(definition) {
-                        self.notice = error;
-                    }
+                    self.design.import_mapping = crate::concept_import::default_mapping(self.p());
+                    self.design.import_review = true;
                     ui.close_menu();
                 }
+                if ui
+                    .button("Project graph")
+                    .on_hover_text("Open the preserved global graph and concept-to-shot bindings")
+                    .clicked()
+                {
+                    self.design.view = DesignView::Project;
+                    self.selected = None;
+                    self.selected_edge = None;
+                    self.design.fit_requested = true;
+                    ui.close_menu();
+                }
+                ui.menu_button("Categories", |ui| {
+                    ui.label("New category");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.design.category_name)
+                            .hint_text("Category name"),
+                    );
+                    egui::ComboBox::from_id_salt("new_category_role")
+                        .selected_text(self.design.category_kind.label())
+                        .show_ui(ui, |ui| {
+                            for kind in ConceptKind::ALL {
+                                ui.selectable_value(
+                                    &mut self.design.category_kind,
+                                    kind,
+                                    kind.label(),
+                                );
+                            }
+                        });
+                    ui.label(
+                        RichText::new("The role guides generation; the category name is yours.")
+                            .small(),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.design.category_name.trim().is_empty(),
+                            egui::Button::new("Add category"),
+                        )
+                        .clicked()
+                    {
+                        let definition = DesignCategory {
+                            id: id(),
+                            name: self.design.category_name.trim().into(),
+                            kind: self.design.category_kind,
+                            workflow: None,
+                        };
+                        self.checkpoint();
+                        match self.pm().upsert_design_category(definition.clone()) {
+                            Ok(()) => {
+                                self.design.category = definition.id;
+                                self.design.category_name.clear();
+                            }
+                            Err(error) => self.notice = error,
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.label("Rename current category");
+                    let rename_id = egui::Id::new(("category_rename", &category.id));
+                    let mut name = ui.ctx().data_mut(|d| {
+                        d.get_temp::<String>(rename_id)
+                            .unwrap_or_else(|| category.name.clone())
+                    });
+                    ui.text_edit_singleline(&mut name);
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(rename_id, name.clone()));
+                    if ui
+                        .add_enabled(
+                            !name.trim().is_empty() && name != category.name,
+                            egui::Button::new("Rename category"),
+                        )
+                        .clicked()
+                    {
+                        let mut definition = category.clone();
+                        definition.name = name.trim().into();
+                        self.checkpoint();
+                        if let Err(error) = self.pm().upsert_design_category(definition) {
+                            self.notice = error;
+                        }
+                        ui.close_menu();
+                    }
+                });
             });
         });
         if self.design.import_review {
@@ -280,31 +305,92 @@ impl App {
             })
             .cloned()
             .collect();
-        egui::ScrollArea::vertical().id_salt("design_concept_library").show(ui,|ui| {
-            if concepts.is_empty(){ui.add_space(32.);ui.heading(format!("Create a concept in {}",category.name));ui.label("Start with an editable graph, or reuse a saved prompt. Generate or import an image, then choose its output variant.");}
-            let columns=((ui.available_width()+14.)/254.).floor().max(1.) as usize;
-            let width=((ui.available_width()-14.*(columns-1) as f32)/columns as f32-24.).max(160.);
-            egui::Grid::new("concept_library_grid").num_columns(columns).spacing(Vec2::splat(14.)).show(ui,|ui| {
-                for (i,concept) in concepts.iter().enumerate() {
-                    let card=egui::Frame::new().fill(Color32::from_gray(27)).corner_radius(12).inner_margin(12).show(ui,|ui| {
-                        ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui| {
-                            ui.set_width(width);
-                            let (rect,_)=ui.allocate_exact_size(Vec2::new(width,width*0.58),egui::Sense::hover());
-                            ui.painter().rect_filled(rect,8.,Color32::from_gray(18));
-                            match self.p().selected_concept_variant(&concept.id,None) {
-                                Ok(Some(asset))=>{ui.put(rect,egui::Image::from_uri(format!("file://{}",asset.path)).fit_to_exact_size(rect.size()));}
-                                _=>{ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"No selected output",egui::FontId::proportional(13.),Color32::from_gray(170));}
-                            }
-                            ui.add_space(6.);ui.add(egui::Label::new(RichText::new(&concept.title).strong()).truncate());
-                            ui.add(egui::Label::new(RichText::new(format!("{} variants / @{}",concept.reference_asset_ids().len(),crate::mentions::concept_handle(concept))).small().color(Color32::from_gray(170))).truncate()).on_hover_text(format!("@{}",crate::mentions::concept_handle(concept)));
-                            ui.label(RichText::new("Open concept").color(Color32::from_rgb(110,185,233)));
-                        });
+        egui::ScrollArea::vertical()
+            .id_salt("design_concept_library")
+            .show(ui, |ui| {
+                if concepts.is_empty() {
+                    ui.heading(if self.design.search.is_empty() {
+                        format!("No concepts in {}", category.name)
+                    } else {
+                        "No matching concepts".into()
                     });
-                    if ui.interact(card.response.rect,egui::Id::new(("concept_graph_card",&concept.id)),egui::Sense::click()).clicked(){self.ui.story.record=Some((self.p().id.clone(),concept.id.clone()));}
-                    if (i+1)%columns==0 {ui.end_row();}
+                    return;
+                }
+                let (columns, width) = interface::gallery_columns(ui.available_width(), 314.);
+                for row in concepts.chunks(columns) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 16.;
+                        for concept in row {
+                            let card = interface::media_card().show(ui, |ui| {
+                                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                    let inner = (width - 16.).max(1.);
+                                    ui.set_width(inner);
+                                    let size = Vec2::new(inner, inner * 0.62);
+                                    if let Ok(Some(asset)) =
+                                        self.p().selected_concept_variant(&concept.id, None)
+                                    {
+                                        interface::reference_preview(ui, &asset.path, size);
+                                    } else {
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(size, egui::Sense::hover());
+                                        ui.painter().rect_filled(rect, 4., interface::FIELD);
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "No selected image",
+                                            egui::FontId::proportional(13.),
+                                            interface::MUTED,
+                                        );
+                                    }
+                                    ui.add(
+                                        egui::Label::new(RichText::new(&concept.title).strong())
+                                            .truncate(),
+                                    );
+                                    let count = concept.reference_asset_ids().len();
+                                    let noun = if count == 1 { "variant" } else { "variants" };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "@{}  ·  {count} {noun}",
+                                                crate::mentions::concept_handle(concept)
+                                            ))
+                                            .small()
+                                            .color(interface::MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                            let response = ui
+                                .interact(
+                                    card.response.rect,
+                                    ui.id().with(("concept_card", &concept.id)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    ui.is_enabled(),
+                                    format!("Open {}", concept.title),
+                                )
+                            });
+                            if response.has_focus() || response.hovered() {
+                                ui.painter().rect_stroke(
+                                    response.rect,
+                                    7.,
+                                    Stroke::new(1.5_f32, interface::BLUE),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if response.clicked() {
+                                self.ui.story.record =
+                                    Some((self.p().id.clone(), concept.id.clone()));
+                            }
+                        }
+                    });
                 }
             });
-        });
     }
     pub(super) fn open_concept_graph(&mut self, concept_id: &str) {
         let initialized = self

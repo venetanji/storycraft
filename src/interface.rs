@@ -1,14 +1,14 @@
 use super::*;
 
 pub(super) const BACKGROUND: Color32 = Color32::from_rgb(18, 20, 23);
-const PANEL: Color32 = Color32::from_rgb(24, 27, 31);
-const FIELD: Color32 = Color32::from_rgb(16, 18, 21);
-const BORDER: Color32 = Color32::from_rgb(44, 49, 56);
-const TEXT: Color32 = Color32::from_rgb(236, 239, 243);
-const MUTED: Color32 = Color32::from_rgb(169, 178, 189);
-const BLUE: Color32 = Color32::from_rgb(108, 181, 238);
-const ACTIVE: Color32 = Color32::from_rgb(31, 54, 74);
-const CARD: Color32 = Color32::from_rgb(27, 31, 36);
+pub(super) const PANEL: Color32 = Color32::from_rgb(24, 27, 31);
+pub(super) const FIELD: Color32 = Color32::from_rgb(16, 18, 21);
+pub(super) const BORDER: Color32 = Color32::from_rgb(44, 49, 56);
+pub(super) const TEXT: Color32 = Color32::from_rgb(236, 239, 243);
+pub(super) const MUTED: Color32 = Color32::from_rgb(169, 178, 189);
+pub(super) const BLUE: Color32 = Color32::from_rgb(108, 181, 238);
+pub(super) const ACTIVE: Color32 = Color32::from_rgb(31, 54, 74);
+pub(super) const CARD: Color32 = Color32::from_rgb(27, 31, 36);
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum ShotMedia {
@@ -69,10 +69,10 @@ pub(super) fn install_style(ctx: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.));
     style.spacing.item_spacing = Vec2::new(8., 8.);
-    style.spacing.button_padding = Vec2::new(10., 5.);
+    style.spacing.button_padding = Vec2::new(10., 6.);
     style.spacing.interact_size = Vec2::new(32., 30.);
     style.spacing.text_edit_width = 260.;
-    style.spacing.combo_width = 240.;
+    style.spacing.combo_width = 184.;
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BACKGROUND;
     style.visuals.window_fill = PANEL;
@@ -98,38 +98,59 @@ pub(super) fn install_style(ctx: &egui::Context) {
     }
     style.visuals.widgets.noninteractive.bg_fill = PANEL;
     style.visuals.widgets.noninteractive.weak_bg_fill = PANEL;
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 38, 44);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(33, 38, 44);
+    style.visuals.widgets.inactive.bg_fill = CARD;
+    style.visuals.widgets.inactive.weak_bg_fill = CARD;
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 50, 59);
     style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 50, 59);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(84));
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MUTED);
     style.visuals.widgets.active.bg_fill = ACTIVE;
     style.visuals.widgets.active.weak_bg_fill = ACTIVE;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BLUE);
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, BLUE);
     style.visuals.widgets.open = style.visuals.widgets.active;
     ctx.set_style(style);
 }
 
 fn panel_frame() -> egui::Frame {
+    egui::Frame::new().fill(PANEL).inner_margin(16)
+}
+
+pub(super) fn media_card() -> egui::Frame {
     egui::Frame::new()
-        .fill(PANEL)
-        .corner_radius(10)
-        .inner_margin(12)
-        .outer_margin(egui::Margin {
-            left: 4,
-            right: 6,
-            top: 6,
-            bottom: 6,
-        })
+        .fill(CARD)
+        .corner_radius(7)
+        .inner_margin(8)
+}
+
+pub(super) fn gallery_columns(width: f32, target: f32) -> (usize, f32) {
+    let columns = ((width + 16.) / (target + 16.)).floor().max(1.) as usize;
+    (
+        columns,
+        ((width - 16. * (columns - 1) as f32) / columns as f32).max(1.),
+    )
+}
+
+/// Reserve a stable frame while loading. Keep wide and portrait references centered.
+pub(super) fn reference_preview(ui: &mut egui::Ui, path: &str, size: Vec2) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 4, FIELD);
+    ui.put(
+        rect,
+        egui::Image::from_uri(format!("file://{path}"))
+            .fit_to_exact_size(size)
+            .maintain_aspect_ratio(true)
+            .corner_radius(3),
+    );
+    response
+}
+
+pub(super) fn primary_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(Color32::WHITE))
+        .fill(Color32::from_rgb(26, 88, 132))
+        .min_size(Vec2::new(88., 34.))
 }
 
 fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(Color32::WHITE))
-            .fill(Color32::from_rgb(12, 108, 174))
-            .stroke(Stroke::NONE)
-            .min_size(Vec2::new(132., 38.)),
-    )
+    ui.add(primary_button(text))
 }
 
 fn breadcrumb_item(ui: &mut egui::Ui, title: &str, width: f32, current: bool) {
@@ -335,6 +356,76 @@ fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale
     };
 }
 
+/// Derive presentation from receipts and local import activity, never elapsed time.
+fn request_stage(job: &Job, downloading: bool) -> (&str, bool) {
+    if job.detached_reason.is_some() {
+        return ("Detached request", false);
+    }
+    match job.status.as_str() {
+        "awaiting_agent" => ("Waiting for Studio agent", true),
+        "submitting" => ("Submitting request", true),
+        "queued" => ("Queued", true),
+        "running" | "processing" => ("Generating", true),
+        "completed" if job.downloaded => ("Take ready", false),
+        "completed"
+            if downloading
+                || job.mcp.as_ref().is_some_and(|mcp| {
+                    mcp.imports
+                        .iter()
+                        .any(|record| record.status == "importing")
+                }) =>
+        {
+            ("Importing media", true)
+        }
+        "completed" if !job.download_error.is_empty() => ("Import failed", false),
+        "completed" => ("Waiting for media import", true),
+        "failed" => ("Generation failed", false),
+        "cancelled" | "canceled" => ("Cancelled", false),
+        "submission_unknown" => ("Submission unconfirmed", false),
+        "expired" => ("Request expired", false),
+        "not_found" => ("Request not found", false),
+        status => (status, false),
+    }
+}
+
+fn request_tile(ui: &mut egui::Ui, job: &Job, downloading: bool, reduce_motion: bool) {
+    let (stage, pending) = request_stage(job, downloading);
+    let title = if job.kind == Kind::Image {
+        "New anchor"
+    } else {
+        "New take"
+    };
+    let frame = egui::Frame::new()
+        .fill(PANEL)
+        .inner_margin(8)
+        .corner_radius(5)
+        .stroke(Stroke::new(1.0_f32, BORDER));
+    frame
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(134.);
+                ui.set_min_height(66.);
+                ui.horizontal(|ui| {
+                    if pending && !reduce_motion {
+                        ui.add(egui::Spinner::new().size(15.).color(BLUE));
+                    } else if pending {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(15.), egui::Sense::hover());
+                        paint_icon(ui.painter(), rect.center(), Icon::Generate, BLUE, 0.72);
+                    }
+                    ui.strong(title);
+                });
+                ui.label(RichText::new(stage).small().color(MUTED));
+            });
+        })
+        .response
+        .on_hover_text(if !job.download_error.is_empty() {
+            &job.download_error
+        } else {
+            stage
+        });
+}
+
 fn shot_letter(mut index: usize) -> String {
     let mut letters = Vec::new();
     loop {
@@ -465,7 +556,9 @@ fn action_row(
             if selected { TEXT } else { color },
         );
     }
-    response.on_hover_text(label)
+    response
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
@@ -550,7 +643,7 @@ pub(super) fn settings_section(
     description: &str,
     contents: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.add_space(23.);
+    ui.add_space(16.);
     let heading = |ui: &mut egui::Ui| {
         ui.label(RichText::new(title).strong().size(18.));
         if !description.is_empty() {
@@ -583,7 +676,7 @@ pub(super) fn settings_section(
             contents(ui);
         });
     }
-    ui.add_space(19.);
+    ui.add_space(12.);
     ui.separator();
 }
 
@@ -1446,118 +1539,96 @@ impl App {
 
     fn board_shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
         let shot = self.p().shots[index].clone();
-        ui.add(egui::Label::new(RichText::new(&shot.title).size(16.).strong()).wrap());
-        ui.add_space(6.);
+        let name_label = input_label(ui, "Shot name");
+        ui.add(form_input(&mut self.pm().shots[index].title))
+            .labelled_by(name_label.id);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(self.p().scene_title(&shot.scene)).color(MUTED));
+            ui.add(
+                egui::DragValue::new(&mut self.pm().shots[index].duration)
+                    .range(0.5..=60.)
+                    .clamp_existing_to_range(false)
+                    .speed(0.25)
+                    .prefix("Duration  ")
+                    .suffix(" s"),
+            )
+            .on_hover_text("Editorial duration");
+        });
         ui.separator();
-        let height = (ui.available_height() - 48.).max(80.);
+        let height = (ui.available_height() - 52.).max(0.);
         egui::ScrollArea::vertical()
             .id_salt(("board_shot_details", &shot.id))
             .max_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.push_id(("board_shot", &shot.id), |ui| {
-                    egui::CollapsingHeader::new("Info")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            let outputs = self.p().shot_outputs(&shot.id);
-                            let images = outputs.iter().filter(|a| a.kind == Kind::Image).count();
-                            let videos = outputs.iter().filter(|a| a.kind == Kind::Video).count();
-                            let selected_name = |id: Option<&str>, kind: Kind| {
-                                id.and_then(|id| {
-                                    self.p()
-                                        .assets
-                                        .iter()
-                                        .find(|a| a.id == id && a.kind == kind)
-                                })
-                                .or_else(|| {
-                                    self.p().assets.iter().find(|a| {
-                                        Some(&a.id) == shot.asset.as_ref() && a.kind == kind
-                                    })
-                                })
-                                .map(|asset| asset.name.as_str())
-                                .unwrap_or("None selected")
-                            };
-                            egui::Grid::new("shot_info")
-                                .num_columns(2)
-                                .min_row_height(18.)
-                                .spacing(Vec2::new(12., 4.))
-                                .show(ui, |ui| {
-                                    for (label, value) in [
-                                        (
-                                            "Parent scene",
-                                            self.p().scene_title(&shot.scene).to_owned(),
-                                        ),
-                                        ("Anchor frames", images.to_string()),
-                                        ("Video takes", videos.to_string()),
-                                        ("Aspect ratio", shot.generation.aspect_ratio.clone()),
-                                        (
-                                            "Selected anchor",
-                                            selected_name(
-                                                shot.anchor_asset.as_deref(),
-                                                Kind::Image,
-                                            )
+                    ui.collapsing("Video prompt", |ui| {
+                        let mut prompt = self.p().shots[index].description.clone();
+                        self.concept_prompt_editor(
+                            ui,
+                            &mut prompt,
+                            Some(&shot.id),
+                            egui::Id::new(("board_video_prompt", &shot.id)),
+                        );
+                        self.pm().shots[index].description = prompt;
+                    });
+                    ui.add_space(4.);
+                    self.shot_concept_inputs(ui, index);
+                    ui.add_space(8.);
+                    ui.separator();
+                    ui.collapsing("Media details", |ui| {
+                        let outputs = self.p().shot_outputs(&shot.id);
+                        let images = outputs.iter().filter(|a| a.kind == Kind::Image).count();
+                        let videos = outputs.iter().filter(|a| a.kind == Kind::Video).count();
+                        let selected_name = |id: Option<&str>, kind: Kind| {
+                            id.and_then(|id| {
+                                self.p()
+                                    .assets
+                                    .iter()
+                                    .find(|a| a.id == id && a.kind == kind)
+                            })
+                            .or_else(|| {
+                                self.p()
+                                    .assets
+                                    .iter()
+                                    .find(|a| Some(&a.id) == shot.asset.as_ref() && a.kind == kind)
+                            })
+                            .map(|asset| asset.name.as_str())
+                            .unwrap_or("None selected")
+                        };
+                        egui::Grid::new("shot_info")
+                            .num_columns(2)
+                            .min_row_height(18.)
+                            .spacing(Vec2::new(12., 4.))
+                            .show(ui, |ui| {
+                                for (label, value) in [
+                                    ("Anchor frames", images.to_string()),
+                                    ("Video takes", videos.to_string()),
+                                    ("Aspect ratio", shot.generation.aspect_ratio.clone()),
+                                    (
+                                        "Selected anchor",
+                                        selected_name(shot.anchor_asset.as_deref(), Kind::Image)
                                             .to_owned(),
-                                        ),
-                                        (
-                                            "Selected video",
-                                            selected_name(shot.video_asset.as_deref(), Kind::Video)
-                                                .to_owned(),
-                                        ),
-                                    ] {
-                                        ui.label(RichText::new(label).size(12.).color(MUTED));
-                                        ui.add(egui::Label::new(value).wrap());
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                    ui.add_space(8.);
-                    egui::CollapsingHeader::new("Attributes")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            field_label(ui, "Shot name");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.pm().shots[index].title)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Editorial duration").size(12.).color(MUTED),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut self.pm().shots[index].duration)
-                                        .range(0.5..=60.)
-                                        .clamp_existing_to_range(false)
-                                        .speed(0.25)
-                                        .suffix(" s"),
-                                );
+                                    ),
+                                    (
+                                        "Selected video",
+                                        selected_name(shot.video_asset.as_deref(), Kind::Video)
+                                            .to_owned(),
+                                    ),
+                                ] {
+                                    ui.label(RichText::new(label).size(12.).color(MUTED));
+                                    ui.add(egui::Label::new(value).wrap());
+                                    ui.end_row();
+                                }
                             });
-                            ui.collapsing("Video prompt", |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("board_video_prompt")
-                                    .max_height(150.)
-                                    .show(ui, |ui| {
-                                        let mut prompt = self.p().shots[index].description.clone();
-                                        self.concept_prompt_editor(
-                                            ui,
-                                            &mut prompt,
-                                            Some(&shot.id),
-                                            egui::Id::new(("board_video_prompt", &shot.id)),
-                                        );
-                                        self.pm().shots[index].description = prompt;
-                                    });
-                            });
-                        });
-                    ui.add_space(8.);
-                    egui::CollapsingHeader::new("Shot Concept List")
-                        .default_open(true)
-                        .show(ui, |ui| self.shot_concept_inputs(ui, index));
+                    });
                 });
             });
         ui.separator();
         if ui
             .add_sized(
                 [ui.available_width(), 36.],
-                egui::Button::new("Open Generations"),
+                primary_button("Open generations"),
             )
             .clicked()
         {
@@ -1708,39 +1779,83 @@ impl App {
         };
         let agent = self.ui.agent_settings_open;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(egui::Margin::symmetric(inset, 0)))
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(inset, 0)),
+            )
             .show(ctx, |ui| {
                 settings_measure(ui, |ui| {
-                    ui.add_space(if agent { 30. } else { 54. });
-                    if agent && action_row(ui, Vec2::new(106., 34.), Icon::Back, "Back to Settings",
-                        Some("Settings"), false, false).clicked() {
+                    ui.add_space(if ctx.screen_rect().height() < 720. {
+                        16.
+                    } else {
+                        32.
+                    });
+                    if agent
+                        && action_row(
+                            ui,
+                            Vec2::new(106., 34.),
+                            Icon::Back,
+                            "Back to Settings",
+                            Some("Settings"),
+                            false,
+                            false,
+                        )
+                        .clicked()
+                    {
                         self.ui.agent_settings_open = false;
                     }
-                    if agent { ui.add_space(22.); }
-                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 40.),
-                        egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(if agent { "Agent" } else { "Settings" })
-                                .size(30.).strong());
+                    if agent {
+                        ui.add_space(22.);
+                    }
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 40.),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(if agent { "Agent" } else { "Settings" })
+                                    .size(30.)
+                                    .strong(),
+                            );
                             if !agent {
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let full = ui.available_width() >= 146.;
-                                    if action_row(ui, Vec2::new(if full { 146. } else { 32. }, 36.), Icon::Agent,
-                                        "Agent settings", full.then_some("Agent settings"), false, true).clicked() {
-                                        self.open_agent_settings();
-                                    }
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let full = ui.available_width() >= 146.;
+                                        if action_row(
+                                            ui,
+                                            Vec2::new(if full { 146. } else { 32. }, 36.),
+                                            Icon::Agent,
+                                            "Agent settings",
+                                            full.then_some("Agent settings"),
+                                            false,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.open_agent_settings();
+                                        }
+                                    },
+                                );
                             }
-                        });
-                    ui.label(RichText::new(if agent {
-                        "Choose where conversations happen. Media generation is configured separately."
-                    } else { "Project, generation and storage." }).size(14.).color(MUTED));
+                        },
+                    );
+
                     ui.add_space(17.);
                     ui.separator();
                 });
-                egui::ScrollArea::vertical().id_salt(("workspace_settings", agent)).auto_shrink([false; 2])
-                    .show(ui, |ui| settings_measure(ui, |ui| {
-                        if agent { self.agent_settings(ui); } else { self.settings(ui); }
-                    }));
+                egui::ScrollArea::vertical()
+                    .id_salt(("workspace_settings", agent))
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        settings_measure(ui, |ui| {
+                            if agent {
+                                self.agent_settings(ui);
+                            } else {
+                                self.settings(ui);
+                            }
+                        })
+                    });
             });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if agent {
@@ -2361,10 +2476,22 @@ impl App {
             .id_salt("asset_collection")
             .show(ui, |ui| {
                 if !self.p().jobs.is_empty() {
-                    ui.heading("Generation activity");
-                    ui.add_space(5.);
-                    self.jobs(ui);
-                    ui.add_space(10.);
+                    let active = self
+                        .p()
+                        .jobs
+                        .iter()
+                        .filter(|job| job.reserves_target())
+                        .count();
+                    let title = if active == 0 {
+                        "Generation activity".into()
+                    } else {
+                        format!("Generation activity · {active} pending")
+                    };
+                    egui::CollapsingHeader::new(title)
+                        .id_salt("library_jobs")
+                        .default_open(session_only || assets.is_empty())
+                        .show(ui, |ui| self.jobs(ui));
+                    ui.add_space(8.);
                 }
                 if assets.is_empty() {
                     empty_state(
@@ -2402,20 +2529,15 @@ impl App {
                         .show(ui, |ui| {
                             for (index, asset) in assets.iter().enumerate() {
                                 ui.push_id(&asset.id, |ui| {
-                                    egui::Frame::new()
-                                        .fill(PANEL)
-                                        .corner_radius(7)
-                                        .inner_margin(8)
-                                        .stroke(Stroke::new(1.0_f32, BORDER))
-                                        .show(ui, |ui| {
-                                            ui.with_layout(
-                                                egui::Layout::top_down(egui::Align::Min),
-                                                |ui| {
-                                                    ui.set_width(width);
-                                                    self.library_card(ui, asset, width);
-                                                },
-                                            );
-                                        });
+                                    media_card().show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_width(width);
+                                                self.library_card(ui, asset, width);
+                                            },
+                                        );
+                                    });
                                 });
                                 if (index + 1) % columns == 0 {
                                     ui.end_row();
@@ -2599,29 +2721,11 @@ impl App {
             self.selected_shot = Some(shots[0].id.clone());
         }
         ui.add_space(4.);
-        if !self.outline_open(ui.ctx().screen_rect().width()) {
-            self.collection_picker(ui);
-            let scene_label = self
-                .selected_scene
-                .as_ref()
-                .map(|key| self.p().scene_title(key))
-                .unwrap_or("All scenes")
-                .to_string();
-            egui::ComboBox::from_id_salt("focused_scene_filter")
-                .width(ui.available_width().min(260.))
-                .selected_text(scene_label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.selected_scene, None, "All scenes");
-                    for scene in self.visible_scenes() {
-                        ui.selectable_value(&mut self.selected_scene, Some(scene.id), scene.title);
-                    }
-                });
-        }
         let selected = shots
             .iter()
             .position(|s| Some(&s.id) == self.selected_shot.as_ref())
             .unwrap_or(0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled_ui(selected > 0, |ui| {
                     icon_button(ui, Icon::Back, "Previous shot", false)
@@ -2631,19 +2735,58 @@ impl App {
             {
                 self.selected_shot = Some(shots[selected - 1].id.clone());
             }
-            egui::ComboBox::from_id_salt("focused_shot")
-                .width((ui.available_width() - 116.).clamp(64., 360.))
-                .truncate()
-                .selected_text(&shots[selected].title)
-                .show_ui(ui, |ui| {
-                    for shot in &shots {
-                        ui.selectable_value(
-                            &mut self.selected_shot,
-                            Some(shot.id.clone()),
-                            &shot.title,
-                        );
-                    }
-                });
+            ui.menu_button("Browse shots", |ui| {
+                ui.set_width(238.);
+                if !self.outline_open(ui.ctx().screen_rect().width()) {
+                    self.collection_picker(ui);
+                    let scene_label = self
+                        .selected_scene
+                        .as_ref()
+                        .map(|key| self.p().scene_title(key))
+                        .unwrap_or("All scenes")
+                        .to_string();
+                    egui::ComboBox::from_id_salt("focused_scene_filter")
+                        .width(ui.available_width().min(260.))
+                        .selected_text(scene_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.selected_scene, None, "All scenes");
+                            for scene in self.visible_scenes() {
+                                ui.selectable_value(
+                                    &mut self.selected_scene,
+                                    Some(scene.id),
+                                    scene.title,
+                                );
+                            }
+                        });
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(280.)
+                    .show(ui, |ui| {
+                        let shots = self.visible_shots();
+                        for scene in self.visible_scenes() {
+                            let mut group = shots.iter().filter(|s| s.scene == scene.id).peekable();
+                            if group.peek().is_none() {
+                                continue;
+                            }
+                            ui.small(format!("{:02}  {}", self.scene_number(&scene), scene.title));
+                            for (index, shot) in group.enumerate() {
+                                if shot_row(
+                                    ui,
+                                    ui.available_width(),
+                                    index,
+                                    &shot.title,
+                                    self.selected_shot.as_ref() == Some(&shot.id),
+                                )
+                                .clicked()
+                                {
+                                    self.selected_shot = Some(shot.id.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        }
+                    });
+            });
             if ui
                 .add_enabled_ui(selected + 1 < shots.len(), |ui| {
                     icon_button(ui, Icon::Forward, "Next shot", false)
@@ -2658,22 +2801,11 @@ impl App {
                     .size(12.)
                     .color(MUTED),
             );
-        });
-        let shot = shots
-            .iter()
-            .find(|s| Some(&s.id) == self.selected_shot.as_ref())
-            .unwrap_or(&shots[0])
-            .clone();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} / {:.2}s",
-                    self.p().scene_title(&shot.scene),
-                    shot.duration
-                ))
-                .size(12.)
-                .color(MUTED),
-            );
+            ui.separator();
+            let shot = shots
+                .iter()
+                .find(|s| Some(&s.id) == self.selected_shot.as_ref())
+                .unwrap_or(&shots[0]);
             let agent_open = matches!(&self.ui.story.panel,
                 Some(crate::storyworld::Panel::Brief(_, id)) if id == &shot.id);
             if action_row(
@@ -2714,6 +2846,20 @@ impl App {
                 self.open_scene_preview(&shot.scene);
             }
         });
+        let shot = shots
+            .iter()
+            .find(|s| Some(&s.id) == self.selected_shot.as_ref())
+            .unwrap_or(&shots[0])
+            .clone();
+        ui.label(
+            RichText::new(format!(
+                "{}  ·  {:.2} s",
+                self.p().scene_title(&shot.scene),
+                shot.duration
+            ))
+            .small()
+            .color(MUTED),
+        );
         let outputs: Vec<_> = self
             .p()
             .shot_outputs(&shot.id)
@@ -2770,15 +2916,19 @@ impl App {
                     }
                 });
             });
-            if let Some(job) = self.p().jobs.iter().rev().find(|j| j.shot.as_ref() == Some(&shot.id)) {
-                ui.small(if job.status == "awaiting_agent" { "Waiting for Studio agent".into() }
-                    else { format!("Latest request: {}", job.status_label()) });
-            }
-            if !takes.is_empty() {
-                ui.add_space(3.);
-                self.shot_take_strip(ui, &shot, &takes, &mut preview_id);
-            } else {
+            let mut requests = self.p().jobs.iter().rev().filter(|job|
+                job.shot.as_ref() == Some(&shot.id) && job.node.is_none()
+                    && matches!(job.kind, Kind::Image | Kind::Video)).peekable();
+            let latest = requests.peek().map(|job| job.id.as_str());
+            let requests: Vec<_> = requests.filter(|job| {
+                let materialized = job.status == "completed" && job.downloaded;
+                !materialized && (Some(job.id.as_str()) == latest || job.reserves_target())
+            }).collect();
+            if takes.is_empty() && requests.is_empty() {
                 ui.label(RichText::new("No takes yet. Generate one to preview it here.").color(MUTED));
+            } else {
+                ui.add_space(3.);
+                self.shot_take_strip(ui, &shot, &takes, &requests, &mut preview_id);
             }
             if let Some(asset) = outputs.iter().find(|a| Some(&a.id) == preview_id.as_ref()) {
                 let selected = if asset.kind == Kind::Video {
@@ -2787,9 +2937,9 @@ impl App {
                     shot.anchor_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
                 };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(if selected {
-                        if asset.kind == Kind::Video { "In cut" } else { "Selected anchor" }
-                    } else { "Preview only" }).size(12.).color(MUTED)).on_hover_text(&asset.name);
+                    if !selected {
+                        ui.label(RichText::new("Preview only").small().color(MUTED));
+                    }
                     if !selected && ui.button(if asset.kind == Kind::Video { "Use in cut" } else { "Use as anchor" }).clicked() {
                         self.notice = match self.pm().select_shot_output(&shot.id, &asset.id) {
                             Ok(()) if asset.kind == Kind::Video => "Selected video for this shot. Review its source range before export.".into(),
@@ -2807,16 +2957,25 @@ impl App {
     }
 
     fn shot_take_strip(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         shot: &Shot,
         assets: &[&Asset],
+        requests: &[&Job],
         preview: &mut Option<String>,
     ) {
         egui::ScrollArea::horizontal()
             .id_salt(("shot_takes", &shot.id))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    for job in requests {
+                        request_tile(
+                            ui,
+                            job,
+                            self.busy.contains(&format!("download:{}", job.id)),
+                            self.ui.reduce_motion,
+                        );
+                    }
                     for (index, asset) in assets.iter().enumerate() {
                         let selected = if asset.kind == Kind::Video {
                             shot.video_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
@@ -2824,33 +2983,91 @@ impl App {
                             shot.anchor_asset.as_ref().or(shot.asset.as_ref()) == Some(&asset.id)
                         };
                         let previewing = preview.as_ref() == Some(&asset.id);
-                        let number = assets[..=index].iter().filter(|a| a.kind == asset.kind).count();
-                        let label = format!("{} {}{}", asset.kind.label(), number, if selected { " / Used" } else { "" });
-                        let thumbnail_width = if ui.ctx().screen_rect().width() < 1250. { 88. } else { 104. };
-                        let response = ui.push_id(&asset.id, |ui| {
-                            egui::Frame::new()
-                                .fill(if previewing { ACTIVE } else { PANEL })
-                                .corner_radius(5)
-                                .inner_margin(4)
-                                .show(ui, |ui| {
-                                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    ui.set_width(thumbnail_width);
-                                    let size = Vec2::new(thumbnail_width, thumbnail_width * 9. / 16.);
-                                    if let Some(path) = asset.preview_path() {
-                                        ui.add(egui::Image::from_uri(format!("file://{}", path.display()))
-                                            .fit_to_exact_size(size).corner_radius(3));
-                                    } else {
-                                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                                        ui.painter().rect_filled(rect, 3, FIELD);
-                                        paint_icon(ui.painter(), rect.center(), Icon::Sequence, MUTED, 0.75);
-                                    }
-                                    ui.label(RichText::new(&label).size(11.));
-                                    });
-                                }).response.interact(egui::Sense::click())
-                        }).inner;
-                        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), previewing, format!("Preview {label}")));
-                        if response.on_hover_text(format!("Preview {}. Selection for the shot changes only with Use as anchor or Use as shot video.", asset.name))
-                            .on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                        let number = assets[..=index]
+                            .iter()
+                            .filter(|a| a.kind == asset.kind)
+                            .count();
+                        let kind = if asset.kind == Kind::Video {
+                            "Take"
+                        } else {
+                            "Anchor"
+                        };
+                        let label = format!(
+                            "{kind} {number}{}",
+                            if selected {
+                                if asset.kind == Kind::Video {
+                                    " · In cut"
+                                } else {
+                                    " · Selected"
+                                }
+                            } else {
+                                " · Ready"
+                            }
+                        );
+                        let thumbnail_width = 112.;
+                        let response = ui
+                            .push_id(&asset.id, |ui| {
+                                egui::Frame::new()
+                                    .fill(if previewing { ACTIVE } else { PANEL })
+                                    .corner_radius(5)
+                                    .inner_margin(4)
+                                    .show(ui, |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::top_down(egui::Align::LEFT),
+                                            |ui| {
+                                                ui.set_width(thumbnail_width);
+                                                let size = Vec2::new(
+                                                    thumbnail_width,
+                                                    thumbnail_width * 9. / 16.,
+                                                );
+                                                if let Some(path) = asset.preview_path() {
+                                                    reference_preview(
+                                                        ui,
+                                                        &path.to_string_lossy(),
+                                                        size,
+                                                    );
+                                                } else {
+                                                    let (rect, _) = ui.allocate_exact_size(
+                                                        size,
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(rect, 3, FIELD);
+                                                    paint_icon(
+                                                        ui.painter(),
+                                                        rect.center(),
+                                                        Icon::Sequence,
+                                                        MUTED,
+                                                        0.75,
+                                                    );
+                                                }
+                                                ui.label(RichText::new(&label).size(11.));
+                                            },
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                            })
+                            .inner;
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                previewing,
+                                format!("Preview {label}"),
+                            )
+                        });
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(
+                                response.rect,
+                                5.,
+                                Stroke::new(1.5_f32, BLUE),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if response
+                            .on_hover_text(format!("Preview {}", asset.name))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
                         {
                             *preview = Some(asset.id.clone());
                         }
@@ -3089,10 +3306,7 @@ impl App {
                             for (index, shot) in group.iter().enumerate() {
                                 let selected = self.selected_shot.as_ref() == Some(&shot.id);
                                 ui.push_id(&shot.id, |ui| {
-                                    egui::Frame::new()
-                                        .fill(CARD)
-                                        .corner_radius(7)
-                                        .inner_margin(8)
+                                    media_card()
                                         .stroke(Stroke::new(
                                             if selected { 1.5_f32 } else { 1.0_f32 },
                                             if selected { BLUE } else { BORDER },
@@ -3387,6 +3601,101 @@ mod production_tests {
         app.ui.storyboard_view = StoryboardView::Generations;
         app.close_hidden_card_video(false);
         assert!(app.ui.card_video.is_none());
+    }
+
+    #[test]
+    fn request_stages_follow_provider_receipts_and_import() {
+        let mut job = Job {
+            backend: Backend::BflStudio,
+            ..Default::default()
+        };
+        for (status, label, active) in [
+            ("awaiting_agent", "Waiting for Studio agent", true),
+            ("queued", "Queued", true),
+            ("running", "Generating", true),
+            ("failed", "Generation failed", false),
+            ("cancelled", "Cancelled", false),
+            ("submission_unknown", "Submission unconfirmed", false),
+            ("completed", "Waiting for media import", true),
+        ] {
+            job.status = status.into();
+            assert_eq!(request_stage(&job, false), (label, active));
+        }
+        assert_eq!(request_stage(&job, true), ("Importing media", true));
+        job.download_error = "Fixture import error".into();
+        assert_eq!(request_stage(&job, false), ("Import failed", false));
+        job.downloaded = true;
+        assert_eq!(request_stage(&job, false), ("Take ready", false));
+        job.detached_reason = Some("Fixture".into());
+        assert_eq!(request_stage(&job, false), ("Detached request", false));
+    }
+
+    #[test]
+    fn generation_tile_tracks_the_shot_without_switching_its_preview() {
+        let (_dir, ctx, mut app) = fixture();
+        app.add_scene();
+        app.add_shot();
+        let shot = app.selected_shot.clone().unwrap();
+        app.ui.storyboard_view = StoryboardView::Generations;
+        let original = Asset {
+            id: "approved".into(),
+            kind: Kind::Video,
+            name: "Approved".into(),
+            ..Default::default()
+        };
+        app.pm().assets.push(original);
+        app.pm().shots[0].video_asset = Some("approved".into());
+        app.ui.preview_output = Some((shot.clone(), "approved".into()));
+        app.pm().jobs.push(Job {
+            id: "local-test".into(),
+            shot: Some(shot.clone()),
+            kind: Kind::Video,
+            backend: Backend::BflStudio,
+            ..Default::default()
+        });
+        let labels = |app: &mut App| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(820., 680.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.storyboard(ui));
+                },
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for reduced in [false, true] {
+            app.ui.reduce_motion = reduced;
+            for (status, label) in [
+                ("awaiting_agent", "Waiting for Studio agent"),
+                ("queued", "Queued"),
+                ("running", "Generating"),
+                ("failed", "Generation failed"),
+                ("cancelled", "Cancelled"),
+            ] {
+                app.pm().jobs[0].status = status.into();
+                let text = labels(&mut app);
+                assert!(text.iter().any(|s| s == label), "{text:?}");
+                assert!(text.iter().any(|s| s == "Take 1 · In cut"));
+                assert_eq!(app.ui.preview_output.as_ref().unwrap().1, "approved");
+            }
+        }
+        app.pm().jobs[0].status = "completed".into();
+        let job = app.p().jobs[0].clone();
+        app.pm().accept_output(&job, "/fixture/candidate.mp4", None);
+        let text = labels(&mut app);
+        assert!(!text.iter().any(|s| s == "New take"), "{text:?}");
+        assert!(text.iter().any(|s| s == "Take 2 · Ready"), "{text:?}");
+        assert_eq!(app.p().shots[0].video_asset.as_deref(), Some("approved"));
+        assert_eq!(app.ui.preview_output.as_ref().unwrap().1, "approved");
     }
 
     #[test]

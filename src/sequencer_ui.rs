@@ -572,24 +572,28 @@ impl App {
                 self.preview.pause();
             }
             self.collection_picker(ui);
-            if ui
-                .add_enabled(
-                    !self.sequence_editor.history.undo.is_empty(),
-                    egui::Button::new("Undo cut"),
-                )
-                .clicked()
-            {
-                self.sequence_history(false);
-            }
-            if ui
-                .add_enabled(
-                    !self.sequence_editor.history.redo.is_empty(),
-                    egui::Button::new("Redo cut"),
-                )
-                .clicked()
-            {
-                self.sequence_history(true);
-            }
+            ui.menu_button("Cut history", |ui| {
+                if ui
+                    .add_enabled(
+                        !self.sequence_editor.history.undo.is_empty(),
+                        egui::Button::new("Undo cut"),
+                    )
+                    .clicked()
+                {
+                    self.sequence_history(false);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        !self.sequence_editor.history.redo.is_empty(),
+                        egui::Button::new("Redo cut"),
+                    )
+                    .clicked()
+                {
+                    self.sequence_history(true);
+                    ui.close_menu();
+                }
+            });
             let scene = self
                 .selected_scene
                 .as_deref()
@@ -658,7 +662,20 @@ impl App {
                     .unwrap();
                 let clip = &cut.clips[index];
                 self.sequence_clip_tools(ui, &scope, &cut, index);
-                self.sequence_dialogue_tools(ui, &scope, &cut, clip);
+                if !clip.black_gap {
+                    ui.separator();
+                    egui::CollapsingHeader::new("Dialogue alternate")
+                        .id_salt(("dialogue", &clip.shot_id))
+                        .default_open(
+                            self.sequence_editor
+                                .dialogue
+                                .as_ref()
+                                .is_some_and(|d| d.shot == clip.shot_id),
+                        )
+                        .show(ui, |ui| {
+                            self.sequence_dialogue_tools(ui, &scope, &cut, clip)
+                        });
+                }
                 self.sequence_export_tools(ui);
             });
     }
@@ -1014,8 +1031,6 @@ impl App {
         if clip.black_gap {
             return;
         }
-        ui.separator();
-        ui.label("Dialogue alternate");
         let choices: Vec<_> = self
             .p()
             .assets

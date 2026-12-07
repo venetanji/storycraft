@@ -778,11 +778,11 @@ impl App {
             return;
         };
         ui.strong(&s.title);
-        ui.small(format!(
-            "Pinned to {}  /  {}",
-            self.p().scene_title(&s.scene),
-            s.title
-        ));
+        ui.label(
+            RichText::new(format!("Pinned to {}", self.p().scene_title(&s.scene)))
+                .small()
+                .color(interface::MUTED),
+        );
         ui.separator();
         if self.chat.mode == Mode::External {
             ui.label("External MCP");
@@ -805,6 +805,16 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|ui| {
+            ui.small(if self.chat.mode == Mode::Codex {
+                "Codex · text only"
+            } else {
+                "Responses API · text only"
+            });
+            if (!self.chat.configuration_ready() || self.chat.mode == Mode::Responses)
+                && ui.small_button("Agent settings").clicked()
+            {
+                self.open_agent_settings();
+            }
             let label = if self.chat.history {
                 "Back to chat"
             } else {
@@ -829,18 +839,6 @@ impl App {
             ui.label(self.chat.notice);
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.small(if self.chat.mode == Mode::Codex {
-                "Codex · text only"
-            } else {
-                "Responses API · text only"
-            });
-            if (!self.chat.configuration_ready() || self.chat.mode == Mode::Responses)
-                && ui.small_button("Agent settings").clicked()
-            {
-                self.open_agent_settings();
-            }
-        });
         let active = self.chat.active.as_ref().filter(|a| a.pin == pin);
         let conversation = &self.chat.records[&pin];
         let viewport_remaining = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.);
@@ -925,7 +923,7 @@ impl App {
                 "Sign in and enter a message with valid concept tags."
             };
             if ui
-                .add_enabled(can_send, egui::Button::new("Send"))
+                .add_enabled(can_send, interface::primary_button("Send"))
                 .on_disabled_hover_text(hint)
                 .clicked()
             {

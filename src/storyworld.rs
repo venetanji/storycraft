@@ -282,19 +282,63 @@ impl App {
         };
         let node = self.p().nodes[index].clone();
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("‹ Concepts").clicked() {
+            if ui.link("Back to concepts").clicked() {
                 self.ui.story.record = None;
             }
             ui.heading(&node.title);
             ui.small(format!("@{}", mentions::concept_handle(&node)));
         });
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label("Backstory / description");
+            ui.strong("Media variants");
+            let variants = self
+                .p()
+                .reference_assets_for_node(id)
+                .map(|rows| rows.into_iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            if variants.is_empty() {
+                ui.small("No images yet. This record can still be mentioned in a discussion.");
+            }
+            let (columns, width) = interface::gallery_columns(ui.available_width(), 284.);
+            for row in variants.chunks(columns) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.;
+                    for asset in row {
+                        ui.vertical(|ui| {
+                            ui.set_width(width);
+                            interface::reference_preview(
+                                ui,
+                                &asset.path,
+                                Vec2::new(width, (width * 0.72).min(280.)),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(&asset.name).strong()).truncate(),
+                            )
+                            .on_hover_text(&asset.name);
+                            if node.selected_image_id() == Some(&asset.id) {
+                                ui.label(
+                                    RichText::new("Default reference")
+                                        .small()
+                                        .color(interface::BLUE),
+                                );
+                            } else if ui.button("Use as default").clicked() {
+                                self.checkpoint();
+                                self.pm().nodes[index].selected_variant = Some(asset.id.clone());
+                            }
+                        });
+                    }
+                });
+            }
+            if ui.small_button("Open generation graph").clicked() {
+                self.open_concept_graph(id);
+            }
+            ui.separator();
+            ui.strong("Backstory / description");
             ui.add(
                 egui::TextEdit::multiline(&mut self.pm().nodes[index].prompt)
                     .hint_text("What should the crew and agent know about this concept?")
                     .desired_width(f32::INFINITY)
-                    .desired_rows(4),
+                    .margin(interface::INPUT_INSET)
+                    .desired_rows(3),
             );
             if !node.source_prompt_ids.is_empty() {
                 ui.collapsing("Source writing", |ui| {
@@ -305,36 +349,6 @@ impl App {
                         }
                     }
                 });
-            }
-            ui.separator();
-            ui.strong("Media variants");
-            let variants = self
-                .p()
-                .reference_assets_for_node(id)
-                .map(|rows| rows.into_iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
-            if variants.is_empty() {
-                ui.small("No images yet. This record can still be mentioned in a discussion.");
-            }
-            ui.horizontal_wrapped(|ui| {
-                for a in variants {
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::Image::from_uri(format!("file://{}", a.path))
-                                .fit_to_exact_size(Vec2::new(104., 66.)),
-                        );
-                        ui.add(egui::Label::new(&a.name).truncate());
-                        if node.selected_image_id() == Some(&a.id) {
-                            ui.small("Default reference");
-                        } else if ui.small_button("Use as default").clicked() {
-                            self.checkpoint();
-                            self.pm().nodes[index].selected_variant = Some(a.id);
-                        }
-                    });
-                }
-            });
-            if ui.small_button("Open generation graph").clicked() {
-                self.open_concept_graph(id);
             }
             ui.separator();
             ui.strong("Relationships");
@@ -419,9 +433,7 @@ impl App {
             .filter(|(_, l)| l.from == focus || l.to == focus)
             .map(|(i, l)| (i, l.clone()))
             .collect();
-        ui.small(
-            "Story relationships describe the world. They do not attach images to a generation.",
-        );
+        ui.separator();
         let mut neighbors = Vec::new();
         for (_, l) in &links {
             let k = if l.from == focus { &l.to } else { &l.from };
@@ -429,7 +441,15 @@ impl App {
                 neighbors.push(k.clone());
             }
         }
-        if !neighbors.is_empty() {
+        if neighbors.len() > 6 || ui.available_width() < 430. {
+            ui.horizontal_wrapped(|ui| {
+                for neighbor in &neighbors {
+                    if ui.link(name(neighbor)).clicked() {
+                        self.ui.story.focus = neighbor.clone();
+                    }
+                }
+            });
+        } else if !neighbors.is_empty() {
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 150.), egui::Sense::hover());
             let center = rect.center();
@@ -438,7 +458,7 @@ impl App {
             for (i, k) in neighbors.iter().enumerate() {
                 let theta = std::f32::consts::TAU * i as f32 / neighbors.len() as f32;
                 let pos = center + Vec2::new(rad.x * theta.cos(), rad.y * theta.sin());
-                painter.line_segment([center, pos], Stroke::new(1.5_f32, Color32::GRAY));
+                painter.line_segment([center, pos], Stroke::new(1.5_f32, interface::MUTED));
                 if ui
                     .put(
                         Rect::from_center_size(pos, Vec2::new(105., 26.)),
@@ -454,7 +474,7 @@ impl App {
                 egui::Label::new(
                     RichText::new(name(&focus))
                         .strong()
-                        .background_color(Color32::from_gray(28)),
+                        .background_color(interface::ACTIVE),
                 ),
             );
         }
