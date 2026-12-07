@@ -307,7 +307,7 @@ session's tool catalog; the connected provider schemas were used directly.
 
 Open **Concepts → Graph** and choose the canvas for the project's concepts. The
 native story graph remains available in the same picker. Under **Production → Graph**, choose an episode, then link one or more saved canvases.
-Each episode remembers its active canvas. Select a bound shot to edit its image or video generation options in the right panel. Choose **Open shot** to browse its takes.
+Each episode remembers its active canvas. Select a card to edit its Studio node settings in the right panel. **Generate new take** quotes that node. Confirm the displayed credits to run it, then choose **Use on node** beside the desired output. **Open storyboard shot** opens local shot details. The left drawer holds episode, canvas and scene navigation.
 
 **Load canvas** accepts a Studio canvas URL or ID through the configured Studio
 MCP connection. It also opens an exported canvas plan, story graph manifest or
@@ -316,3 +316,5 @@ demand. When Studio omits scene bounds, the viewer identifies cached or estimate
 group geometry. Storycraft stores the board and its assignments with the project.
 The MCP method `canvas.import_board` accepts the same normalized board, with an
 optional `episode` or `concept` assignment.
+
+For automation, call `canvas.quote_node` with the native project, canvas and node IDs. Pass its result as `approved_quote` to `canvas.run_node` with an explicit confirmation and stable operation UUID. `canvas.recover_run` checks the durable run ID through Studio and records its outputs on the matching native canvas card. Use a new recovery operation ID for each new status observation. Set `STORYCRAFT_CANVAS_SERVER` to the external MCP connection name used by the desktop app.

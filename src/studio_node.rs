@@ -12,13 +12,13 @@ use std::{
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct NodeRun {
-    operation: String,
+    pub(super) operation: String,
     #[serde(default)]
-    run_id: String,
+    pub(super) run_id: String,
     #[serde(default)]
-    status: String,
+    pub(super) status: String,
     #[serde(default)]
-    outputs: Vec<Value>,
+    pub(super) outputs: Vec<Value>,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -481,6 +481,35 @@ impl App {
                     .selected_asset
                     .as_ref()
                     .map(|id| (id.clone(), card.kind.clone()));
+            }
+        }
+        if let Some(concept) = card
+            .local_concept
+            .as_deref()
+            .filter(|id| self.p().nodes.iter().any(|n| n.id == *id))
+        {
+            ui.collapsing("Concept audio", |ui| self.concept_audio_tools(ui, concept));
+        }
+        if let Some(shot) = card
+            .local_shot
+            .as_ref()
+            .and_then(|id| self.p().shots.iter().find(|s| &s.id == id))
+        {
+            let scene = shot.scene.clone();
+            let id = shot.id.clone();
+            if ui.button("Open storyboard shot").clicked() {
+                self.collection = self
+                    .p()
+                    .scenes
+                    .iter()
+                    .find(|s| s.id == scene)
+                    .map(|s| s.collection.clone())
+                    .unwrap_or_default();
+                self.selected_shot = Some(id);
+                self.selected_scene = None;
+                self.page = Page::Storyboard;
+                self.ui.storyboard_view = interface::StoryboardView::Generations;
+                self.show_inspector = Some(false);
             }
         }
         if let Some(args) = request {

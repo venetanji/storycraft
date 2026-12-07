@@ -1217,6 +1217,22 @@ fn mutate_document(
     }
     let p = project_mut(workspace, params)?;
     match method {
+        "canvas.record_run" => {
+            let canvas = string(params,"canvas_id")?;
+            let node = string(params,"node_id")?;
+            let run = string(params,"run_id")?;
+            let status = string(params,"status")?;
+            let outputs = params["outputs"].as_array().ok_or("Expected Studio outputs")?;
+            let card=p.board_library.boards.iter_mut().find(|b|b.id==canvas)
+                .and_then(|b|b.cards.iter_mut().find(|c|c.id==node)).ok_or("No such canvas node")?;
+            if let Some(record)=card.runs.iter_mut().find(|r|r.run_id==run) {
+                record.status=status;
+                if !outputs.is_empty(){record.outputs.clone_from(outputs);}
+            } else {
+                card.runs.push(crate::studio_node::NodeRun {operation:string(params,"operation_id")?,run_id:run.clone(),status,outputs:outputs.clone()});
+            }
+            Ok(json!({"run_id":run,"node_id":node}))
+        }
         "canvas.import_board" => {
             let board: crate::board_library::Board = serde_json::from_value(params["board"].clone())
                 .map_err(|e| format!("Invalid canvas: {e}"))?;
