@@ -46,7 +46,7 @@ impl App {
             }
         });
         if self.ui.story.graph {
-            if let Some(id) = self.board_picker(ui, false) {
+            if let Some(id) = self.active_board(false) {
                 self.draw_imported_board(ui, &id);
             } else {
                 self.story_graph(ui);

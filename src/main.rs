@@ -5,6 +5,7 @@ mod api;
 mod app_runtime;
 mod bfl;
 mod canvas;
+mod canvas_media;
 mod character_sheet;
 mod codex_chat;
 mod concept_audio;
@@ -41,6 +42,7 @@ mod board_library;
 mod story_canvas;
 mod storyworld;
 mod studio_mcp;
+mod studio_node;
 mod thumbnails;
 mod ui_channel;
 #[cfg(target_os = "linux")]
@@ -1571,6 +1573,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_studio_nodes(ctx);
         let animation_time = if self.ui.reduce_motion { 0. } else { 0.15 };
         if ctx.style().animation_time != animation_time {
             ctx.style_mut(|style| style.animation_time = animation_time);
@@ -1650,6 +1653,7 @@ impl eframe::App for App {
         }
         self.preview.finish_frame();
         self.concept_audio.preview.finish_frame();
+        self.ui.canvas_media.player.finish_frame();
         ctx.request_repaint_after(Duration::from_millis(if self.play { 30 } else { 250 }));
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

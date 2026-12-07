@@ -53,6 +53,8 @@ pub(super) struct CardVideo {
 pub(super) struct UiState {
     pub story: crate::storyworld::StoryUi,
     pub boards: crate::board_library::BoardUi,
+    pub canvas_media: crate::canvas_media::State,
+    pub studio_nodes: crate::studio_node::NodeControls,
     pub regen: Option<(String, String)>,
     pub submit_draft: Option<String>,
     pub composer: Option<crate::regenerate::ComposerSnapshot>,
@@ -242,7 +244,7 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 }
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub(super) enum Icon {
     Board,
     Concepts,
     Generate,
@@ -264,7 +266,7 @@ enum Icon {
 
 /// One optical grid and stroke weight across the desktop chrome. The icons
 /// follow the FigCraft roles: film, edit tracks, relationships, folder, gear.
-fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale: f32) {
+pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale: f32) {
     let stroke = Stroke::new(1.4_f32, color);
     let point = |x: f32, y: f32| center + Vec2::new(x, y) * scale;
     let path = |points: &[(f32, f32)]| {
@@ -829,6 +831,7 @@ impl App {
     pub(super) fn has_inspector(&self) -> bool {
         self.page == Page::Storyboard
             || self.page == Page::Generate
+            || self.viewing_studio_concepts()
             || (self.page == Page::Canvas
                 && (self.design.view == design_library::DesignView::Project
                     || self.selected.as_ref().is_some_and(|id| {
@@ -879,9 +882,14 @@ impl App {
         }
     }
 
+    fn is_graph_workspace(&self) -> bool {
+        (self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas)
+        || (self.page == Page::Canvas && self.design.view == design_library::DesignView::Library && self.ui.story.graph)
+    }
+
     fn outline_open(&self, width: f32) -> bool {
-        if self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas {
-            return false;
+        if self.is_graph_workspace() {
+            return self.ui.boards.drawer_open;
         }
         self.show_outline.unwrap_or(
             width >= 1050.
@@ -968,10 +976,14 @@ impl App {
                                 self.toggle_inspector(width);
                             }
                         }
-                        if matches!(page, Page::Storyboard | Page::Generate) {
+                        if matches!(page, Page::Storyboard | Page::Generate) || (!self.ui.settings_open && self.is_graph_workspace()) {
                             let outline = self.outline_open(width);
-                            if icon_button(ui, Icon::Outline, "Toggle outline", outline).clicked() {
-                                self.show_outline = Some(!outline);
+                            let graph=self.is_graph_workspace();
+                            if icon_button(ui, Icon::Outline, if graph {"Episodes and canvases"} else {"Toggle outline"}, outline).clicked() {
+                                if graph {
+                                    self.ui.boards.drawer_open=!outline;
+                                    if !outline && width<900. {self.show_inspector=Some(false);}
+                                } else {self.show_outline = Some(!outline);}
                             }
                         }
                         if page != Page::Settings {
@@ -1087,7 +1099,7 @@ impl App {
         if !self.ui.settings_open
             && self.outline_open(width)
             && !(width < 900. && self.show_inspector == Some(true))
-            && matches!(self.page, Page::Storyboard | Page::Generate)
+            && (self.is_graph_workspace() || matches!(self.page, Page::Storyboard | Page::Generate))
         {
             egui::SidePanel::left("context_outline")
                 .default_width(if width >= 1440. { 276. } else { 230. })
@@ -1097,6 +1109,10 @@ impl App {
                 .show(ctx, |ui| {
                     if self.ui.settings_open {
                         ui.disable();
+                    }
+                    if self.is_graph_workspace() {
+                        egui::ScrollArea::vertical().show(ui,|ui|self.graph_drawer(ui,self.page==Page::Storyboard));
+                        return;
                     }
                     match self.page {
                         Page::Generate => {
@@ -1561,7 +1577,7 @@ impl App {
                     self.show_inspector = Some(false);
                     return;
                 }
-                if production_graph {
+                if production_graph || self.viewing_studio_concepts() {
                     self.production_card_inspector(ui);
                     return;
                 }
@@ -2802,10 +2818,10 @@ impl App {
         ui.add_space(4.);
         ui.separator();
         if self.ui.storyboard_view == StoryboardView::ProductionCanvas {
-            if let Some(id) = self.board_picker(ui, true) {
+            if let Some(id) = self.active_board(true) {
                 self.draw_imported_board(ui, &id);
             } else {
-                ui.label("Choose a saved canvas or load one for this episode.");
+                if ui.button("Choose storyboard canvas").clicked() {self.ui.boards.drawer_open=true;}
             }
             return;
         }
@@ -3488,7 +3504,7 @@ mod production_tests {
             _=>None
         }).unwrap_or_else(||panic!("Missing {label}"));
         assert!(x("List") < x("Graph"));
-        assert!(x("Graph") < x("Video model"));
+        assert!(x("Graph") < x("Ship at anchor"));
         assert!(app.show_inspector == Some(true));
         assert!(app.p().jobs.is_empty());
     }

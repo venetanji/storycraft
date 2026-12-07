@@ -60,6 +60,8 @@ pub struct BoardCard {
     pub local_concept: Option<String>,
     #[serde(default)]
     pub local_shot: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<crate::studio_node::NodeRun>,
 }
 
 impl BoardLibrary {
@@ -89,6 +91,9 @@ impl BoardLibrary {
             }
             for c in &mut board.cards {
                 if let Some(before) = old.cards.iter().find(|b| b.id == c.id) {
+                    if !before.runs.is_empty() {
+                        c.runs.clone_from(&before.runs);
+                    }
                     if c.local_shot.is_none() {
                         c.local_shot.clone_from(&before.local_shot);
                     }
@@ -166,6 +171,9 @@ impl Board {
 pub(super) struct BoardUi {
     project: String,
     episode: String,
+    pub(super) drawer_open: bool,
+    fit_board: bool,
+    focus_group: Option<String>,
     new_episode: String,
     source: String,
     view_key: String,
@@ -211,13 +219,98 @@ fn source_id(input: &str) -> Option<String> {
 }
 
 impl App {
-    pub(super) fn board_picker(&mut self, ui: &mut egui::Ui, storyboard: bool) -> Option<String> {
+    pub(super) fn active_board(&mut self, storyboard: bool) -> Option<String> {
         if self.ui.boards.project != self.p().id {
             self.ui.boards = BoardUi {
                 project: self.p().id.clone(),
                 ..Default::default()
             };
         }
+        let result = self
+            .ui
+            .boards
+            .load
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(_) => Some(Err("Canvas loader stopped.".into())),
+            });
+        if let Some(result) = result {
+            self.ui.boards.load = None;
+            let target = self.ui.boards.loading_for.take();
+            match result.and_then(|board| {
+                let id = board.id.clone();
+                self.pm().board_library.install(board)?;
+                Ok(id)
+            }) {
+                Ok(id) => {
+                    self.pm().board_library.select(target.as_deref(), Some(id));
+                    self.ui.boards.status.clear();
+                    self.ui.boards.view_key.clear();
+                }
+                Err(e) => self.ui.boards.status = e,
+            }
+        }
+        if !storyboard {
+            return self.p().board_library.concept.clone();
+        }
+        if self.ui.boards.episode.is_empty() {
+            self.ui.boards.episode = if !self.collection.is_empty() {
+                self.collection.clone()
+            } else {
+                self.p()
+                    .board_library
+                    .episodes
+                    .keys()
+                    .next()
+                    .cloned()
+                    .or_else(|| self.p().scenes.first().map(|s| s.collection.clone()))
+                    .unwrap_or_else(|| "Storyboard".into())
+            };
+        }
+        self.p()
+            .board_library
+            .episodes
+            .get(&self.ui.boards.episode)
+            .and_then(|slot| slot.active.clone())
+    }
+
+    pub(super) fn graph_drawer(&mut self, ui: &mut egui::Ui, storyboard: bool) {
+        self.active_board(storyboard);
+        ui.horizontal(|ui| {
+            ui.heading(if storyboard {
+                "Storyboard canvases"
+            } else {
+                "Concept canvas"
+            });
+        });
+        if let Some(id) = self.board_picker(ui, storyboard) {
+            if let Some(board) = self.p().board_library.boards.iter().find(|b| b.id == id) {
+                let source = board.source.clone();
+                let groups: Vec<_> = board
+                    .groups
+                    .iter()
+                    .map(|g| (g.id.clone(), g.name.clone()))
+                    .collect();
+                ui.separator();
+                if ui.button("Fit canvas").clicked() {
+                    self.ui.boards.fit_board = true;
+                }
+                for (id, name) in groups {
+                    if ui.button(name).clicked() {
+                        self.ui.boards.focus_group = Some(id);
+                    }
+                }
+                ui.weak(source);
+            }
+        }
+        if ui.button("Hide drawer").clicked() {
+            self.ui.boards.drawer_open = false;
+        }
+    }
+
+    pub(super) fn board_picker(&mut self, ui: &mut egui::Ui, storyboard: bool) -> Option<String> {
         if storyboard {
             let mut episodes: BTreeSet<String> = self
                 .p()
@@ -274,32 +367,6 @@ impl App {
             });
         }
         let episode = storyboard.then(|| self.ui.boards.episode.clone());
-        let result = self
-            .ui
-            .boards
-            .load
-            .as_ref()
-            .and_then(|rx| match rx.try_recv() {
-                Ok(v) => Some(v),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(_) => Some(Err("Canvas loader stopped.".into())),
-            });
-        if let Some(result) = result {
-            self.ui.boards.load = None;
-            let target = self.ui.boards.loading_for.take();
-            match result.and_then(|board| {
-                let id = board.id.clone();
-                self.pm().board_library.install(board)?;
-                Ok(id)
-            }) {
-                Ok(id) => {
-                    self.pm().board_library.select(target.as_deref(), Some(id));
-                    self.ui.boards.status.clear();
-                    self.ui.boards.view_key.clear();
-                }
-                Err(e) => self.ui.boards.status = e,
-            }
-        }
         let library = &self.p().board_library;
         let mut selected = if let Some(e) = episode.as_ref() {
             library.episodes.get(e).and_then(|s| s.active.clone())
@@ -521,56 +588,39 @@ fn fit(view: &mut BoardUi, screen: Rect, bounds: Rect) {
 }
 
 impl App {
+    pub(super) fn viewing_studio_concepts(&self) -> bool {
+        self.page == Page::Canvas
+            && self.design.view == design_library::DesignView::Library
+            && self.ui.story.graph
+            && self.p().board_library.concept.is_some()
+    }
+
     pub(super) fn production_card_inspector(&mut self, ui: &mut egui::Ui) {
         let state = &self.ui.boards;
-        let card = self
-            .p()
-            .board_library
-            .episodes
-            .get(&state.episode)
-            .and_then(|episode| episode.active.as_ref())
+        let lib = &self.p().board_library;
+        let board = if self.viewing_studio_concepts() {
+            lib.concept.as_ref()
+        } else {
+            lib.episodes
+                .get(&state.episode)
+                .and_then(|e| e.active.as_ref())
+        };
+        let selection = board
             .filter(|id| *id == &state.view_key)
-            .and_then(|id| self.p().board_library.boards.iter().find(|b| &b.id == id))
+            .and_then(|id| lib.boards.iter().find(|b| &b.id == id))
             .and_then(|b| {
                 b.cards
                     .iter()
                     .find(|c| Some(&c.id) == state.selected.as_ref())
+                    .map(|c| (b.id.clone(), c.clone()))
             });
-        let Some(card) = card else {
-            ui.label("Select a shot on the graph to edit its generation options.");
-            return;
-        };
-        if let Some(index) = card
-            .local_shot
-            .as_ref()
-            .and_then(|id| self.p().shots.iter().position(|s| &s.id == id))
-        {
-            self.shot_inspector(ui, index);
-            return;
+        if let Some((board, card)) = selection {
+            egui::ScrollArea::vertical()
+                .id_salt(("studio-node", &board, &card.id))
+                .show(ui, |ui| self.studio_node_inspector(ui, &board, &card));
+        } else {
+            ui.label("Select a canvas node to inspect its settings and outputs.");
         }
-        if let Some(index) = card
-            .local_concept
-            .as_ref()
-            .and_then(|id| self.p().nodes.iter().position(|n| &n.id == id))
-        {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.concept_inspector(ui, index);
-                self.concept_library_controls(ui, index);
-            });
-            return;
-        }
-        ui.heading(&card.name);
-        ui.weak(&card.kind);
-        ui.hyperlink_to(
-            "Open in Studio",
-            format!(
-                "https://bfl-studio.preview.bfl.ai/canvas?project={}",
-                state.view_key
-            ),
-        );
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(&card.text);
-        });
     }
 
     pub(super) fn draw_imported_board(&mut self, ui: &mut egui::Ui, id: &str) {
@@ -636,45 +686,12 @@ impl App {
                 };
             }
         }
-        let mut open_shot = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Fit canvas").clicked() {
-                focus = Some(bounds);
-            }
-            if !groups.is_empty() {
-                ui.menu_button("Scenes", |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(320.)
-                        .show(ui, |ui| {
-                            for (g, r) in &groups {
-                                if ui.button(&g.name).clicked() {
-                                    focus = Some(*r);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                });
-            }
-            if let Some(c) = board
-                .cards
-                .iter()
-                .find(|c| Some(&c.id) == view.selected.as_ref())
-            {
-                if let Some(shot) = c
-                    .local_shot
-                    .as_ref()
-                    .and_then(|id| project.shots.iter().find(|s| &s.id == id))
-                {
-                    if ui.button("Open shot").clicked() {
-                        open_shot = Some((shot.id.clone(), shot.scene.clone()));
-                    }
-                }
-                ui.label(&c.name);
-            }
-            if !board.source.is_empty() {
-                ui.weak(&board.source);
-            }
-        });
+        if std::mem::take(&mut view.fit_board) {
+            focus = Some(bounds);
+        }
+        if let Some(group) = view.focus_group.take() {
+            focus = groups.iter().find(|(g, _)| g.id == group).map(|(_, r)| *r);
+        }
         let (screen, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::ZERO),
             egui::Sense::click_and_drag(),
@@ -732,7 +749,7 @@ impl App {
                 }
             }
         }
-        let mut open_concept = None;
+
         for c in &board.cards {
             let (rect, path) = &geometry[c.id.as_str()];
             let frame = transform(*rect);
@@ -748,8 +765,14 @@ impl App {
             interface::paint_canvas_card(&painter, frame, zoom, selected, interface::CARD);
             let clipped = painter.with_clip_rect(screen.intersect(frame));
             let font = |size: f32| egui::FontId::proportional(size * zoom);
+            crate::canvas_media::paint_kind(
+                &clipped,
+                frame.min + Vec2::new(16., 17.) * zoom,
+                &c.kind,
+                zoom,
+            );
             clipped.text(
-                frame.min + Vec2::new(8., 8.) * zoom,
+                frame.min + Vec2::new(32., 8.) * zoom,
                 egui::Align2::LEFT_TOP,
                 &c.name,
                 font(15.),
@@ -780,9 +803,7 @@ impl App {
             }
             if !pinch && click.clicked() {
                 view.selected = Some(c.id.clone());
-                if self.page == Page::Canvas {
-                    open_concept.clone_from(&c.local_concept);
-                }
+                self.show_inspector = Some(true);
                 if self.page == Page::Storyboard {
                     self.show_inspector = Some(true);
                     if c.local_shot.is_some() {
@@ -798,23 +819,6 @@ impl App {
                 }
             }
             click.on_hover_text(format!("{} · {}", c.kind, c.name));
-        }
-        if let Some(id) = open_concept {
-            self.open_concept_editor(&id);
-        }
-        if let Some((id, scene)) = open_shot {
-            self.collection = self
-                .p()
-                .scenes
-                .iter()
-                .find(|s| s.id == scene)
-                .map(|s| s.collection.clone())
-                .unwrap_or_default();
-            self.selected_scene = None;
-            self.selected_shot = Some(id);
-            self.page = Page::Storyboard;
-            self.ui.storyboard_view = interface::StoryboardView::Generations;
-            self.show_inspector = Some(false);
         }
     }
 }

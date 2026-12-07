@@ -5,10 +5,12 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
-export async function withStudioCanvas(server, work, {readOnly=false}={}) {
+export async function withStudioCanvas(server, work, {readOnly=false,tools}={}) {
   if (!/^[a-zA-Z0-9_-]+$/.test(server)) throw Error('Invalid Studio connection name');
   const origin='https://bfl-studio.preview.bfl.ai';
-  const allowed=readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas'];
+  const allowed=tools ?? (readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas']);
+  const supported=['read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','get_canvas_run','get_generation','get_asset','confirm_download'];
+  if (!allowed.length || allowed.some(name=>!supported.includes(name))) throw Error('Unsupported canvas tool scope');
   const cwd=await mkdtemp(join(tmpdir(),'storycraft-canvas-'));
   const cfg=`mcp_servers={${server}={url="${origin}/mcp",enabled_tools=${JSON.stringify(allowed)}}}`;
   const proc=spawn('codex',['-c',cfg,'app-server','--listen','stdio://'],{cwd,stdio:['pipe','pipe','ignore']});
@@ -51,10 +53,11 @@ export async function withStudioCanvas(server, work, {readOnly=false}={}) {
     const status=await rpc('mcpServerStatus/list',{threadId,serverName:server,detail:'toolsAndAuthOnly',limit:100});
     const info=status.data.find(s=>s.name===server);
     if(!info || !allowed.every(n=>info.tools?.[n])) throw Error('The configured BFL Studio MCP connection must expose '+allowed.join(', ')+'.');
-    return await work(async (name,args)=>{
+    return await work(async (name,args,{raw=false}={})=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);
       const reply=await rpc('mcpServer/tool/call',{threadId,server,tool:name,arguments:args});
       if(reply.isError) throw Error(reply.structuredContent?.message || reply.content?.[0]?.text || 'Studio refused the canvas edit');
+      if(raw && name==='get_asset' && args.preview===true) return reply;
       return reply.structuredContent ?? JSON.parse(reply.content[0].text);
     });
   } finally {
