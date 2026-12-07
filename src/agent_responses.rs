@@ -499,7 +499,7 @@ fn read_result(response: &Value) -> Result<(String, bool), &'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader, Read, Write},
@@ -577,20 +577,20 @@ mod tests {
         assert_eq!(redact("key test-only", "test-only", true), "key [redacted]");
     }
 
-    fn final_message(answer: &str) -> Value {
+    pub(crate) fn final_message(answer: &str) -> Value {
         json!({"object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":answer}]}]})
     }
-    fn listen() -> TcpListener {
+    pub(crate) fn listen() -> TcpListener {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("fixture needs an IPv4 loopback socket")
     }
-    fn settings(server: &TcpListener) -> Profile {
+    pub(crate) fn settings(server: &TcpListener) -> Profile {
         let port = server.local_addr().unwrap().port();
         Profile {
             endpoint: format!("http://localhost:{port}/v1/responses"),
             model: "fixture-model".into(),
         }
     }
-    fn read_request(stream: &mut TcpStream) -> (String, Value) {
+    pub(crate) fn read_request(stream: &mut TcpStream) -> (String, Value) {
         stream
             .set_read_timeout(Some(Duration::from_secs(4)))
             .unwrap();

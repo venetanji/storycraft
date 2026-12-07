@@ -1288,9 +1288,7 @@ impl App {
             match self.ui.shot_dock {
                 Some(ShotDockTab::Chat) => {
                     if let Some(mut shot) = target.clone() {
-                        egui::ScrollArea::vertical().id_salt(("production_chat", &shot)).show(ui, |ui| {
-                            self.shot_chat(ui, &project, &mut shot);
-                        });
+                        self.shot_chat(ui, &project, &mut shot);
                     } else {
                         ui.label("Select a shot to discuss it. In Graph, choose a node linked to a shot.");
                     }

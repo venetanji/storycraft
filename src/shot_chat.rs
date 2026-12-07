@@ -180,6 +180,7 @@ pub(super) struct Chat {
     active: Option<Active>,
     login: Option<(String, String)>,
     notice: &'static str,
+    turn_notice: Option<(Pin, Outcome)>,
     mention_index: usize,
     history: bool,
 }
@@ -255,6 +256,7 @@ impl Chat {
             return;
         }
         self.records.insert(pin.clone(), new);
+        self.turn_notice.take_if(|(shot, _)| shot == pin);
         self.notice = "";
         self.history = false;
     }
@@ -265,6 +267,7 @@ impl Chat {
         match store.chat(&pin.0, &pin.1, Some(id)) {
             Ok(c) => {
                 self.records.insert(pin.clone(), c);
+                self.turn_notice.take_if(|(shot, _)| shot == pin);
                 self.history = false;
                 self.notice = "";
                 true
@@ -361,11 +364,6 @@ impl Chat {
                     self.active = Some(a);
                     return;
                 }
-                self.notice = match outcome {
-                    Outcome::Complete => "",
-                    Outcome::Interrupted => "Stopped. Your original draft is available below.",
-                    Outcome::Failed(e) => e,
-                };
                 if let Some(record) = self.records.get_mut(&a.pin) {
                     if outcome == Outcome::Complete {
                         record.draft.clear();
@@ -388,6 +386,9 @@ impl Chat {
                         }
                     }
                     self.save(store, &a.pin);
+                }
+                if outcome != Outcome::Complete {
+                    self.turn_notice = Some((a.pin, outcome));
                 }
             }
         }
@@ -428,6 +429,7 @@ impl Chat {
             return;
         }
         self.mode = mode;
+        self.turn_notice = None;
         if mode != Mode::Codex {
             self.runtime.take();
             self.ready = Ready::Disconnected;
@@ -449,6 +451,7 @@ impl Chat {
                 }
                 self.response_settings = profile.clone();
                 self.responses = profile;
+                self.turn_notice = None;
                 self.notice = "";
             }
             Err(e) => self.notice = e,
@@ -507,6 +510,7 @@ impl Chat {
             route: self.route(),
         };
         self.notice = "";
+        self.turn_notice.take_if(|(shot, _)| shot == pin);
         match self.mode {
             Mode::Codex => {
                 if self.action(Action::Send { id, input }) {
@@ -519,7 +523,7 @@ impl Chat {
                         self.response_turn = Some(turn);
                         self.active = Some(a);
                     }
-                    Err(e) => self.notice = e,
+                    Err(e) => self.turn_notice = Some((pin.clone(), Outcome::Failed(e))),
                 }
             }
             Mode::External => {}
@@ -884,114 +888,210 @@ impl App {
             ui.label(self.chat.notice);
             return;
         }
+        // Reserve the composer before laying out the scrollable transcript.
+        let composer_height = (ui.available_height() * 0.24).clamp(50., 76.);
+        let footer_height = composer_height + 38. + ui.spacing().item_spacing.y;
+        let problem = egui::TopBottomPanel::bottom(ui.make_persistent_id(("agent-composer", &pin)))
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .exact_height(footer_height)
+            .show_inside(ui, |ui| self.chat_composer(ui, &pin, composer_height))
+            .inner;
+
         let active = self.chat.active.as_ref().filter(|a| a.pin == pin);
+        let retry_notice = self
+            .chat
+            .turn_notice
+            .as_ref()
+            .filter(|(shot, _)| shot == &pin);
+        if let Some(a) = active {
+            ui.weak(if a.stopping {
+                "Stopping…"
+            } else if !a.answer.is_empty() {
+                "Receiving reply…"
+            } else if a.started {
+                "Waiting for reply…"
+            } else if a.route.is_some() {
+                "Sending to Responses API…"
+            } else {
+                "Sending to Codex…"
+            });
+        } else if self.chat.active.is_some() {
+            ui.weak("Another shot is waiting for a reply.");
+        } else if let Some((_, outcome)) = retry_notice {
+            match outcome {
+                Outcome::Failed(message) => {
+                    ui.colored_label(ui.visuals().error_fg_color, *message);
+                }
+                Outcome::Interrupted => {
+                    ui.weak("Stopped. Your draft is ready to edit.");
+                }
+                Outcome::Complete => {}
+            }
+        } else if !self.chat.notice.is_empty() {
+            ui.small(self.chat.notice);
+        } else if let Some(problem) = problem {
+            ui.small(problem);
+        }
+
         let conversation = &self.chat.records[&pin];
-        let viewport_remaining = (ui.clip_rect().bottom() - ui.cursor().top()).max(0.);
-        egui::ScrollArea::vertical().id_salt(("shot-discussion",&pin)).stick_to_bottom(true)
-            .auto_shrink([true, false])
-            .max_height((viewport_remaining - 220.).max(45.)).show(ui,|ui|{
-                if conversation.pairs.is_empty()&&active.is_none(){
-                    ui.label("Discuss the prompt, continuity, or a story concept. Type @ to bring a concept into the conversation.");
+        egui::ScrollArea::vertical()
+            .id_salt(("shot-discussion", &pin))
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.)
+            .show(ui, |ui| {
+                if conversation.pairs.is_empty() && active.is_none() && retry_notice.is_none() {
+                    ui.weak(
+                        "Discuss the shot’s prompt or continuity. Type @ to mention a concept.",
+                    );
                 }
                 for row in &conversation.pairs {
-                    ui.strong("You");ui.label(&row.question);
-                    ui.strong(if row.route.is_some(){"Responses API"}else{"Codex"});ui.label(&row.answer);
-                    match row.state{PairState::Stopped=>{ui.small("Stopped");},PairState::Incomplete=>{ui.small("Incomplete");},PairState::Complete=>{}}
+                    ui.strong("You");
+                    ui.label(&row.question);
+                    ui.strong(if row.route.is_some() {
+                        "Responses API"
+                    } else {
+                        "Codex"
+                    });
+                    ui.label(&row.answer);
+                    match row.state {
+                        PairState::Stopped => {
+                            ui.small("Stopped");
+                        }
+                        PairState::Incomplete => {
+                            ui.small("Incomplete");
+                        }
+                        PairState::Complete => {}
+                    }
                     ui.separator();
                 }
-                if let Some(a)=active{
-                    ui.strong("You");ui.label(&a.question);ui.strong(if a.route.is_some(){"Responses API"}else{"Codex"});
-                    if !a.answer.is_empty(){ui.label(&a.answer);}else{ui.small(if a.started{"Waiting for reply…"}else{"Preparing discussion…"});}
+                if let Some(a) = active {
+                    ui.strong("You");
+                    ui.label(&a.question);
+                    if !a.answer.is_empty() {
+                        ui.strong(if a.route.is_some() {
+                            "Responses API"
+                        } else {
+                            "Codex"
+                        });
+                        ui.label(&a.answer);
+                    }
                 }
             });
-        let own_busy = active.is_some();
-        let mut draft = conversation.draft.clone();
+    }
+
+    fn chat_composer(&mut self, ui: &mut egui::Ui, pin: &Pin, height: f32) -> Option<String> {
+        let own_busy = self.chat.active.as_ref().is_some_and(|a| &a.pin == pin);
+        let mut draft = self.chat.records[pin].draft.clone();
         let before = draft.clone();
-        ui.separator();
-        ui.add_enabled_ui(!own_busy, |ui| self.chat_mentions(ui, &mut draft, &pin));
+        ui.add_enabled_ui(!own_busy, |ui| {
+            self.chat_mentions(ui, &mut draft, pin, height)
+        });
         if draft.len() > MAX_PROMPT {
             draft = clip(&draft, MAX_PROMPT - 3);
         }
         if draft != before {
-            self.chat.records.get_mut(&pin).unwrap().draft = draft.clone();
-            self.chat.save(&self.store, &pin);
+            self.chat
+                .records
+                .get_mut(pin)
+                .unwrap()
+                .draft
+                .clone_from(&draft);
+            self.chat.save(&self.store, pin);
         }
+        let context = pinned_context(self.p(), &pin.1, &draft);
+        let problem = self
+            .chat
+            .configuration_problem()
+            .map(str::to_owned)
+            .or_else(|| context.as_ref().err().cloned());
+        ui.horizontal(|ui| {
+            ui.menu_button("Context", |ui| {
+                ui.set_max_width(300.);
+                self.chat_context(ui, pin, &context);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(a) = &self.chat.active {
+                    if ui
+                        .add_enabled(
+                            !a.stopping,
+                            egui::Button::new(if a.stopping { "Stopping…" } else { "Stop" })
+                                .min_size(Vec2::new(88., 34.)),
+                        )
+                        .clicked()
+                    {
+                        self.chat.stop(&self.store);
+                    }
+                } else if ui
+                    .add_enabled(
+                        problem.is_none() && !draft.trim().is_empty(),
+                        interface::primary_button("Send"),
+                    )
+                    .clicked()
+                {
+                    if let Ok(mut context) = context {
+                        self.chat.studio.decorate(self.chat.mode, &mut context);
+                        let route = self.chat.route();
+                        let request =
+                            envelope(&draft, &context, &self.chat.records[pin], route.as_deref());
+                        self.chat.send(&self.store, &self.runtime, pin, request);
+                        if self.chat.active.is_some() {
+                            self.chat.studio.attach_next = false;
+                        }
+                    }
+                }
+            });
+        });
+        problem
+    }
+
+    fn chat_context(&mut self, ui: &mut egui::Ui, pin: &Pin, context: &Result<Value, String>) {
+        let snapshot = match context {
+            Ok(context) => context,
+            Err(e) => {
+                ui.small(e);
+                return;
+            }
+        };
         if self.chat.mode == Mode::Codex && !self.chat.studio.ids.is_empty() {
             ui.add_enabled(
-                !own_busy,
+                self.chat.active.is_none(),
                 egui::Checkbox::new(
                     &mut self.chat.studio.attach_next,
                     "Include BFL Studio model catalog",
                 ),
             );
         }
-        let context = pinned_context(self.p(), shot, &draft).map(|mut context| {
-            self.chat.studio.decorate(self.chat.mode, &mut context);
-            context
-        });
-        match &context {
-            Ok(snapshot) => {
-                ui.collapsing("Context sent with this message",|ui|{
-                    egui::ScrollArea::vertical().max_height(110.).show(ui,|ui|{ui.label(snapshot.to_string());});
-                    let route=self.chat.route();
-                    let count=self.chat.records[&pin].pairs.iter().filter(|p|p.state==PairState::Complete&&p.route==route).take(5).count();
-                    if count>0{ui.small(format!("{count} previous completed exchanges from this discussion with the same provider and model."));}
-                    if self.chat.mode==Mode::Responses && self.chat.configuration_ready(){
-                        ui.small(format!("Recipient: {} · {}",self.chat.responses.endpoint,self.chat.responses.model));
-                    }
-                    ui.small("No files, images, or project-wide notes.");
-                });
-            }
-            Err(e) => {
-                ui.small(e);
-            }
+        let mut snapshot = snapshot.clone();
+        self.chat.studio.decorate(self.chat.mode, &mut snapshot);
+        ui.strong("Context sent with this message");
+        egui::ScrollArea::vertical()
+            .max_height(110.)
+            .show(ui, |ui| {
+                ui.label(snapshot.to_string());
+            });
+        let route = self.chat.route();
+        let count = self.chat.records[pin]
+            .pairs
+            .iter()
+            .filter(|p| p.state == PairState::Complete && p.route == route)
+            .take(5)
+            .count();
+        if count > 0 {
+            ui.small(format!(
+                "{count} previous completed exchanges with this provider and model."
+            ));
         }
-        if let Some(a) = &self.chat.active {
-            if a.pin != pin {
-                ui.small("Another shot is waiting for a reply.");
-            }
-            if ui
-                .add_enabled(
-                    !a.stopping,
-                    egui::Button::new(if a.stopping { "Stopping…" } else { "Stop" }),
-                )
-                .clicked()
-            {
-                self.chat.stop(&self.store);
-            }
-        } else {
-            let problem = self
-                .chat
-                .configuration_problem()
-                .or_else(|| draft.trim().is_empty().then_some("Enter a message."));
-            if let Some(message) = problem {
-                ui.small(message);
-            }
-            if ui
-                .add_enabled(
-                    problem.is_none() && context.is_ok(),
-                    interface::primary_button("Send"),
-                )
-                .clicked()
-            {
-                let route = self.chat.route();
-                let request = envelope(
-                    &draft,
-                    context.as_ref().unwrap(),
-                    &self.chat.records[&pin],
-                    route.as_deref(),
-                );
-                self.chat.send(&self.store, &self.runtime, &pin, request);
-                if self.chat.active.is_some() {
-                    self.chat.studio.attach_next = false;
-                }
-            }
+        if self.chat.mode == Mode::Responses && self.chat.configuration_ready() {
+            ui.small(format!(
+                "Recipient: {} · {}",
+                self.chat.responses.endpoint, self.chat.responses.model
+            ));
         }
-
-        if !self.chat.notice.is_empty() {
-            ui.small(self.chat.notice);
-        }
+        ui.small("Text only. Files, images, and project-wide notes stay local.");
     }
+
     fn chat_history(&mut self, ui: &mut egui::Ui, project: &str, shot: &mut String) {
         let Ok(history) = self.store.chat_history(project) else {
             ui.small("The saved discussions could not be read.");
@@ -1034,7 +1134,7 @@ impl App {
             }
         });
     }
-    fn chat_mentions(&mut self, ui: &mut egui::Ui, text: &mut String, pin: &Pin) {
+    fn chat_mentions(&mut self, ui: &mut egui::Ui, text: &mut String, pin: &Pin, height: f32) {
         let editor = ui.make_persistent_id(("discuss", &pin));
         let marker = editor.with("mention-active");
         let intercept = ui
@@ -1054,13 +1154,21 @@ impl App {
         } else {
             (false, false, false, false)
         };
-        let mut out = interface::text_area(text)
-            .id(editor)
-            .min_size(Vec2::new(0., 104.))
-            .desired_rows(3)
-            .desired_width(f32::INFINITY)
-            .hint_text("Discuss this shot… @ to mention")
-            .show(ui);
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt(editor.with("scroll"))
+            .max_height(height)
+            .min_scrolled_height(0.)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                interface::text_area(text)
+                    .id(editor)
+                    .min_size(Vec2::new(0., height))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Discuss this shot… @ to mention")
+                    .show(ui)
+            });
+        let mut out = scroll.inner;
         let popup = if escape {
             out.response.surrender_focus();
             None
@@ -1094,30 +1202,34 @@ impl App {
             self.chat.mention_index = (self.chat.mention_index + hits.len() - 1) % hits.len();
         }
         let selected = self.chat.mention_index.min(hits.len() - 1);
-        egui::ScrollArea::vertical()
-            .id_salt(editor.with("candidates"))
-            .max_height(66.)
-            .show(ui, |ui| {
-                for (i, (handle, title)) in hits.iter().enumerate() {
-                    if ui
-                        .selectable_label(selected == i, format!("@{handle}  ·  {title}"))
-                        .clicked()
-                        || (accept && selected == i)
-                    {
-                        text.replace_range(range.clone(), &format!("@{handle} "));
-                        let at = text[..range.start].chars().count() + handle.len() + 2;
-                        out.state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::one(
-                                egui::text::CCursor::new(at),
-                            )));
-                        out.state.store(ui.ctx(), out.response.id);
-                        out.response.request_focus();
-                        ui.ctx().data_mut(|d| d.insert_temp(marker, false));
-                        self.chat.mention_index = 0;
-                        break;
+        egui::Area::new(editor.with("candidates"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(scroll.inner_rect.left_top())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(scroll.inner_rect.width());
+                    for (i, (handle, title)) in hits.iter().enumerate() {
+                        if ui
+                            .selectable_label(selected == i, format!("@{handle}  ·  {title}"))
+                            .clicked()
+                            || (accept && selected == i)
+                        {
+                            text.replace_range(range.clone(), &format!("@{handle} "));
+                            let at = text[..range.start].chars().count() + handle.len() + 2;
+                            out.state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(
+                                    egui::text::CCursor::new(at),
+                                )));
+                            out.state.store(ui.ctx(), out.response.id);
+                            out.response.request_focus();
+                            ui.ctx().data_mut(|d| d.insert_temp(marker, false));
+                            self.chat.mention_index = 0;
+                            break;
+                        }
                     }
-                }
+                });
             });
     }
 }
@@ -1439,21 +1551,6 @@ mod tests {
                 },
             )
         };
-        fn text_rect(output: &egui::FullOutput, expected: &str) -> Option<Rect> {
-            fn find(shape: &egui::Shape, expected: &str) -> Option<Rect> {
-                match shape {
-                    egui::Shape::Text(t) if t.galley.text() == expected => {
-                        Some(t.visual_bounding_rect())
-                    }
-                    egui::Shape::Vec(children) => children.iter().find_map(|s| find(s, expected)),
-                    _ => None,
-                }
-            }
-            output
-                .shapes
-                .iter()
-                .find_map(|s| find(&s.shape, expected).filter(|r| s.clip_rect.intersects(*r)))
-        }
         let _ = frame(&mut app, vec![]);
         let layout = frame(&mut app, vec![]);
         let point = text_rect(&layout, "Send")
@@ -1484,5 +1581,191 @@ mod tests {
         let external = frame(&mut app, vec![]);
         assert!(text_rect(&external, "External MCP").is_some());
         assert!(text_rect(&external, "Send").is_none());
+    }
+
+    fn text_rect(output: &egui::FullOutput, expected: &str) -> Option<Rect> {
+        fn find(shape: &egui::Shape, expected: &str) -> Option<Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == expected => {
+                    Some(t.visual_bounding_rect())
+                }
+                egui::Shape::Vec(children) => children.iter().find_map(|s| find(s, expected)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, expected).filter(|r| s.clip_rect.contains_rect(*r)))
+    }
+
+    #[test]
+    fn production_drawer_shows_pending_and_streamed_responses() {
+        responses_drawer(false, Vec2::new(1440., 760.));
+    }
+
+    #[test]
+    fn compact_production_drawer_keeps_send_and_rejection_visible_with_long_draft() {
+        responses_drawer(true, Vec2::new(740., 420.));
+    }
+
+    fn responses_drawer(reject: bool, size: Vec2) {
+        use agent_responses::tests::{final_message, listen, read_request, settings};
+        use std::io::Write;
+
+        let server = listen();
+        let profile = settings(&server);
+        let receipt = server.try_clone().unwrap();
+        let (release, hold) = mpsc::channel();
+        let question = "Review the scene pacing.\n".repeat(35);
+        let expected = question.clone();
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let (headers, request) = read_request(&mut socket);
+            assert!(headers.starts_with("post /v1/responses http/1.1\r\n"));
+            assert_eq!(request["model"], "fixture-model");
+            let input: Value = serde_json::from_str(request["input"].as_str().unwrap()).unwrap();
+            assert_eq!(input["question"], expected);
+            assert_eq!(input["pinned_context"]["shot"]["id"], "pinned-shot");
+            if reject {
+                write!(
+                    socket,
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+            } else {
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                write!(
+                    socket,
+                    "data: {}\r\n\r\n",
+                    json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Opening beat."})
+                )
+                .unwrap();
+                hold.recv_timeout(Duration::from_secs(6)).unwrap();
+                write!(
+                    socket,
+                    "data: {}\r\n\r\n",
+                    json!({"type":"response.completed","response":final_message("Opening beat. Let the pause play.")})
+                )
+                .unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let project = fixture();
+        let pin: Pin = (project.id.clone(), "pinned-shot".into());
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(
+            &ctx,
+            dir.path().into(),
+            store,
+            Workspace {
+                projects: vec![project],
+                ..Default::default()
+            },
+        );
+        app.page = Page::Storyboard;
+        app.selected_shot = Some(pin.1.clone());
+        app.ui.shot_dock = Some(interface::ShotDockTab::Chat);
+        app.chat.mode = Mode::Responses;
+        app.chat.responses = profile.clone();
+        app.chat.response_settings = profile;
+        assert!(app.chat.prepare_record(&app.store, &pin));
+        app.chat
+            .records
+            .get_mut(&pin)
+            .unwrap()
+            .draft
+            .clone_from(&question);
+
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("test_header")
+                        .exact_height(44.)
+                        .show(ctx, |ui| {
+                            ui.label("Production");
+                        });
+                    app.inspector(ctx);
+                },
+            )
+        };
+        let _ = frame(&mut app, vec![]);
+        let layout = frame(&mut app, vec![]);
+        let point = text_rect(&layout, "Send")
+            .expect("Send must stay visible with a long draft")
+            .center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(point), press(true)],
+        );
+        let _ = frame(&mut app, vec![press(false)]);
+        assert!(app.chat.active.is_some());
+        let layout = frame(&mut app, vec![]);
+        assert!(text_rect(&layout, "Sending to Responses API…").is_some());
+        assert!(text_rect(&layout, "Stop").is_some());
+
+        let pump = |app: &mut App, done: fn(&Chat) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !done(&app.chat) {
+                assert!(
+                    Instant::now() < deadline,
+                    "Responses request did not update"
+                );
+                std::thread::sleep(Duration::from_millis(8));
+                app.chat.update(&app.store);
+            }
+        };
+        if !reject {
+            pump(&mut app, |c| {
+                c.active.as_ref().is_some_and(|a| !a.answer.is_empty())
+            });
+            let _ = frame(&mut app, vec![]);
+            let layout = frame(&mut app, vec![]);
+            assert!(text_rect(&layout, "Opening beat.").is_some());
+            release.send(()).unwrap();
+        }
+        pump(&mut app, |c| c.active.is_none());
+        worker.join().unwrap();
+        receipt.set_nonblocking(true).unwrap();
+        assert_eq!(
+            receipt.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let saved = app.store.chat(&pin.0, &pin.1, None).unwrap();
+        let _ = frame(&mut app, vec![]);
+        let layout = frame(&mut app, vec![]);
+        if reject {
+            assert_eq!(saved.draft, question);
+            assert!(saved.pairs.is_empty());
+            assert!(text_rect(&layout, "Send").is_some());
+            assert!(text_rect(
+                &layout,
+                "The endpoint rejected access. Check the API key and model permissions."
+            )
+            .is_some());
+        } else {
+            assert!(saved.draft.is_empty());
+            assert_eq!(saved.pairs.len(), 1);
+            assert_eq!(saved.pairs[0].answer, "Opening beat. Let the pause play.");
+            assert!(text_rect(&layout, &saved.pairs[0].answer).is_some());
+        }
     }
 }
