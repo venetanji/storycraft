@@ -49,12 +49,17 @@ impl DesignState {
 
 impl App {
     pub(super) fn design_library(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Design canvases");
-        ui.label(
-            RichText::new("Create reusable concepts in their own production graphs.")
-                .color(Color32::from_gray(175)),
-        );
-        ui.add_space(12.);
+        ui.heading("Concepts");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.ui.story.graph, false, "List");
+            ui.selectable_value(&mut self.ui.story.graph, true, "Story graph");
+        });
+        if self.ui.story.graph {
+            self.story_graph(ui);
+            return;
+        }
+        ui.small("Backstories, media and reference variants for the production.");
+        ui.add_space(8.);
         let categories = self.p().concept_categories();
         if !categories.iter().any(|c| c.id == self.design.category) {
             self.design.category = "characters".into();

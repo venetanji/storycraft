@@ -34,6 +34,7 @@ pub(super) enum OutputFilter {
 
 #[derive(Default)]
 pub(super) struct UiState {
+    pub story: crate::storyworld::StoryUi,
     pub regen: Option<(String, String)>,
     pub submit_draft: Option<String>,
     pub shot_media: ShotMedia,
@@ -996,6 +997,10 @@ impl App {
     }
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
+        if self.ui.story.panel.is_some() && self.page == Page::Storyboard {
+            self.story_drawer(ctx);
+            return;
+        }
         if self.ui.regen.is_some() {
             self.regeneration_drawer(ctx);
             return;
@@ -2111,6 +2116,19 @@ impl App {
                 .size(12.)
                 .color(MUTED),
             );
+            if ui
+                .small_button("Discuss")
+                .on_hover_text("Prepare a pinned context brief for your external agent")
+                .clicked()
+            {
+                self.close_regen();
+                self.ui.story.panel = Some(crate::storyworld::Panel::Brief(
+                    self.p().id.clone(),
+                    shot.id.clone(),
+                    String::new(),
+                ));
+                self.show_inspector = Some(true);
+            }
             if ui.small_button("Open sequencer").clicked() {
                 self.open_scene_preview(&shot.scene);
             }
@@ -2400,6 +2418,21 @@ impl App {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&scene.title).size(15.).strong());
+                        if ui
+                            .small_button("Drafts")
+                            .on_hover_text(
+                                "Compare alternate scene and shot writing without changing the cut",
+                            )
+                            .clicked()
+                        {
+                            self.close_regen();
+                            self.ui.story.panel = Some(crate::storyworld::Panel::Scene(
+                                self.p().id.clone(),
+                                scene.id.clone(),
+                                None,
+                            ));
+                            self.show_inspector = Some(true);
+                        }
                         ui.label(
                             RichText::new(format!(
                                 "{} shots  ·  {:.1} s",

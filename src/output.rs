@@ -932,16 +932,17 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_new_video_clears_only_the_previous_takes_trim() {
+    fn new_video_is_a_candidate_until_selected_and_original_trim_is_restorable() {
         let mut project = trimmed_project();
-        let job = job("shot", Kind::Video);
-        let selected = project.accept_output(&job, "/workspace/assets/new.mp4", None);
-        assert_eq!(
-            project.shots[0].video_asset.as_deref(),
-            Some(selected.as_str())
-        );
+        let trim = project.shots[0].edit.clone();
+        let selected =
+            project.accept_output(&job("shot", Kind::Video), "/workspace/assets/new.mp4", None);
+        assert_eq!(project.shots[0].video_asset.as_deref(), Some("current"));
+        assert_eq!(project.shots[0].edit, trim);
+        project.select_shot_output("shot", &selected).unwrap();
         assert!(project.shots[0].edit.is_none());
-        assert!(project.assets.iter().any(|asset| asset.id == "current"));
+        project.select_shot_output("shot", "current").unwrap();
+        assert_eq!(project.shots[0].edit, trim);
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod regenerate;
 mod sequence;
 mod sequencer_ui;
 mod store;
+mod storyworld;
 mod studio_mcp;
 mod ui_channel;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
@@ -347,6 +348,7 @@ impl App {
                 .into();
     }
     fn stage_shot_generation(&mut self, index: usize, kind: Kind) {
+        self.ui.story.panel = None;
         let shot = self.p().shots[index].clone();
         let anchor = self
             .p()
@@ -1424,6 +1426,16 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.ui.regen.is_some() && !self.regen_matches() {
             self.close_regen();
+        }
+        if self
+            .ui
+            .story
+            .panel
+            .as_ref()
+            .is_some_and(|panel| !panel.matches(self))
+        {
+            self.ui.story.panel = None;
+            self.show_inspector = Some(false);
         }
         self.events();
         self.poll();

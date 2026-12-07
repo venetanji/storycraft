@@ -363,6 +363,10 @@ pub struct Project {
     pub prompts: Vec<PromptRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub design_categories: Vec<DesignCategory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub story_links: Vec<crate::storyworld::StoryLink>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub scene_revisions: std::collections::BTreeMap<String, Vec<crate::storyworld::SceneRevision>>,
 }
 impl Project {
     pub fn new(name: &str) -> Self {
@@ -379,6 +383,8 @@ impl Project {
             scenes: vec![],
             prompts: vec![],
             design_categories: vec![],
+            story_links: vec![],
+            scene_revisions: Default::default(),
         }
     }
     pub fn normalize_scenes(&mut self) {
@@ -453,6 +459,7 @@ impl Project {
                 anyhow::bail!("Scene {} has an unknown location prompt", scene.title);
             }
         }
+        self.validate_storyworld().map_err(anyhow::Error::msg)?;
         self.validate_canvas().map_err(anyhow::Error::msg)?;
         crate::continuity::validate_project(self)?;
         Ok(())
@@ -1243,6 +1250,8 @@ impl Project {
                 }
             }
         }
+        self.story_links
+            .retain(|e| !removed.contains(&e.from) && !removed.contains(&e.to));
         self.nodes.retain(|n| !removed.contains(&n.id));
         self.edges
             .retain(|(a, b)| !removed.contains(a) && !removed.contains(b));

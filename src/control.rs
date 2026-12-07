@@ -578,6 +578,30 @@ fn clone_project(
     } else {
         BTreeMap::new()
     };
+    copy.scene_revisions = source
+        .scene_revisions
+        .iter()
+        .filter_map(|(scene, revisions)| {
+            let revision_list = revisions
+                .iter()
+                .map(|r| {
+                    let mut r = r.clone();
+                    r.id = id();
+                    r.shots = r
+                        .shots
+                        .into_iter()
+                        .filter_map(|(k, v)| Some((shots.get(&k)?.clone(), v)))
+                        .collect();
+                    r
+                })
+                .collect();
+            Some((scenes.get(scene)?.clone(), revision_list))
+        })
+        .collect();
+    for e in &mut copy.story_links {
+        e.from = nodes.get(&e.from).ok_or("Missing linked concept")?.clone();
+        e.to = nodes.get(&e.to).ok_or("Missing linked concept")?.clone();
+    }
     for scene in &mut copy.scenes {
         scene.id = scenes[&scene.id].clone();
     }

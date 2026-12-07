@@ -127,7 +127,18 @@ impl App {
                     });
                 ui.separator();
                 let blocked = self.w.backend == Backend::BflStudio && self.controller.is_none();
-                if blocked {
+                let occupied = self.p().jobs.iter().find(|j| {
+                    j.shot.as_deref() == Some(&shot_id)
+                        && j.node.is_none()
+                        && j.kind == self.kind
+                        && j.reserves_target()
+                });
+                if let Some(job) = occupied {
+                    ui.label(format!(
+                        "Existing request: {}. Finish or reconcile this request first.",
+                        job.status_label()
+                    ));
+                } else if blocked {
                     ui.label(if cfg!(windows) {
                         platform::WINDOWS_STUDIO
                     } else {
@@ -138,7 +149,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(
-                        valid && !pending && !blocked,
+                        valid && !pending && !blocked && occupied.is_none(),
                         egui::Button::new(if pending {
                             "Checking inputs…"
                         } else {

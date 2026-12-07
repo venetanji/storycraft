@@ -45,6 +45,20 @@ pub fn import_output(
     )
 }
 
+#[cfg(unix)]
+fn open_import_source(path: &Path) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(unix))]
+fn open_import_source(_: &Path) -> Result<File, String> {
+    Err("Studio import requires the private Unix MCP bridge.".into())
+}
+
 fn import_from_roots(
     root: &Path,
     source: &Path,
@@ -83,17 +97,7 @@ fn import_from_roots(
     {
         return Err("Only canonical local project media files can be imported".into());
     }
-    // Use the target's values, not Linux constants on Darwin.
-    #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(unix)]
-    let mut from = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&source)
-        .map_err(|error| error.to_string())?;
-    #[cfg(windows)]
-    let mut from: File = return Err("Studio import requires the private Unix MCP bridge.".into());
+    let mut from = open_import_source(&source)?;
     check_size(
         &from.metadata().map_err(|error| error.to_string())?,
         expected_bytes,
