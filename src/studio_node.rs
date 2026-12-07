@@ -48,6 +48,7 @@ struct Editor {
     library_id: String,
     recovery_id: String,
     scope: String,
+    pending_mention: Option<(egui::Id, std::ops::Range<usize>)>,
 }
 #[derive(Default)]
 pub(super) struct NodeControls {
@@ -56,6 +57,18 @@ pub(super) struct NodeControls {
 }
 
 fn remote(action: &Value) -> Result<Value, String> {
+    if action["action"] == "add_concept_reference" {
+        let socket = action["socket"].as_str().ok_or("The native bridge path is missing.")?;
+        let out = Command::new("node")
+            .arg(platform::resource("scripts/storycraft-mcp.mjs"))
+            .args(["--socket", socket, "--call", "canvas.add_concept_reference"])
+            .arg(action["params"].to_string())
+            .output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(500).collect());
+        }
+        return serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid Studio response: {e}"));
+    }
     let script = platform::resource("scripts/studio-node.mjs");
     let server = std::env::var("STORYCRAFT_CANVAS_SERVER").unwrap_or_else(|_| "bfl-studio".into());
     let mut child = Command::new("node")
@@ -340,8 +353,33 @@ impl App {
                     match response {
                         Err(e) => {
                             editor.error = e;
+                            editor.pending_mention = None;
                             editor.next_poll = None;
                             editor.quote = None;
+                        }
+                        Ok(r) if action == "add_concept_reference" => {
+                            let range = editor.pending_mention.take();
+                            if let (true, Some((editor_id, range)), Some(alias), Some(reference), Some(revision), Some(prompt)) = (
+                                r["projectId"] == key.board && r["cached"] == true,
+                                range, r["alias"].as_str(), r["reference_id"].as_str(), r["revision"].as_u64(), editor.draft["prompt"].as_str(),
+                            ) {
+                                let mut text = prompt.to_owned();
+                                if text.get(range.clone()).is_some() {
+                                    let cursor = crate::mentions::insert_mention(&mut text, range, alias);
+                                    let mut state = egui::text_edit::TextEditState::load(ctx, editor_id).unwrap_or_default();
+                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor))));
+                                    state.store(ctx, editor_id);
+                                    editor.draft["prompt"] = json!(text);
+                                    let inputs = editor.draft["inputs"].as_array().cloned().unwrap_or_default();
+                                    let mut inputs = inputs;
+                                    if !inputs.iter().any(|input| input == reference) { inputs.push(json!(reference)); }
+                                    editor.draft["inputs"] = json!(inputs);
+                                    if let Some(read) = &mut editor.read { read["revision"] = json!(revision); }
+                                    editor.quote = None;
+                                }
+                            } else {
+                                editor.error = r["recovery"].as_str().unwrap_or("The canvas reference could not be attached. Refresh the node and try again.").into();
+                            }
                         }
                         Ok(r) if r["projectId"] != key.board || r["nodeId"] != key.node => {
                             editor.error = "Studio returned a different canvas node.".into();
@@ -435,7 +473,7 @@ impl App {
         let editor = self.ui.studio_nodes.editors.entry(target).or_default();
         editor.scope = "all".into();
         editor.quote = None;
-        self.ui.shot_dock = Some(interface::ShotDockTab::Regenerate);
+        self.open_production_details();
     }
 
     pub(super) fn studio_node_inspector(
@@ -458,14 +496,8 @@ impl App {
                 _ => {}
             }
         }
-        ui.horizontal(|ui| {
-            let width = ui.available_width();
-            ui.add_sized([width - 40., 30.], egui::Label::new(RichText::new(&card.name).size(17.).strong()).halign(egui::Align::Min).truncate()).on_hover_text(&card.name);
-            if self.page != Page::Storyboard
-                && interface::icon_button(ui, interface::Icon::Close, "Close panel", false).clicked() {
-                self.show_inspector = Some(false);
-            }
-        });
+        ui.add(egui::Label::new(RichText::new(&card.name).size(17.).strong()).truncate())
+            .on_hover_text(&card.name);
         ui.separator();
         if card.kind == "audio" {
             egui::ScrollArea::vertical().id_salt(("studio_audio", board, &card.id))
@@ -495,6 +527,19 @@ impl App {
         let mentions:Vec<_>=self.p().board_library.boards.iter().find(|b|b.id==board).into_iter()
             .flat_map(|b|&b.cards).filter(|c|c.id!=card.id)
             .filter_map(|c|c.alias.as_ref().filter(|a|!a.is_empty()).map(|alias|(c.id.clone(),c.name.clone(),alias.clone()))).collect();
+        let concept_mentions: Vec<_> = self.p().nodes.iter().rev()
+            .filter(|n| n.concept_kind.is_some())
+            .filter_map(|n| {
+                let alias = crate::mentions::concept_handle(n);
+                let asset = self.p().selected_concept_variant(&n.id, None).ok().flatten()?;
+                let bound = asset.remote_asset_id.is_some() || n.bfl_library.iter().any(|binding| {
+                    binding.status == "mcp_bound" && binding.variant_asset_id == asset.id
+                });
+                (bound && asset.sha256.is_some() && crate::mentions::valid_handle(&alias)
+                    && !mentions.iter().any(|(_, _, current)| current == &alias))
+                    .then(|| (n.id.clone(), n.title.clone(), alias))
+            }).collect();
+        let socket = self.root.join("storycraft.sock");
         let asset = card.local_asset.as_ref().or_else(|| {
             card.selected_asset.as_ref().and_then(|rid| {
                 self.p()
@@ -588,13 +633,22 @@ impl App {
                                 ui.label(if card.kind == "video" { "Video prompt" } else { "Image prompt" });
                                 let mut text = editor.draft[field].as_str().unwrap_or_default().to_owned();
                                 let editor_id = ui.make_persistent_id((key_id, field));
-                                if let Some(id) = crate::mentions::canvas_prompt_editor(ui, &mut text, editor_id, &mentions) {
-                                    let mut ordered = editor.draft["inputs"].as_array().cloned().unwrap_or_default();
-                                    if !ordered.iter().any(|input| input.as_str() == Some(&id)) {
-                                        ordered.push(json!(id));
-                                        editor.draft["inputs"] = json!(ordered);
+                                match crate::mentions::canvas_prompt_editor(ui, &mut text, editor_id, &mentions, &concept_mentions) {
+                                    Some(crate::mentions::CanvasPromptReference::Card(id)) => {
+                                        let mut ordered = editor.draft["inputs"].as_array().cloned().unwrap_or_default();
+                                        if !ordered.iter().any(|input| input.as_str() == Some(&id)) {
+                                            ordered.push(json!(id));
+                                            editor.draft["inputs"] = json!(ordered);
+                                        }
+                                        editor.quote = None;
                                     }
-                                    editor.quote = None;
+                                    Some(crate::mentions::CanvasPromptReference::Concept { id: concept_id, range }) => {
+                                        editor.pending_mention = Some((editor_id, range));
+                                        request = Some(json!({"action":"add_concept_reference","socket":socket,"params":{
+                                            "project_id":key.project,"canvas_id":board,"concept_id":concept_id,"operation_id":id(),"expected_revision":version,
+                                        }}));
+                                    }
+                                    None => {}
                                 }
                                 if text != editor.draft[field].as_str().unwrap_or_default() {
                                     editor.draft[field] = json!(text);
@@ -738,7 +792,6 @@ impl App {
                 self.selected_scene = None;
                 self.page = Page::Storyboard;
                 self.ui.storyboard_view = interface::StoryboardView::Generations;
-                self.show_inspector = Some(false);
             }
         }
         });

@@ -8,6 +8,7 @@ impl Store {
         let c = Connection::open(path)?;
         c.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspace(id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS editor_settings(key TEXT PRIMARY KEY, document TEXT NOT NULL); CREATE TABLE IF NOT EXISTS shot_chat(project_id TEXT NOT NULL, shot_id TEXT NOT NULL, chat_id TEXT NOT NULL, title TEXT NOT NULL, touched REAL NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project_id,shot_id,chat_id));")?;
         c.execute_batch("CREATE TABLE IF NOT EXISTS agent_turn (id TEXT PRIMARY KEY, document TEXT NOT NULL)")?;
+        c.execute_batch("CREATE TABLE IF NOT EXISTS audio_operation (id TEXT PRIMARY KEY, document TEXT NOT NULL)")?;
         Ok(Self(c))
     }
     pub fn load(&self) -> Result<Workspace> {
@@ -116,6 +117,22 @@ impl Store {
         self.0.execute(
             "INSERT INTO agent_turn VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET document=excluded.document",
             params![turn.operation_id, serde_json::to_string(turn)?],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn audio_operation(&self, id: &str) -> Result<Option<crate::concept_audio::Operation>> {
+        use rusqlite::OptionalExtension;
+        let row: Option<String> = self.0.query_row(
+            "SELECT document FROM audio_operation WHERE id=?1", [id], |row| row.get(0),
+        ).optional()?;
+        Ok(row.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub(super) fn save_audio_operation(&self, id: &str, operation: &crate::concept_audio::Operation) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO audio_operation VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET document=excluded.document",
+            params![id, serde_json::to_string(operation)?],
         )?;
         Ok(())
     }

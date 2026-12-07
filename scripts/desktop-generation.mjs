@@ -9,7 +9,20 @@ import {saveOriginal,savedOriginal} from './canvas-output-media.mjs';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sleep=ms=>new Promise(done=>setTimeout(done,ms));
-const liveStudio=(tools,work)=>withStudioCanvas(process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio',work,{tools});
+async function liveStudio(tools,work,authorize,connect) {
+  const server=process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio';
+  let entered=false;
+  try {
+    return await connect(server,call=>{
+      entered=true;
+      return work(call);
+    },{tools});
+  } catch(error) {
+    // Only retry a failed connection before any generation work has begun.
+    if (!authorize || entered || error.message!=='Studio sign-in required.') throw error;
+    return connect(server,work,{tools,authorize});
+  }
+}
 async function hash(path) {
   const digest=createHash('sha256');
   for await(const chunk of createReadStream(path))digest.update(chunk);
@@ -85,7 +98,8 @@ async function importOutput({native,studio,root,projectId,prep,job,pause}) {
   if(status.status!=='completed' && status.status!=='imported')throw Error('The native output import is incomplete. Use Recover / import to check the saved receipt.');
 }
 
-export async function execute({root,projectId,prep,mode,native,studio=liveStudio,pause=sleep}) {
+export async function execute({root,projectId,prep,mode,native,authorize,connect=withStudioCanvas,
+  studio=(tools,work)=>liveStudio(tools,work,authorize,connect),pause=sleep}) {
   if(!uuid.test(prep) || !['confirm','recover'].includes(mode))throw Error('Invalid desktop generation request.');
   const getProject=async()=>(await native('projects.get',{project_id:projectId})).project;
   const project=await getProject();
@@ -132,13 +146,16 @@ export async function execute({root,projectId,prep,mode,native,studio=liveStudio
 }
 function diagnostic(e) {
   const message=String(e?.message??'');
+  if(message==='Studio sign-in required.')return 'The production Studio connection needs sign-in. Continue the saved request to open Studio authorization.';
+  if(message==='Studio sign-in did not complete.')return message+' Continue the saved request to try again.';
   if(/insufficient scope|unauthorized|forbidden/i.test(message))return 'Studio permission is missing for this step. Check the connected account and use Recover / import for the same take.';
   if(/configured BFL Studio MCP|sign.in|authentication/i.test(message))return 'The Studio connection is unavailable. Check the configured MCP connection, then retry the saved take.';
   if(/^[^\n\r]{1,260}$/.test(message) && !/https?:|token|eyJ|receipt["']?\s*:/i.test(message))return message;
   return 'Studio execution was interrupted. Check the saved job and recover its existing operation.';
 }
 if(process.argv[1] && pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
-  const [root,projectId,prep,mode]=process.argv.slice(2);
-  try{await execute({root,projectId,prep,mode,native:(method,args)=>command(method,args,join(root,'storycraft.sock'))});}
+  const [root,projectId,prep,mode,auth]=process.argv.slice(2);
+  const authorize=auth==='--authorize' ? url=>process.stdout.write(url+'\n') : undefined;
+  try{await execute({root,projectId,prep,mode,authorize,native:(method,args)=>command(method,args,join(root,'storycraft.sock'))});}
   catch(e){console.error(diagnostic(e));process.exitCode=1;}
 }

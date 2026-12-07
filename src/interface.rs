@@ -10,6 +10,27 @@ pub(super) const BLUE: Color32 = Color32::from_rgb(108, 181, 238);
 pub(super) const ACTIVE: Color32 = Color32::from_rgb(31, 54, 74);
 pub(super) const CARD: Color32 = Color32::from_rgb(27, 31, 36);
 
+pub(super) fn install_system_font_fallbacks(ctx: &egui::Context) {
+    let paths: &[(&str, &[&str])] = if cfg!(target_os = "linux") {
+        &[
+            ("System CJK", &["/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]),
+            ("System symbols", &["/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]),
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[("System CJK", &["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"])]
+    } else {
+        &[("System CJK", &["C:/Windows/Fonts/msyh.ttc"]), ("System symbols", &["C:/Windows/Fonts/seguisym.ttf"])]
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, choices) in paths {
+        if let Some(data) = choices.iter().find_map(|path| std::fs::read(path).ok()) {
+            fonts.font_data.insert((*name).into(), egui::FontData::from_owned(data).into());
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().push((*name).into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 pub(super) fn camera_editor(ui: &mut egui::Ui, camera: &mut String) {
     ui.add(
         text_area(camera)
@@ -71,7 +92,9 @@ pub(super) struct UiState {
     pub canvas_media: crate::canvas_media::State,
     pub studio_nodes: crate::studio_node::NodeControls,
     pub regen: Option<(String, String)>,
-    pub shot_dock: Option<ShotDockTab>,
+    pub agent_open: bool,
+    pub agent_thread: Option<String>,
+    pub library_selection: Option<String>,
     pub parked_regen: std::collections::BTreeMap<(String, String, String), crate::regenerate::ComposerSnapshot>,
     pub scene_audio: Option<String>,
     pub focus_audio_settings: bool,
@@ -288,6 +311,10 @@ pub(super) enum Icon {
     Audio,
     Trash,
     Plus,
+    Check,
+    Clock,
+    Warning,
+    History,
 }
 
 /// One optical grid and stroke weight across the desktop chrome. The icons
@@ -308,6 +335,21 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
     };
     let circle = |x, y, radius| p.circle_stroke(point(x, y), radius * scale, stroke);
     match icon {
+        Icon::Clock => {
+            circle(0., 0., 7.);
+            path(&[(0., -4.), (0., 0.), (3., 2.)]);
+        }
+        Icon::Warning => {
+            path(&[(0., -7.5), (8., 6.5), (-8., 6.5), (0., -7.5)]);
+            path(&[(0., -2.5), (0., 1.)]);
+            p.circle_filled(point(0., 3.5), scale * 0.85, color);
+        }
+        Icon::History => {
+            path(&[(-7., -6.), (-7., -2.), (-3., -2.)]);
+            path(&[(-7., -2.), (-4.5, -6.), (0., -7.), (5., -5.),
+                (7., 0.), (5., 5.), (0., 7.), (-4.5, 5.)]);
+            path(&[(0., -4.), (0., 0.), (3., 2.)]);
+        }
         Icon::Trash => {
             path(&[(-7., -5.), (7., -5.)]);
             path(&[(-3., -5.), (-3., -8.), (3., -8.), (3., -5.)]);
@@ -319,6 +361,7 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
             path(&[(-6., 0.), (6., 0.)]);
             path(&[(0., -6.), (0., 6.)]);
         }
+        Icon::Check => path(&[(-6., 0.), (-2., 4.), (6., -4.)]),
         Icon::Play => {
             p.add(egui::Shape::convex_polygon(
                 vec![point(-4., -6.), point(6., 0.), point(-4., 6.)],
@@ -459,6 +502,78 @@ pub(super) fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Col
             path(&[(-8., 6.), (-2., 0.), (1., 3.), (4.5, -0.5), (8., 3.)]);
         }
     };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LibraryJobState {
+    Running,
+    Queued,
+    Attention,
+    History,
+}
+
+pub(super) fn library_job_state(job: &Job, downloading: bool, studio_working: bool) -> (LibraryJobState, &str) {
+    use LibraryJobState::*;
+    if job.detached_reason.is_some() || job.downloaded
+        || matches!(job.status.as_str(), "cancelled" | "canceled")
+    {
+        return (History, "");
+    }
+    if downloading || job.mcp.as_ref().is_some_and(|mcp|
+        mcp.imports.iter().any(|record| record.status == "importing"))
+    {
+        return (Running, "Importing media");
+    }
+    if studio_working {
+        return (Running, "Working with Studio");
+    }
+    match job.status.as_str() {
+        "running" | "processing" | "generating" | "in_progress" => (Running, "Generating"),
+        "submitting" => (Running, "Submitting"),
+        "awaiting_agent" if !job.download_error.is_empty() => (Attention, "Studio request blocked"),
+        "awaiting_agent" => (Queued, "Waiting for Studio agent"),
+        "completed" if !job.download_error.is_empty() => (Attention, "Download failed"),
+        "completed" => (Queued, "Waiting for media import"),
+        "failed" => (Attention, "Generation failed"),
+        "submission_unknown" => (Attention, "Submission unconfirmed"),
+        "expired" => (Attention, "Request expired"),
+        "not_found" => (Attention, "Request not found"),
+        _ if !job.download_error.is_empty() => (Attention, "Request needs review"),
+        _ => (Queued, "Queued"),
+    }
+}
+
+fn library_job_indicator(ui: &mut egui::Ui, state: LibraryJobState, reduce_motion: bool) -> Color32 {
+    const AMBER: Color32 = Color32::from_rgb(231, 184, 121);
+    use LibraryJobState::*;
+    let (icon, color) = match state {
+        Running => (Icon::Generate, BLUE),
+        Queued => (Icon::Clock, MUTED),
+        Attention => (Icon::Warning, AMBER),
+        History => (Icon::History, MUTED),
+    };
+    if state == Running && !reduce_motion {
+        ui.add(egui::Spinner::new().size(15.).color(color));
+    } else {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.), egui::Sense::hover());
+        paint_icon(ui.painter(), rect.center(), icon, color, 0.78);
+    }
+    color
+}
+
+fn library_job_counts(ui: &mut egui::Ui, pending: usize, running: bool, attention: usize, reduce_motion: bool) {
+    use LibraryJobState::*;
+    if pending > 0 {
+        let color = library_job_indicator(ui, if running { Running } else { Queued }, reduce_motion);
+        ui.label(RichText::new(format!("{pending} pending")).color(color));
+    }
+    if attention > 0 {
+        if pending > 0 {
+            ui.add_space(8.);
+        }
+        let color = library_job_indicator(ui, Attention, reduce_motion);
+        ui.label(RichText::new(format!("{attention} needs attention")).color(color));
+    }
 }
 
 /// Derive presentation from receipts and local import activity, never elapsed time.
@@ -956,12 +1071,10 @@ impl App {
             || (self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas))
     }
 
-    fn inspector_visible(&self, width: f32) -> bool {
+    fn inspector_visible(&self, _width: f32) -> bool {
         self.ui.story.panel.is_some()
             || self.ui.regen.is_some()
-            || self
-                .show_inspector
-                .unwrap_or(self.page != Page::Storyboard && width >= 900.)
+            || self.show_inspector == Some(true)
     }
 
     fn toggle_inspector(&mut self, width: f32) {
@@ -1228,40 +1341,46 @@ impl App {
     }
 
     pub(super) fn open_production_details(&mut self) {
-        self.set_production_dock(Some(ShotDockTab::Regenerate));
+        self.set_production_dock(ShotDockTab::Regenerate, true);
     }
 
-    fn set_production_dock(&mut self, mode: Option<ShotDockTab>) {
-        self.ui.story.panel = None;
-        if mode != Some(ShotDockTab::Regenerate) {
-            self.park_regen();
+    fn set_production_dock(&mut self, mode: ShotDockTab, open: bool) {
+        if open { self.ui.story.panel = None; }
+        match mode {
+            ShotDockTab::Chat => self.ui.agent_open = open,
+            ShotDockTab::Regenerate => {
+                if !open { self.park_regen(); }
+                self.show_inspector = Some(open);
+            }
         }
-        self.ui.shot_dock = mode;
     }
 
     fn toggle_production_dock(&mut self, mode: ShotDockTab) {
-        let is_active = self.ui.story.panel.is_none() && self.ui.shot_dock == Some(mode);
-        self.set_production_dock((!is_active).then_some(mode));
+        let open = match mode {
+            ShotDockTab::Chat => self.ui.agent_open,
+            ShotDockTab::Regenerate => self.show_inspector == Some(true),
+        };
+        self.set_production_dock(mode, !open || self.ui.story.panel.is_some());
     }
 
     fn production_dock(&mut self, ctx: &egui::Context) {
         let target = self.agent_shot_target().map(str::to_owned);
-        let graph = self.ui.storyboard_view == StoryboardView::ProductionCanvas;
+        let graph = self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas;
         let project = self.p().id.clone();
-        let audio_scene = self.generation_audio_scene(target.as_deref());
         egui::SidePanel::right("production_tools")
             .exact_width(48.)
             .resizable(false)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
             .show(ctx, |ui| {
-                for (mode, icon, label, enabled) in [
-                    (ShotDockTab::Chat, Icon::Agent, "Agent", target.is_some()),
-                    (ShotDockTab::Regenerate, Icon::Inspector, "Inspector", target.is_some() || graph || audio_scene.is_some()),
+                for (mode, icon, label) in [
+                    (ShotDockTab::Chat, Icon::Agent, "Agent"),
+                    (ShotDockTab::Regenerate, Icon::Inspector, "Inspector"),
                 ] {
-                    let selected = self.ui.story.panel.is_none() && self.ui.shot_dock == Some(mode);
-                    if ui.add_enabled_ui(enabled || selected, |ui| {
-                        icon_button(ui, icon, label, selected)
-                    }).inner.clicked() {
+                    let selected = self.ui.story.panel.is_none() && match mode {
+                        ShotDockTab::Chat => self.ui.agent_open,
+                        ShotDockTab::Regenerate => self.show_inspector == Some(true),
+                    };
+                    if icon_button(ui, icon, label, selected).clicked() {
                         self.toggle_production_dock(mode);
                     }
                 }
@@ -1270,48 +1389,74 @@ impl App {
             self.story_drawer(ctx);
             return;
         }
-        let Some(tab) = self.ui.shot_dock else { return };
-        let mut close = false;
-        workspace_drawer(ctx, "production_shot_dock", |ui| {
+        let (agent, inspector) = (self.ui.agent_open, self.show_inspector == Some(true));
+        if agent && inspector && ctx.screen_rect().width() < 1180. {
+            workspace_drawer(ctx, "production_shot_dock", |ui| {
+                egui::TopBottomPanel::top("production_inspector_split")
+                    .exact_height(ui.available_height() * 0.48)
+                    .show_inside(ui, |ui| self.production_pane(ui, ShotDockTab::Regenerate, target.as_deref(), &project, graph));
+                self.production_pane(ui, ShotDockTab::Chat, target.as_deref(), &project, graph);
+            });
+        } else {
+            if agent {
+                workspace_drawer(ctx, "production_agent", |ui| {
+                    self.production_pane(ui, ShotDockTab::Chat, target.as_deref(), &project, graph);
+                });
+            }
+            if inspector {
+                workspace_drawer(ctx, "production_shot_dock", |ui| {
+                    self.production_pane(ui, ShotDockTab::Regenerate, target.as_deref(), &project, graph);
+                });
+            }
+        }
+        if (agent || inspector) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.set_production_dock(if agent { ShotDockTab::Chat } else { ShotDockTab::Regenerate }, false);
+        }
+    }
+
+    fn production_pane(&mut self, ui: &mut egui::Ui, tab: ShotDockTab, target: Option<&str>, project: &str, graph: bool) {
+            let mut close = false;
             ui.horizontal(|ui| {
                 ui.strong(match tab {
                     ShotDockTab::Chat => "Agent",
                     ShotDockTab::Regenerate => "Inspector",
                 });
                 if tab == ShotDockTab::Regenerate
-                    && self.ui.parked_regen.keys().any(|(p, s, _)| p == &project && target.as_ref() == Some(s))
+                    && self.ui.parked_regen.keys().any(|(p, s, _)| p == project && target == Some(s.as_str()))
                 {
                     ui.weak("Draft");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    close = icon_button(ui, Icon::Close, "Close right panel", false).clicked();
+                    close = icon_button(ui, Icon::Close, "Close panel", false).clicked();
                 });
             });
             ui.separator();
             if close {
+                self.set_production_dock(tab, false);
                 return;
             }
-            match self.ui.shot_dock {
-                Some(ShotDockTab::Chat) => {
-                    if let Some(mut shot) = target.clone() {
-                        self.shot_chat(ui, &project, &mut shot);
-                    } else {
-                        ui.label("Select a shot to discuss it. In Graph, choose a node linked to a shot.");
-                    }
+            match tab {
+                ShotDockTab::Chat => {
+                    let sequencer_shot = (self.page == Page::Sequencer)
+                        .then_some(self.selected_shot.as_deref()).flatten()
+                        .filter(|id| self.p().shots.iter().any(|s| s.id == *id && !s.black_gap));
+                    let shot = target.or(sequencer_shot).unwrap_or_default().to_owned();
+                    self.workspace_chat(ui, project, &shot);
                 }
-                Some(ShotDockTab::Regenerate) if graph => self.production_card_inspector(ui),
-                Some(ShotDockTab::Regenerate) => {
+                ShotDockTab::Regenerate if graph => self.production_card_inspector(ui),
+                ShotDockTab::Regenerate if self.page != Page::Storyboard => self.workspace_inspector_contents(ui),
+                ShotDockTab::Regenerate => {
                     self.generation_media_picker(ui);
                     ui.separator();
                     if self.ui.shot_media == ShotMedia::Audio {
-                        if let Some(scene) = self.generation_audio_scene(target.as_deref()) {
+                        if let Some(scene) = self.generation_audio_scene(target) {
                             egui::ScrollArea::vertical()
                                 .id_salt(("generation_audio", &project, &scene.id))
                                 .show(ui, |ui| self.scene_audio_generation(ui, &scene));
                         } else {
                             ui.weak("Select a shot or choose Generate audio from a scene.");
                         }
-                    } else if let Some(id) = target.as_deref() {
+                    } else if let Some(id) = target {
                         if let Some(index) = self.p().shots.iter().position(|shot| shot.id == id) {
                             if !self.regen_matches() {
                                 let kind = match self.ui.shot_media {
@@ -1328,12 +1473,7 @@ impl App {
                         ui.label("Select a shot to edit generation options.");
                     }
                 }
-                None => {}
             }
-        });
-        if close || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.set_production_dock(None);
-        }
     }
 
     fn outline_open(&self, width: f32) -> bool {
@@ -1354,19 +1494,8 @@ impl App {
         } else {
             self.page
         };
-        if !self.ui.settings_open
-            && self.has_inspector()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::I))
-        {
-            if page == Page::Storyboard {
-                if self.agent_shot_target().is_some() || self.is_graph_workspace()
-                    || self.ui.shot_dock.is_some()
-                {
-                    self.toggle_production_dock(ShotDockTab::Regenerate);
-                }
-            } else {
-                self.toggle_inspector(width);
-            }
+        if !self.ui.settings_open && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::I)) {
+            self.toggle_inspector(width);
         }
         egui::TopBottomPanel::top("header")
             .exact_height(44.)
@@ -1420,28 +1549,12 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !matches!(page, Page::Storyboard | Page::Settings) && self.has_inspector() {
-                            let inspector = self.inspector_visible(width);
-                            if icon_button(
-                                ui,
-                                Icon::Inspector,
-                                "Toggle inspector (Ctrl+I)",
-                                inspector,
-                            )
-                            .clicked()
-                            {
-                                self.toggle_inspector(width);
-                            }
-                        }
                         if page == Page::Generate || (!self.ui.settings_open && page != Page::Storyboard && self.is_graph_workspace()) {
                             let outline = self.outline_open(width);
                             let graph = self.is_graph_workspace();
                             if icon_button(ui, Icon::Outline, if graph { "Toggle canvas list" } else { "Toggle sessions" }, outline).clicked() {
                                 if graph {
                                     self.ui.boards.drawer_open = !outline;
-                                    if !outline && width < 900. {
-                                        self.show_inspector = Some(false);
-                                    }
                                 } else {
                                     self.show_outline = Some(!outline);
                                 }
@@ -1458,25 +1571,28 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                let counts = format!("{} assets  /  {} jobs", self.p().assets.len(), self.p().jobs.len());
+                let counts_width = ui.fonts(|fonts| fonts.layout_no_wrap(
+                    counts.clone(), egui::FontId::proportional(12.), MUTED,
+                ).size().x);
+                ui.allocate_ui_with_layout(
+                    ui.available_size(),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
                     ui.label(RichText::new("STORYCRAFT").size(12.).strong());
                     ui.separator();
                     if self.file_task.is_some() {
                         ui.add(egui::Spinner::new().size(12.));
                     }
                     ui.add_sized(
-                        [(ui.available_width() - 135.).max(0.), 18.],
+                        [(ui.available_width() - counts_width - 12.).max(0.), 18.],
                         egui::Label::new(RichText::new(&self.notice).size(12.).color(MUTED))
                             .truncate(),
                     )
                     .on_hover_text(&self.notice);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "{} assets  /  {} jobs",
-                                self.p().assets.len(),
-                                self.p().jobs.len()
-                            ))
+                            RichText::new(counts)
                             .size(12.)
                             .color(MUTED),
                         );
@@ -2010,113 +2126,96 @@ impl App {
     }
 
     pub(super) fn inspector(&mut self, ctx: &egui::Context) {
-        if self.page == Page::Storyboard {
-            self.production_dock(ctx);
+        self.production_dock(ctx);
+    }
+
+    fn workspace_inspector_contents(&mut self, ui: &mut egui::Ui) {
+        if self.page == Page::Library {
+            let asset = self.ui.library_selection.as_ref()
+                .and_then(|id| self.p().assets.iter().find(|a| &a.id == id)).cloned();
+            if let Some(asset) = asset {
+                ui.strong(&asset.name);
+                ui.weak(asset.kind.label());
+                if let Some(path) = asset.preview_path() {
+                    let width = ui.available_width();
+                    reference_preview(ui, &path.to_string_lossy(), Vec2::new(width, width * 9. / 16.));
+                }
+                if control_button(ui, "Open original").clicked() {
+                    self.open_output(&asset.path);
+                }
+            } else {
+                ui.weak("Select an asset to inspect it.");
+            }
             return;
         }
-        if self.ui.regen.is_some() {
-            self.regeneration_drawer(ctx);
+        if self.page == Page::Sequencer {
+            let shot = self.selected_shot.as_ref().and_then(|id| self.p().shots.iter().position(|s| &s.id == id && !s.black_gap));
+            if let Some(index) = shot {
+                egui::ScrollArea::vertical().show(ui, |ui| self.board_shot_inspector(ui, index));
+            } else {
+                ui.weak("Select a shot in the timeline.");
+            }
             return;
         }
-        if !self.inspector_visible(ctx.screen_rect().width()) {
+        let concepts = self.page == Page::Canvas && self.design.view == design_library::DesignView::Library;
+        if self.viewing_studio_concepts() {
+            self.production_card_inspector(ui);
             return;
         }
-        let compact = ctx.screen_rect().width() < 900.;
-        let panel = egui::SidePanel::right("inspector");
-        let panel = if compact {
-            panel
-                .exact_width(if self.split_inspector(ctx.screen_rect().width()) {
-                    (ctx.available_rect().width() * 0.48).clamp(230., 320.)
-                } else {
-                    ctx.available_rect().width()
-                })
-                .resizable(false)
-        } else {
-            panel
-                .default_width(if ctx.screen_rect().width() >= 1440. {
-                    352.
-                } else {
-                    320.
-                })
-                .width_range(286. ..=440.)
-        };
-        panel.frame(panel_frame()).show(ctx, |ui| {
-                if self.ui.settings_open { ui.disable(); }
-                let concepts = self.page == Page::Canvas && self.design.view == design_library::DesignView::Library;
-                let production_graph = self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas;
-                if !production_graph && !self.viewing_studio_concepts() && (compact || concepts) && ui.button(if concepts || production_graph { "Close panel" } else { "Back to workspace" }).clicked() {
-                    self.show_inspector = Some(false);
-                    return;
+        egui::ScrollArea::vertical().id_salt("inspector_scroll").show(ui, |ui| {
+            if self.page == Page::Generate { self.composer(ui); return; }
+            if !concepts { ui.heading("Inspector"); ui.add_space(12.); }
+            if let Some((from, to)) = self.selected_edge.clone() {
+                let source = self.p().nodes.iter().find(|n| n.id == from).map(|n| n.title.clone()).unwrap_or_else(|| "Missing source".into());
+                let target = self.p().nodes.iter().find(|n| n.id == to).map(|n| n.title.clone()).unwrap_or_else(|| "Missing target".into());
+                field_label(ui, "Connection"); ui.label(source); ui.label(RichText::new("to").color(MUTED)); ui.label(target);
+                ui.add_space(12.);
+                if ui.button("Disconnect").clicked() {
+                    self.checkpoint(); self.pm().disconnect(&from, &to); self.selected_edge = None;
                 }
-                if production_graph || self.viewing_studio_concepts() {
-                    self.production_card_inspector(ui);
-                    return;
-                }
-                if self.page == Page::Storyboard {
-                    if let Some(index)=self.selected_shot.as_ref().and_then(|key|self.p().shots.iter().position(|s|&s.id==key)) {
-                        if self.ui.storyboard_view == StoryboardView::Board {
-                            self.board_shot_inspector(ui,index);
-                        } else {
-                            self.shot_inspector(ui,index);
-                        }
-                    } else {ui.label("Select a shot to inspect its details and concepts.");}
-                    return;
-                }
-                egui::ScrollArea::vertical().id_salt("inspector_scroll").show(ui, |ui| {
-                    if self.page == Page::Generate { self.composer(ui); return; }
-                    if !concepts { ui.heading("Inspector"); ui.add_space(12.); }
-                    if let Some((from, to)) = self.selected_edge.clone() {
-                        let source = self.p().nodes.iter().find(|n| n.id == from).map(|n| n.title.clone()).unwrap_or_else(|| "Missing source".into());
-                        let target = self.p().nodes.iter().find(|n| n.id == to).map(|n| n.title.clone()).unwrap_or_else(|| "Missing target".into());
-                        field_label(ui, "Connection"); ui.label(source); ui.label(RichText::new("to").color(MUTED)); ui.label(target);
-                        ui.add_space(12.);
-                        if ui.button("Disconnect").clicked() {
-                            self.checkpoint(); self.pm().disconnect(&from, &to); self.selected_edge = None;
-                        }
-                        ui.add_space(12.);
-                        let semantic=self.p().nodes.iter().any(|n|n.id==from && n.concept_kind.is_some()) && self.p().nodes.iter().any(|n|n.id==to && n.shot_id.is_some());
-                        ui.label(RichText::new(if semantic { "This concept supplies its selected image to the shot. Review attached inputs before generation." } else { "Connected image outputs supply inputs to downstream generators. Notes organize the graph." }).size(13.).color(MUTED));
-                    } else if let Some(index) = self.selected.as_ref().and_then(|key| self.p().nodes.iter().position(|n| &n.id == key)) {
-                        if self.p().nodes[index].concept_kind.is_some() || self.p().nodes[index].shot_id.is_some() || self.p().nodes[index].design_role.is_some() {
-                            let node_id=self.p().nodes[index].id.clone();
-                            self.concept_inspector(ui,index);
-                            if self.p().nodes.get(index).is_some_and(|node|node.id==node_id && node.concept_kind.is_none()) {
-                                self.concept_source_history(ui,index);
-                            }
-                            return;
-                        }
-                        field_label(ui, "Name");
-                        ui.add(line_edit(&mut self.pm().nodes[index].title).desired_width(f32::INFINITY));
-                        field_label(ui, "Prompt / annotation");
-                        ui.add(text_area(&mut self.pm().nodes[index].prompt).desired_width(f32::INFINITY).desired_rows(6));
-                        ui.add_space(12.);
-                        if ui.button("Copy prompt to generator").clicked() {
-                            let node = self.p().nodes[index].clone();
-                            let kind = if node.kind == Kind::Text { Kind::Image } else { node.kind };
-                            let generation = Generation { model: self.w.backend.default_model(&kind).into(), resolution: if kind == Kind::Image { "2k" } else { "hd" }.into(), ..Default::default() };
-                            self.prepare_generation(node.prompt,kind,generation,None,Some(node.id));
-                        }
-                        let key = self.p().nodes[index].id.clone();
-                        if ui.button("Start connection here").clicked() { self.link_from = Some(key.clone()); }
-                        if let Some(from) = self.link_from.clone() {
-                            let name = self.p().nodes.iter().find(|n| n.id == from).map(|n| n.title.as_str()).unwrap_or("Source");
-                            ui.label(RichText::new(format!("Connecting from {name}")).size(12.).color(BLUE));
-                            if ui.add_enabled(from != key, egui::Button::new("Connect to this node")).clicked() {
-                                self.checkpoint(); self.pm().connect(&from, &key); self.link_from = None;
-                            }
-                            if ui.button("Cancel connection").clicked() { self.link_from = None; }
-                        }
-                        ui.add_space(16.); ui.separator();
-                        if ui.button(RichText::new("Remove node").color(Color32::from_rgb(231, 155, 150))).clicked() {
-                            self.checkpoint(); self.pm().remove_node(&key); self.selected = None; self.selected_edge = None;
-                        }
-                        ui.add_space(12.);
-                        ui.label(RichText::new("Drag between ports to connect nodes. Select a wire to inspect or disconnect it.").size(13.).color(MUTED));
-                    } else {
-                        ui.label(RichText::new("Select a node or connection to inspect it.").color(MUTED));
+                ui.add_space(12.);
+                let semantic=self.p().nodes.iter().any(|n|n.id==from && n.concept_kind.is_some()) && self.p().nodes.iter().any(|n|n.id==to && n.shot_id.is_some());
+                ui.label(RichText::new(if semantic { "This concept supplies its selected image to the shot. Review attached inputs before generation." } else { "Connected image outputs supply inputs to downstream generators. Notes organize the graph." }).size(13.).color(MUTED));
+            } else if let Some(index) = self.selected.as_ref().and_then(|key| self.p().nodes.iter().position(|n| &n.id == key)) {
+                if self.p().nodes[index].concept_kind.is_some() || self.p().nodes[index].shot_id.is_some() || self.p().nodes[index].design_role.is_some() {
+                    let node_id=self.p().nodes[index].id.clone();
+                    self.concept_inspector(ui,index);
+                    if self.p().nodes.get(index).is_some_and(|node|node.id==node_id && node.concept_kind.is_none()) {
+                        self.concept_source_history(ui,index);
                     }
-                });
-            });
+                    return;
+                }
+                field_label(ui, "Name");
+                ui.add(line_edit(&mut self.pm().nodes[index].title).desired_width(f32::INFINITY));
+                field_label(ui, "Prompt / annotation");
+                ui.add(text_area(&mut self.pm().nodes[index].prompt).desired_width(f32::INFINITY).desired_rows(6));
+                ui.add_space(12.);
+                if ui.button("Copy prompt to generator").clicked() {
+                    let node = self.p().nodes[index].clone();
+                    let kind = if node.kind == Kind::Text { Kind::Image } else { node.kind };
+                    let generation = Generation { model: self.w.backend.default_model(&kind).into(), resolution: if kind == Kind::Image { "2k" } else { "hd" }.into(), ..Default::default() };
+                    self.prepare_generation(node.prompt,kind,generation,None,Some(node.id));
+                }
+                let key = self.p().nodes[index].id.clone();
+                if ui.button("Start connection here").clicked() { self.link_from = Some(key.clone()); }
+                if let Some(from) = self.link_from.clone() {
+                    let name = self.p().nodes.iter().find(|n| n.id == from).map(|n| n.title.as_str()).unwrap_or("Source");
+                    ui.label(RichText::new(format!("Connecting from {name}")).size(12.).color(BLUE));
+                    if ui.add_enabled(from != key, egui::Button::new("Connect to this node")).clicked() {
+                        self.checkpoint(); self.pm().connect(&from, &key); self.link_from = None;
+                    }
+                    if ui.button("Cancel connection").clicked() { self.link_from = None; }
+                }
+                ui.add_space(16.); ui.separator();
+                if ui.button(RichText::new("Remove node").color(Color32::from_rgb(231, 155, 150))).clicked() {
+                    self.checkpoint(); self.pm().remove_node(&key); self.selected = None; self.selected_edge = None;
+                }
+                ui.add_space(12.);
+                ui.label(RichText::new("Drag between ports to connect nodes. Select a wire to inspect or disconnect it.").size(13.).color(MUTED));
+            } else {
+                ui.label(RichText::new("Select a node or connection to inspect it.").color(MUTED));
+            }
+        });
     }
 
     fn board_shot_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -2787,6 +2886,7 @@ impl App {
         still: Option<&Asset>,
         width: f32,
     ) -> bool {
+        let in_library = surface == CardSurface::Library;
         let target = asset.filter(|a| a.kind == Kind::Video).map(|a| CardVideo {
             project: self.p().id.clone(),
             asset: a.id.clone(),
@@ -2803,12 +2903,15 @@ impl App {
         }
         let (rect, response) = ui.allocate_exact_size(
             size,
-            if target.is_some() && !active {
+            if (target.is_some() || in_library && asset.is_some()) && !active {
                 egui::Sense::click()
             } else {
                 egui::Sense::hover()
             },
         );
+        if in_library && response.clicked() {
+            self.ui.library_selection = asset.map(|a| a.id.clone());
+        }
         ui.painter().rect_filled(rect, 4., FIELD);
         if let Some(path) = asset
             .and_then(|asset| video_posters::for_asset(ui, asset, rect))
@@ -2870,8 +2973,11 @@ impl App {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(label_width);
-                    ui.add(egui::Label::new(RichText::new(&asset.name).strong()).truncate())
-                        .on_hover_text(format!("{} · {}", asset.name, asset.kind.label()));
+                    let selected = self.ui.library_selection.as_ref() == Some(&asset.id);
+                    if ui.selectable_label(selected, RichText::new(&asset.name).strong())
+                        .on_hover_text(format!("{} · {}", asset.name, asset.kind.label())).clicked() {
+                        self.ui.library_selection = Some(asset.id.clone());
+                    }
                     ui.label(RichText::new(asset.kind.label()).size(11.).color(MUTED));
                 },
             );
@@ -2955,6 +3061,124 @@ impl App {
                 }
             }
         });
+    }
+
+    fn library_generation_activity(&mut self, ui: &mut egui::Ui) {
+        use egui::collapsing_header::CollapsingState;
+        use LibraryJobState::*;
+        let project = self.p().id.clone();
+        let rows = self.p().jobs.iter().rev().map(|job| {
+            let downloading = self.busy.contains(&format!("download:{}", job.id));
+            let studio_working = self.busy.contains(&format!("studio:{}", job.submission_id));
+            let (state, label) = library_job_state(job, downloading, studio_working);
+            (job.clone(), state, label.to_owned())
+        }).collect::<Vec<_>>();
+        let audio = self.concept_audio.generating_concept(&project).map(|concept| {
+            self.p().nodes.iter().find(|node| node.id == concept)
+                .map_or("ElevenLabs audio".to_owned(), |node| format!("{} · audio", node.title))
+        });
+        if rows.is_empty() && audio.is_none() {
+            return;
+        }
+        let running = audio.is_some() || rows.iter().any(|(_, state, _)| *state == Running);
+        let pending = usize::from(audio.is_some()) + rows.iter()
+            .filter(|(_, state, _)| matches!(state, Running | Queued)).count();
+        let attention = rows.iter().filter(|(_, state, _)| *state == Attention).count();
+        let history = rows.iter().filter(|(_, state, _)| *state == History)
+            .map(|(job, _, _)| job.clone()).rev().collect::<Vec<_>>();
+        let reduce_motion = self.ui.reduce_motion;
+        let id = ui.make_persistent_id(("library_activity", &project));
+        egui::Frame::new().fill(PANEL).inner_margin(12).corner_radius(7)
+            .stroke(Stroke::new(1_f32, BORDER)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let disclosure = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+                let mut toggle = false;
+                let mut header = disclosure.show_header(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        toggle = control_button(ui, "Generation activity").clicked();
+                        if ui.available_width() > 320. {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.horizontal(|ui| library_job_counts(ui, pending, running, attention, reduce_motion));
+                            });
+                        } else {
+                            library_job_counts(ui, pending, running, attention, reduce_motion);
+                        }
+                    });
+                });
+                if toggle {
+                    header.toggle();
+                }
+                header.body_unindented(|ui| {
+                    if let Some(title) = audio.as_deref() {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), egui::Sense::hover());
+                            paint_icon(ui.painter(), r.center(), Icon::Audio, MUTED, 0.76);
+                            ui.label(title);
+                            let color = library_job_indicator(ui, Running, reduce_motion);
+                            ui.label(RichText::new("Generating").color(color));
+                        });
+                    }
+                    for (job, state, label) in rows.iter().filter(|(_, state, _)| *state != History) {
+                        ui.separator();
+                        let title = job.shot.as_ref().and_then(|id| self.p().shots.iter().find(|s| &s.id == id))
+                            .map(|s| s.title.as_str())
+                            .or_else(|| job.node.as_ref().and_then(|id| self.p().nodes.iter().find(|n| &n.id == id)).map(|n| n.title.as_str()))
+                            .filter(|title| !title.trim().is_empty())
+                            .or_else(|| job.input_snapshot.as_ref().map(|input| input.authored_prompt.trim()).filter(|prompt| !prompt.is_empty()))
+                            .unwrap_or(job.kind.label()).to_owned();
+                        let kind = match job.kind {
+                            Kind::Video => Icon::Sequence,
+                            Kind::Audio => Icon::Audio,
+                            _ => Icon::Image,
+                        };
+                        let details = id.with(("job_details", &job.id, &job.submission_id));
+                        let mut open = ui.data_mut(|data| data.get_temp::<bool>(details)).unwrap_or(false);
+                        let wide = ui.available_width() >= 650.;
+                        ui.push_id(details, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let width = if wide { (ui.available_width() * 0.45).min(440.) } else { 172. };
+                                ui.allocate_ui_with_layout(Vec2::new(width, 24.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.), egui::Sense::hover());
+                                    paint_icon(ui.painter(), r.center(), kind, MUTED, 0.76);
+                                    ui.add(egui::Label::new(&title).truncate()).on_hover_text(&title);
+                                });
+                                let color = library_job_indicator(ui, *state, reduce_motion);
+                                ui.label(RichText::new(label).color(color));
+                                if wide && !open && *state == Attention && !job.download_error.is_empty() {
+                                    let reason = job.download_error.split(". ").next().unwrap_or_default();
+                                    let width = (ui.available_width() - 98.).clamp(0., 280.);
+                                    if width > 100. {
+                                        ui.add_sized([width, 24.], egui::Label::new(RichText::new(reason).color(MUTED)).truncate())
+                                            .on_hover_text(&job.download_error);
+                                    }
+                                }
+                                if control_button(ui, if open { "Hide details" } else { "Details" }).clicked() {
+                                    open = !open;
+                                }
+                            });
+                            if open {
+                                ui.add_space(4.);
+                                ui.indent("inline_details", |ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.;
+                                    self.job_details(ui, job);
+                                });
+                                ui.add_space(8.);
+                            }
+                        });
+                        ui.data_mut(|data| data.insert_temp(details, open));
+                    }
+                    if !history.is_empty() {
+                        ui.separator();
+                        CollapsingState::load_with_default_open(ui.ctx(), id.with("history"), false)
+                            .show_header(ui, |ui| {
+                                library_job_indicator(ui, History, reduce_motion);
+                                ui.label("Completed history");
+                            }).body_unindented(|ui| self.job_list(ui, history));
+                    }
+                });
+            });
+        ui.add_space(8.);
     }
 
     pub(super) fn library(&mut self, ui: &mut egui::Ui, session_only: bool) {
@@ -3042,7 +3266,9 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("asset_collection")
             .show(ui, |ui| {
-                if !self.p().jobs.is_empty() {
+                if !session_only {
+                    self.library_generation_activity(ui);
+                } else if !self.p().jobs.is_empty() {
                     let active = self
                         .p()
                         .jobs
@@ -3232,7 +3458,6 @@ impl App {
                     self.park_regen();
                     self.ui.story.panel = None;
                     self.ui.storyboard_view = StoryboardView::Board;
-                    self.show_inspector = Some(false);
                 }
                 if let Some(shot) = self
                     .selected_shot
@@ -3254,7 +3479,6 @@ impl App {
                     self.ui.storyboard_view = if graph { StoryboardView::ProductionCanvas } else { StoryboardView::Board };
                     self.park_regen();
                     self.ui.story.panel = None;
-                    self.show_inspector = Some(false);
                 }
             }
         });
@@ -3450,7 +3674,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.strong("Takes");
-                if self.ui.shot_dock != Some(ShotDockTab::Regenerate)
+                if !(self.show_inspector == Some(true))
                     && control_button(ui, "Regenerate…").clicked()
                 {
                     self.select_generation_media(ShotMedia::Video);
@@ -3730,7 +3954,6 @@ impl App {
                 if video.is_some() || still.is_none() { ShotMedia::Video } else { ShotMedia::Image },
             );
             self.ui.storyboard_view = StoryboardView::Generations;
-            self.show_inspector = Some(false);
         }
     }
 
@@ -4010,7 +4233,7 @@ mod production_tests {
         app.pm().board_library.install(board).unwrap();
         app.pm().board_library.select(Some("Pilot"), Some(board_id));
         app.control_command("ui.navigate", serde_json::json!({"page":"production_canvas","episode":"Pilot","shot_id":shot})).unwrap();
-        app.ui.shot_dock = Some(ShotDockTab::Regenerate);
+        app.show_inspector = Some(true);
         let draw = |app: &mut App| ctx.run(egui::RawInput {
             screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(740.,850.))),
             ..Default::default()
@@ -4028,7 +4251,7 @@ mod production_tests {
         assert!(position("Ship at anchor").y > position("Graph").y);
         assert!(position("Graph").x < position("Inspector").x);
         assert!(app.agent_shot_target().is_some());
-        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
+        assert!(app.show_inspector == Some(true));
         assert!(app.p().jobs.is_empty());
     }
 
@@ -4125,6 +4348,8 @@ mod production_tests {
             }
             assert_eq!(app.selected.as_deref(), Some(id.as_str()));
             assert_eq!(app.ui.story.graph, graph);
+            assert_eq!(app.show_inspector, Some(true));
+            draw(&mut app, vec![]);
             let frame = draw(&mut app, vec![]);
             let pos = |label| {
                 frame
@@ -4134,9 +4359,9 @@ mod production_tests {
                         egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
                         _ => None,
                     })
-                    .unwrap()
+                    .unwrap_or_else(|| panic!("Missing {label}"))
             };
-            assert!(pos("Close panel").x > pos("Concepts").x + 200.);
+            assert!(pos("Inspector").x > pos("Concepts").x + 100.);
             assert!(pos("Name").x > pos("Graph").x);
             app.toggle_inspector(581.);
             assert!(!app.inspector_visible(581.));
@@ -4222,16 +4447,41 @@ mod production_tests {
     }
 
     #[test]
-    fn production_details_switches_the_same_panel_from_agent_to_inspector() {
+    fn opening_and_closing_the_inspector_keeps_the_agent_open() {
         let (_dir, _ctx, mut app) = fixture();
         app.toggle_production_dock(ShotDockTab::Chat);
-        assert!(app.ui.shot_dock == Some(ShotDockTab::Chat));
+        assert!(app.ui.agent_open);
         app.open_production_details();
-        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
+        assert!(app.show_inspector == Some(true) && app.ui.agent_open);
         app.toggle_production_dock(ShotDockTab::Regenerate);
-        assert!(app.ui.shot_dock.is_none());
+        assert!(app.show_inspector == Some(false) && app.ui.agent_open);
         app.open_production_details();
-        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
+        assert!(app.show_inspector == Some(true));
+    }
+
+    #[test]
+    fn both_workspace_panels_render_on_other_tabs() {
+        for width in [880., 1440.] {
+            let (_dir, ctx, mut app) = fixture();
+            app.ui.agent_open = true;
+            app.page = Page::Storyboard;
+            app.add_shot();
+            app.stage_shot_generation(0, Kind::Image);
+            assert!(app.ui.regen.is_some());
+            for page in [Page::Library, Page::Canvas, Page::Sequencer] {
+                app.navigate_workspace(page);
+                let draw = || egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 750.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(draw(), |ctx| app.inspector(ctx));
+                let frame = ctx.run(draw(), |ctx| app.inspector(ctx));
+                let contains = |label| frame.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::epaint::Shape::Text(t) if t.galley.text() == label));
+                assert!(contains("Agent") && contains("Inspector"));
+                assert!(app.ui.agent_open && app.show_inspector == Some(true));
+            }
+        }
     }
 
     #[test]
@@ -4655,13 +4905,133 @@ mod production_tests {
         run(Some(true));
         run(Some(false));
         assert!(app.ui.storyboard_view == StoryboardView::Board);
-        assert!(app.ui.shot_dock == Some(ShotDockTab::Regenerate));
+        assert!(app.show_inspector == Some(true));
         assert_eq!(app.selected_shot.as_deref(), Some("shot"));
         assert!(matches!(&app.ui.card_video, Some(card)
             if card.asset == "approved" && card.surface == CardSurface::Storyboard("shot".into())));
         app.ui.storyboard_view = StoryboardView::Generations;
         app.close_hidden_card_video(1000.);
         assert!(app.ui.card_video.is_none());
+    }
+
+    #[test]
+    fn library_activity_distinguishes_blocked_queued_running_and_history() {
+        use LibraryJobState::*;
+        let mut job = Job { status: "awaiting_agent".into(), ..Default::default() };
+        assert_eq!(library_job_state(&job, false, false).0, Queued);
+        job.download_error = "Studio connection unavailable".into();
+        assert_eq!(library_job_state(&job, false, false), (Attention, "Studio request blocked"));
+        assert_eq!(library_job_state(&job, false, true).0, Running);
+        assert_eq!(library_job_state(&job, true, false).0, Running);
+        job.status = "completed".into();
+        assert_eq!(library_job_state(&job, false, false), (Attention, "Download failed"));
+        job.download_error.clear();
+        assert_eq!(library_job_state(&job, false, false).0, Queued);
+        job.downloaded = true;
+        assert_eq!(library_job_state(&job, false, false).0, History);
+        job.downloaded = false;
+        job.status = "processing".into();
+        assert_eq!(library_job_state(&job, false, false).0, Running);
+        job.status = "submission_unknown".into();
+        assert_eq!(library_job_state(&job, false, false).0, Attention);
+    }
+
+    #[test]
+    fn library_activity_collapses_history_and_exposes_counts_at_both_widths() {
+        for width in [520., 1000.] {
+            let (_dir, ctx, mut app) = fixture();
+            app.pm().jobs = vec![
+                Job { id: "run".into(), status: "running".into(), ..Default::default() },
+                Job { id: "queue".into(), status: "queued".into(), ..Default::default() },
+                Job { id: "blocked".into(), status: "awaiting_agent".into(), download_error: "Studio connection unavailable".into(), ..Default::default() },
+                Job { id: "done".into(), status: "completed".into(), downloaded: true, ..Default::default() },
+            ];
+            let mut draw = |expanded| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 650.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let id = ui.make_persistent_id(("library_activity", &app.p().id));
+                        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, false);
+                        state.set_open(expanded);
+                        state.store(ctx);
+                        app.library_generation_activity(ui);
+                    });
+                })
+            };
+            let contains = |frame: &egui::FullOutput, text: &str| frame.shapes.iter().any(|shape|
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == text));
+            let frame = draw(false);
+            assert!(contains(&frame, "Generation activity"));
+            assert!(contains(&frame, "2 pending"));
+            assert!(contains(&frame, "1 needs attention"));
+            assert!(!contains(&frame, "Completed history"));
+            for _ in 0..14 {
+                let _ = draw(true);
+            }
+            let frame = draw(true);
+            assert!(contains(&frame, "Studio request blocked"));
+            assert!(contains(&frame, "Completed history"));
+            assert!(!contains(&frame, "Request and receipt"));
+        }
+    }
+
+    #[test]
+    fn footer_margin_keeps_both_labels_vertically_centered() {
+        let (_dir, ctx, mut app) = fixture();
+        let frame = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 620.))),
+            ..Default::default()
+        }, |ctx| app.header(ctx));
+        let footer = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if r.fill == PANEL && r.rect.width() > 890.
+                && r.rect.top() > 550. => Some(r.rect),
+            _ => None,
+        }).expect("footer is painted");
+        for label in ["STORYCRAFT", "0 assets  /  0 jobs"] {
+            let center = frame.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label =>
+                    Some(t.pos.y + t.galley.size().y * 0.5),
+                _ => None,
+            }).expect("footer label visible");
+            assert!((center - footer.center().y).abs() <= 1.5,
+                "label {label} y={center}, footer={footer:?}");
+        }
+    }
+
+    #[test]
+    fn expanded_library_job_explains_the_error_once_and_keeps_recovery_first() {
+        let (_dir, ctx, mut app) = fixture();
+        app.pm().jobs.push(Job {
+            id: "failed-take".into(), kind: Kind::Video, status: "completed".into(),
+            download_error: "Studio permission is missing for this step. Check the connected account.".into(),
+            ..Default::default()
+        });
+        let mut last = Vec::new();
+        for _ in 0..14 {
+            let frame = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(910., 620.))),
+                ..Default::default()
+            }, |ctx| egui::CentralPanel::default().show(ctx, |ui| {
+                let id = ui.make_persistent_id(("library_activity", &app.p().id));
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, true);
+                state.set_open(true);
+                state.store(ctx);
+                ui.data_mut(|data| data.insert_temp(id.with(("job_details", "failed-take", "")), true));
+                app.library_generation_activity(ui);
+            }).inner);
+            last = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
+                _ => None,
+            }).collect();
+        }
+        let get = |label: &str| last.iter().find(|(text, _)| text == label).map(|(_, y)| *y);
+        assert_eq!(last.iter().filter(|(text, _)| text.contains("Studio permission is missing")).count(), 1);
+        assert!(get("Download failed").is_some());
+        assert!(get("VIDEO / Download failed").is_none());
+        assert!(get("Retry download").unwrap() < get("Request and receipt").unwrap());
+        assert!(get("Hide details").is_some());
     }
 
     #[test]

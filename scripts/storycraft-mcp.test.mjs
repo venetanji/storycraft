@@ -44,6 +44,13 @@ test('oversized requests fail before connecting', async () => {
   await assert.rejects(command('nodes.update', { prompt: 'x'.repeat(256 * 1024) }, '/not-a-socket'), /256 KiB/);
 });
 
+test('socket path is normalized before applying the Unix path length limit', async () => {
+  await fixture(async socket => {
+    const padded = socket.replace('control.sock', `${'unused/../'.repeat(16)}control.sock`);
+    assert.equal((await command('ping', {}, padded)).method, 'ping');
+  });
+});
+
 test('desktop Agent discovers scoped schemas and calls the same native bridge', async () => {
   await fixture(async (socket, requests) => {
     const request = { name: 'find_storycraft_tools', args: { query: 'concepts_create' } };
@@ -68,6 +75,21 @@ test('desktop Agent discovers scoped schemas and calls the same native bridge', 
       await assert.rejects(agentTool({...call,args:{tool,arguments:{}}}, socket), /Discover the exact/);
     }
     assert.equal(requests.length, 2);
+  });
+});
+
+test('desktop Agent can discover and open the exact concept in its pinned project', async () => {
+  await fixture(async (socket, requests) => {
+    const schemas = await agentTool({ name: 'find_storycraft_tools', args: { query: 'ui_navigate' } }, socket);
+    assert.equal(schemas[0]?.name, 'storycraft_ui_navigate');
+    assert.equal(requests.length, 0);
+    const params = { page: 'story_canvas', concept_id: 'crewed-cog', preview_selected_image: true };
+    const result = await agentTool({
+      name: 'call_storycraft_tool', project_id: 'pinned-project',
+      args: { tool: 'storycraft_ui_navigate', arguments: params },
+    }, socket);
+    assert.deepEqual(result, { method: 'ui.navigate', params: { ...params, project_id: 'pinned-project' } });
+    assert.equal(requests.length, 1);
   });
 });
 

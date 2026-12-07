@@ -574,7 +574,7 @@ impl App {
         if !mentions::valid_handle(&handle) || mentions::referenced(self.p(), &format!("@{handle}")).is_err() {
             return Err("Give this concept a unique reference handle first.".into());
         }
-        let prompt = format!("Create a similar image using @{handle} as the reference. Preserve its recognizable identity and defining details. Make a distinct variation in framing and light.");
+        let prompt = format!("A variation of @{handle}.");
         let generation = Generation {
             model: self.w.backend.default_model(&Kind::Image).into(),
             resolution: "2k".into(),
@@ -584,7 +584,7 @@ impl App {
         // the Library, so neither the concept's active image nor its graph changes.
         self.prepare_generation(prompt, Kind::Image, generation, None, None);
         self.generation_variants.insert(concept_id.into(), source_id.into());
-        self.notice = "Variation draft. Edit the change, then review the exact reference before generating.".into();
+        self.notice = "Variation draft. Describe what you want to change, or keep it open-ended.".into();
         Ok(())
     }
 
@@ -593,7 +593,14 @@ impl App {
             self.p().assets.iter().find(|asset| asset.id == id && asset.kind == Kind::Image))
             .cloned() else { return };
         let width = ui.available_width().min(340.);
-        interface::reference_preview(ui, &asset.path, Vec2::new(width, (width * 0.56).min(172.)));
+        if interface::reference_preview(ui, &asset.path, Vec2::new(width, (width * 0.56).min(172.)))
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("View selected image at full size")
+            .clicked()
+        {
+            self.open_output(&asset.path);
+        }
         ui.horizontal_wrapped(|ui| {
             if interface::control_button(ui, "Generate similar…").clicked() {
                 if let Err(error) = self.prepare_concept_image_variation(&concept.id, &asset.id) {
@@ -1484,9 +1491,16 @@ mod variation_tests {
         node.asset = Some("original".into());
         node.reference_assets = vec!["other".into()];
         node.selected_variant = Some("original".into());
+        let handle = mentions::concept_handle(node);
         app.prepare_concept_image_variation(&concept, "other").unwrap();
+        assert_eq!(app.prompt, format!("A variation of @{handle}."));
+        app.prompt = format!("Give @{handle} a blue coat.");
         let input = inputs::compile_with_options(app.p(), None, None, &app.kind, &app.model,
             &app.prompt, inputs::CompileOptions { variants: &app.generation_variants, camera: None }).unwrap();
+        assert_eq!(input.authored_prompt, format!("Give @{handle} a blue coat."));
+        assert!(input.effective_prompt.contains("a blue coat"));
+        assert!(!input.effective_prompt.contains("framing and light"));
+        assert_eq!(input.references.len(), 1);
         assert_eq!(input.references[0].asset_id, "other");
         assert_eq!(app.p().nodes.iter().find(|node| node.id == concept).unwrap().selected_image_id(), Some("original"));
         assert!(app.generation_node.is_none());

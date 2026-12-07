@@ -185,6 +185,7 @@ impl App {
         store: store::Store,
         w: Workspace,
     ) -> Self {
+        interface::install_system_font_fallbacks(&cc.egui_ctx);
         let app = Self::with_context(&cc.egui_ctx, root, store, w);
         #[cfg(target_os = "linux")]
         let app = Self {
@@ -467,7 +468,7 @@ impl App {
                 draft.restore(self);
             }
         }
-        self.ui.shot_dock = Some(interface::ShotDockTab::Regenerate);
+        self.open_production_details();
         self.ui.shot_media = if kind == Kind::Image { interface::ShotMedia::Image } else { interface::ShotMedia::Video };
         self.notice.clear();
     }
@@ -496,7 +497,8 @@ impl App {
         self.close_card_video();
         self.close_regen();
         self.ui.shot_search.clear();
-        self.ui.shot_dock = None;
+        self.ui.library_selection = None;
+        self.ui.agent_thread = None;
         self.ui.scene_audio = None;
         self.design = Default::default();
         self.selected = None;
@@ -1367,7 +1369,7 @@ impl App {
             });
         }
     }
-    fn open_output(&mut self, path: &str) {
+    fn open_output(&mut self, path: &str) -> bool {
         if let Some(asset) = self
             .p()
             .assets
@@ -1395,7 +1397,7 @@ impl App {
                 self.ui.storyboard_view = interface::StoryboardView::Generations;
                 self.ui.shot_media = interface::ShotMedia::Video;
                 self.notice = "Video ready in the shot preview".into();
-                return;
+                return true;
             }
         }
         match std::process::Command::new(if cfg!(windows) {
@@ -1408,8 +1410,14 @@ impl App {
         .arg(path)
         .spawn()
         {
-            Ok(_) => self.notice = "Opened generated output in your media viewer".into(),
-            Err(e) => self.notice = format!("Could not open output: {e}"),
+            Ok(_) => {
+                self.notice = "Opened generated output in your media viewer".into();
+                true
+            }
+            Err(e) => {
+                self.notice = format!("Could not open output: {e}");
+                false
+            }
         }
     }
     fn video_preview(&mut self, ui: &mut egui::Ui, asset: &Asset, max_size: Vec2) {
@@ -1445,8 +1453,12 @@ impl App {
             ui.push_id(("job", &j.id), |ui| {
                 ui.group(|ui| {
                     let downloading = self.busy.contains(&format!("download:{}", j.id));
+                    let studio_working = self.busy.contains(&format!("studio:{}", j.submission_id));
+                    let (state, activity) = interface::library_job_state(&j, downloading, studio_working);
                     let status = if downloading {
                         "Downloading output"
+                    } else if studio_working || state == interface::LibraryJobState::Attention {
+                        activity
                     } else if !j.download_error.is_empty() {
                         "Download failed"
                     } else if j.downloaded {
@@ -1455,88 +1467,101 @@ impl App {
                         j.status_label()
                     };
                     ui.horizontal_wrapped(|ui| {
-                        if !j.terminal() || downloading {
+                        if !self.ui.reduce_motion
+                            && state == interface::LibraryJobState::Running
+                        {
                             ui.spinner();
                         }
                         ui.label(
                             RichText::new(format!("{} / {}", j.kind.label(), status)).strong(),
                         );
-                        if j.status == "completed"
-                            && j.mcp.is_none()
-                            && !j.downloaded
-                            && ui
-                                .add_enabled(
-                                    !downloading,
-                                    egui::Button::new(if j.download_error.is_empty() {
-                                        "Fetch output"
-                                    } else {
-                                        "Retry download"
-                                    }),
-                                )
-                                .clicked()
-                        {
-                            self.fetch(j.clone());
-                        }
                     });
-                    if !j.download_error.is_empty() {
-                        ui.add(egui::Label::new(&j.download_error).wrap());
-                    }
-                    let project_id = self.p().id.clone();
-                    self.studio_job_action(ui, &project_id, &j);
-                    if j.status=="awaiting_agent" && !j.mcp.as_ref().is_some_and(|m|m.desktop) {
-                        ui.small("Ask the connected agent to process Storycraft's pending MCP requests. No unattended worker is running.");
-                        if j.mcp.as_ref().is_some_and(|mcp|mcp.call.is_none())&&ui.button("Cancel queued request").clicked() {
-                            match self.control_mcp("generation.mcp_cancel",serde_json::json!({"operation_id":format!("cancel-{}",j.submission_id),"project_id":self.p().id,"preparation_id":j.submission_id,"confirm":true})) {
-                                Ok(_)=>self.notice="Queued request cancelled. No provider call was made.".into(),
-                                Err(error)=>self.notice=error,
-                            }
-                        }
-                    }
-                    if j.downloaded && self.page != Page::Storyboard {
-                        if let Some(asset) = self
-                            .p()
-                            .assets
-                            .iter()
-                            .find(|a| {
-                                a.path.contains(if j.submission_id.is_empty() {
-                                    &j.id
-                                } else {
-                                    &j.submission_id
-                                })
-                            })
-                            .cloned()
-                        {
-                            if ui
-                                .button(if j.kind == Kind::Video {
-                                    "Play video"
-                                } else {
-                                    "Open image"
-                                })
-                                .clicked()
-                            {
-                                self.open_output(&asset.path);
-                            }
-                        }
-                    }
-                    if j.backend == Backend::BflStudio
-                        && j.status == "submission_unknown"
-                        && ui.button("Recover submission (read-only)").clicked()
-                    {
-                        self.notice=format!("Ask the Studio MCP agent to recover operation {}. The saved request is retained; do not purchase it again.",j.submission_id);
-                    }
-                    ui.collapsing("Request / receipt", |ui| {
-                        ui.small(format!("{} / {} / {}", j.backend.label(), j.model, j.id));
-                        ui.add(egui::Label::new(&j.prompt).wrap());
-                        ui.add(egui::Label::new(&j.detail).wrap());
-                        if let Some(mcp)=&j.mcp {
-                            if let Some(receipt)=&mcp.receipt {ui.small(format!("Studio operation {} / request {}",j.submission_id,receipt.request_id.as_deref().unwrap_or("acceptance unknown")));}
-                            ui.small(format!("{} verified Library bindings / {} local output imports",mcp.bindings.len(),mcp.imports.len()));
-                        }
-                    });
+                    self.job_details(ui, &j);
                 });
             });
         }
     }
+
+    fn job_details(&mut self, ui: &mut egui::Ui, j: &Job) {
+        let downloading = self.busy.contains(&format!("download:{}", j.id));
+        if !j.download_error.is_empty() {
+            ui.add(egui::Label::new(&j.download_error).wrap());
+            ui.add_space(4.);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if j.status == "completed"
+                && j.mcp.is_none()
+                && !j.downloaded
+                && ui
+                    .add_enabled(
+                        !downloading,
+                        egui::Button::new(if j.download_error.is_empty() {
+                            "Fetch output"
+                        } else {
+                            "Retry download"
+                        }),
+                    )
+                    .clicked()
+            {
+                self.fetch(j.clone());
+            }
+            let project_id = self.p().id.clone();
+            self.studio_job_action(ui, &project_id, j);
+            if j.status=="awaiting_agent" && !j.mcp.as_ref().is_some_and(|m|m.desktop) {
+                if j.download_error.is_empty() {
+                    ui.small("Ask the connected Studio agent to process this request.");
+                }
+                if j.mcp.as_ref().is_some_and(|mcp|mcp.call.is_none())&&ui.button("Cancel queued request").clicked() {
+                    match self.control_mcp("generation.mcp_cancel",serde_json::json!({"operation_id":format!("cancel-{}",j.submission_id),"project_id":self.p().id,"preparation_id":j.submission_id,"confirm":true})) {
+                        Ok(_)=>self.notice="Queued request cancelled. No provider call was made.".into(),
+                        Err(error)=>self.notice=error,
+                    }
+                }
+            }
+            if j.downloaded && self.page != Page::Storyboard {
+                if let Some(asset) = self
+                    .p()
+                    .assets
+                    .iter()
+                    .find(|a| {
+                        a.path.contains(if j.submission_id.is_empty() {
+                            &j.id
+                        } else {
+                            &j.submission_id
+                        })
+                    })
+                    .cloned()
+                {
+                    if ui
+                        .button(if j.kind == Kind::Video {
+                            "Play video"
+                        } else {
+                            "Open image"
+                        })
+                        .clicked()
+                    {
+                        self.open_output(&asset.path);
+                    }
+                }
+            }
+            if j.backend == Backend::BflStudio
+                && j.status == "submission_unknown"
+                && ui.button("Recover submission (read-only)").clicked()
+            {
+                self.notice=format!("Ask the Studio MCP agent to recover operation {}. The saved request is retained; do not purchase it again.",j.submission_id);
+            }
+        });
+        ui.collapsing("Request and receipt", |ui| {
+            ui.small(format!("{} / {} / {}", j.backend.label(), j.model, j.id));
+            ui.add(egui::Label::new(&j.prompt).wrap());
+            ui.add(egui::Label::new(&j.detail).wrap());
+            if let Some(mcp)=&j.mcp {
+                if let Some(receipt)=&mcp.receipt {ui.small(format!("Studio operation {} / request {}",j.submission_id,receipt.request_id.as_deref().unwrap_or("acceptance unknown")));}
+                ui.small(format!("{} verified Library bindings / {} local output imports",mcp.bindings.len(),mcp.imports.len()));
+            }
+        });
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui) {
         use interface::{form_input, input_label, settings_section};
         settings_section(ui, "Project", "Name and project exchange", |ui| {
@@ -1735,7 +1760,6 @@ impl eframe::App for App {
             .is_some_and(|panel| !panel.matches(self))
         {
             self.ui.story.panel = None;
-            self.show_inspector = Some(false);
         }
         self.events();
         self.poll();
@@ -1750,7 +1774,7 @@ impl eframe::App for App {
         if self.ui.regen.is_some() && !self.regen_matches() {
             self.park_regen();
         }
-        if !self.ui.settings_open && self.has_inspector() {
+        if !self.ui.settings_open {
             self.inspector(ctx);
         }
         if !self.ui.settings_open {
@@ -1764,14 +1788,6 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     if self.ui.settings_open {
                         ui.disable();
-                    }
-                    if self.page != Page::Storyboard
-                        && ctx.screen_rect().width() < 900.
-                        && !self.split_inspector(ctx.screen_rect().width())
-                        && self.show_inspector == Some(true)
-                        && self.has_inspector()
-                    {
-                        return;
                     }
                     match self.page {
                         Page::Canvas => self.canvas(ui),

@@ -76,7 +76,6 @@ impl App {
     }
     pub(super) fn close_regen(&mut self) {
         if self.ui.regen.take().is_some() {
-            self.show_inspector = Some(false);
             self.generation_shot = None;
             self.generation_node = None;
             self.preparing = None;
@@ -382,7 +381,7 @@ mod tests {
         app.stage_shot_generation(0, Kind::Video);
         assert_eq!(app.prompt, "First unsent draft");
         assert_eq!(app.camera, "Locked frame");
-        assert!(app.ui.shot_dock == Some(interface::ShotDockTab::Regenerate));
+        assert!(app.show_inspector == Some(true));
         assert!(app.p().jobs.is_empty());
         app.park_regen();
         app.stage_shot_generation(1, Kind::Video);

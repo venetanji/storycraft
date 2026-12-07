@@ -8,7 +8,7 @@ External agents can load the [Storycraft skill](../.agents/skills/storycraft/SKI
 
 ## Edit and combine concepts
 
-1. Find the concept with `concepts.list`, using `project_id` and a short search such as `cog`. Read `concepts.graph` when you need its generators and edges. Resolve by exact handle and concept ID where titles overlap.
+1. Find the concept with `concepts.list`, using `project_id` and a title or handle such as `@cog_full_crew`. To show it in Storycraft, use `ui.navigate` with `page: "story_canvas"` and the exact `concept_id`. Set `preview_selected_image: true` to open the selected original in the media viewer. Read `concepts.graph` when you need its generators and edges.
 2. To attach an existing image, use `concepts.update` with the complete intended list of variants, preserving the primary and existing selected variant. Use `variants.select` to change the default or choose a per-shot override. In the desktop UI, select the concept and use **Add variant**.
 3. To combine concepts, create a new concept with a **Simple** workflow and an authored generator prompt. Link the original concept outputs to its generator with `nodes.connect`; each input contributes its selected image. In the desktop UI, **Combine concepts** opens the new generator with the selected sources connected.
 4. A concept without an image is a draft. Generate or attach its image, verify the selected variant, then bind the exact asset to a shot with `concepts.bind`. A mention such as `@cog_full_crew` does not attach media on its own.
@@ -24,12 +24,18 @@ For a crewed cog, preserve hull and rigging, put crew at the bow, amidships, and
 
 ## Keep tool traffic small
 
+For explicitly requested ElevenLabs audio, use `audio.connection` to check the
+key held by the open Storycraft app. Submit one `audio.generate` with the target
+concept and a stable operation ID. Check that ID with `audio.status`. Completed
+takes include the local asset ID and `@` alias. Use a verified Studio Library
+asset before attaching the take on a Studio canvas.
+
 Use `canvas.inspect` for up to eight nodes and their deduplicated references, with exact inline previews when needed. Review up to 30 full edits with `canvas.preview_edits`, then apply that exact proposal with `canvas.apply_edits`; the native cache updates without a full board read. Use `canvas.select_outputs` to verify and select up to eight completed takes together. See [the bulk workflow](MCP-WORKFLOW.md) for revision, selection and recovery contracts. Keep these operations inside Storycraft MCP.
 
 Use focused queries before `projects.get` or `workspace.get`. Share stable IDs, model names, prompt deltas, and status instead of entire projects or transcripts. Reuse a verified input asset or cached status when current. Poll one batch or preparation status and respect its next refresh interval.
 
 ## Connect the desktop Agent to MCP
 
-With Responses API selected, ask the desktop Agent to perform work on the pinned shot or concept. The Agent discovers relevant schemas as it needs them, and calls the same private MCP tools available to external clients. A confirmed generation submitted from the desktop Agent uses the native Studio worker and its existing recovery and import flow.
+With Responses API selected, ask the desktop Agent to perform work on the pinned shot or concept. The Agent discovers relevant schemas as it needs them, and calls the same private MCP tools available to external clients. A confirmed generation submitted from the desktop Agent uses the native Studio worker and its existing recovery and import flow. If `generation.status` reports `studio_sign_in_required`, click **Sign in to Studio** in the Agent and approve access in the browser. Storycraft continues the same saved request and imports its output.
 
 External MCP clients can talk to the same Agent with `storycraft_agent_send`. Supply the project ID, shot ID, message, and a stable operation ID. Poll `storycraft_agent_status` with that operation ID for the reply and state. The reply is saved in the shot's discussion. Reusing the operation ID for the same message returns its current status. It does not send the message twice. If the app stopped mid-turn, inspect any tool receipts before starting a new turn.

@@ -763,7 +763,28 @@ impl App {
         if matches!(method, "agent.send" | "agent.status") {
             return self.agent_mcp_command(method, params);
         }
+        if matches!(method, "audio.connection" | "audio.generate" | "audio.status") {
+            return self.audio_mcp_command(method, params);
+        }
         if method == "ui.navigate" {
+            if params["project_id"].as_str().is_some_and(|id| id != self.p().id) {
+                return Err("Open the requested project before navigating its views.".into());
+            }
+            let concept = params["concept_id"].as_str();
+            if let Some(id) = concept {
+                if !self.p().nodes.iter().any(|n| n.id == id && n.concept_kind.is_some()) {
+                    return Err("Concept not found in active project".into());
+                }
+            }
+            let preview = if params["preview_selected_image"] == true {
+                let id = concept.ok_or("Choose a concept to view its selected image.")?;
+                let asset = self.p().selected_concept_variant(id, None)?
+                    .filter(|asset| std::path::Path::new(&asset.path).is_file())
+                    .ok_or("The concept's selected image is unavailable locally.")?;
+                Some((asset.id.clone(), asset.path.clone()))
+            } else {
+                None
+            };
             let page = match params["page"].as_str().unwrap_or("storyboard") {
                 "storyboard" => {
                     self.ui.storyboard_view = interface::StoryboardView::Board;
@@ -799,15 +820,7 @@ impl App {
                     self.ui.boards.focus_node=Some(id.into());
                 }
             }
-            if let Some(concept) = params["concept_id"].as_str() {
-                if !self
-                    .p()
-                    .nodes
-                    .iter()
-                    .any(|n| n.id == concept && n.concept_kind.is_some())
-                {
-                    return Err("Concept not found in active project".into());
-                }
+            if let Some(concept) = concept {
                 self.open_concept_editor(concept);
                 self.ui.story.canvas.recenter = true;
             }
@@ -834,9 +847,14 @@ impl App {
                     self.sequence_select_shot(shot)?;
                 }
             }
-            return Ok(
-                json!({"project_id":self.p().id,"page":params["page"],"concept_id":params["concept_id"],"shot_id":self.selected_shot}),
-            );
+            let mut result = json!({"project_id":self.p().id,"page":params["page"],"concept_id":concept,"shot_id":self.selected_shot});
+            if let Some((asset_id, path)) = preview {
+                if !self.open_output(&path) {
+                    return Err(self.notice.clone());
+                }
+                result["preview_asset_id"] = json!(asset_id);
+            }
+            return Ok(result);
         }
         if method == "shots.capture_boundary" {
             return self.control_capture_boundary(params);
@@ -925,7 +943,7 @@ fn string(params: &Value, key: &str) -> Result<String, String> {
     }
     Ok(value.into())
 }
-fn fingerprint(params: &Value) -> Result<String, String> {
+pub(super) fn fingerprint(params: &Value) -> Result<String, String> {
     use std::process::{Command, Stdio};
     let bytes = serde_json::to_vec(params).map_err(|e| e.to_string())?;
     let mut child = Command::new("sha256sum")
@@ -1010,6 +1028,7 @@ fn query(workspace: &Workspace, method: &str, params: &Value) -> Option<Result<V
         "categories.list" => project(workspace, params)
             .and_then(|p| encode(json!({"categories":p.concept_categories()}))),
         "concepts.list" => project(workspace, params).and_then(|p| {
+            let search = params["search"].as_str().map(str::to_lowercase);
             let nodes: Vec<_> = p
                 .nodes
                 .iter()
@@ -1019,10 +1038,10 @@ fn query(workspace: &Workspace, method: &str, params: &Value) -> Option<Result<V
                             .get("category_id")
                             .and_then(Value::as_str)
                             .is_none_or(|id| p.concept_category_id(n) == id)
-                        && params
-                            .get("search")
-                            .and_then(Value::as_str)
-                            .is_none_or(|s| n.title.to_lowercase().contains(&s.to_lowercase()))
+                        && search.as_ref().is_none_or(|s| {
+                            n.title.to_lowercase().contains(s)
+                                || mentions::concept_handle(n).contains(s.trim_start_matches('@'))
+                        })
                 })
                 .collect();
             encode(json!({"concepts":nodes,"categories":p.concept_categories()}))
@@ -1764,6 +1783,32 @@ fn import_asset(project: &mut Project, params: &Value, root: &Path) -> Result<Va
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigate_focuses_the_exact_concept_without_editing_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        let mut workspace = Workspace::default();
+        let project = &mut workspace.projects[0];
+        let project_id = project.id.clone();
+        let concept = project.add_concept(ConceptKind::Prop);
+        let node = project.nodes.iter_mut().find(|n| n.id == concept).unwrap();
+        node.title = "Merchant cog with full crew".into();
+        node.reference_name = "cog_full_crew".into();
+        let mut app = App::with_context(&egui::Context::default(), dir.path().into(), store, workspace);
+        let original = json!(app.p());
+        let lookup = app.control_command("concepts.list", json!({"project_id":project_id,"search":"@cog_full_crew"})).unwrap();
+        assert_eq!(lookup["concepts"].as_array().unwrap().len(), 1);
+        assert_eq!(lookup["concepts"][0]["id"], concept);
+        assert!(app.control_command("ui.navigate", json!({"project_id":"other-project","page":"story_canvas","concept_id":concept})).is_err());
+        assert!(app.control_command("ui.navigate", json!({"project_id":project_id,"page":"story_canvas","concept_id":concept,"preview_selected_image":true})).is_err());
+        assert!(app.selected.is_none());
+        let result = app.control_command("ui.navigate", json!({"project_id":project_id,"page":"story_canvas","concept_id":concept})).unwrap();
+        assert_eq!(result["concept_id"], concept);
+        assert_eq!(app.selected.as_deref(), Some(concept.as_str()));
+        assert!(app.page == Page::Canvas && app.ui.story.graph && app.show_inspector == Some(true));
+        assert_eq!(json!(app.p()), original);
+    }
 
     #[test]
     fn camera_patch_preserves_shot_media_and_rejects_invalid_values() {

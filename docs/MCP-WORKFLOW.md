@@ -64,8 +64,14 @@ and the applied revision. Use `canvas.sync`; do not apply the edit again.
 
 `canvas.sync` is the explicit full refresh for an already-loaded board. It uses
 four concurrent node reads with revision checks, paginates long text and stops
-starting new reads after a failure. It has no per-card retry loop. The normal
-edit/selection path does not need a full refresh after each operation.
+starting new reads after a failure. If the outline confirms the cached revision,
+it returns after one read. The normal edit/selection path does not need a full
+refresh after each operation.
+
+To use a newly made concept in a canvas prompt, pick its **Add to canvas**
+suggestion after the concept has a selected, Studio-bound image. Agents can use
+`canvas.add_concept_reference` for the same operation. It verifies the selected
+image, reuses a matching card, and returns the exact card ID and alias.
 
 ## Choose outputs together
 

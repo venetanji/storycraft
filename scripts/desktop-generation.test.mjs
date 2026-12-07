@@ -54,6 +54,43 @@ test('lost acceptance is recovered by operation and never purchased again',async
   options.studio=async(s,fn)=>fn(async(name,args)=>{calls.push(name);assert.equal(name,'recover_generation');return {results:[{requestId:rid,state:'ready',outputIds:[output]}]};});
   await execute({...options,mode:'recover'});assert.ok(job.downloaded);assert.equal(calls.filter(x=>x==='recover_generation').length,1);
 });
+test('a saved desktop job reconnects before submitting once after explicit sign-in',async t=>{
+  const {options,job,calls,call}=await fixture(t);
+  let connections=0, consents=0;
+  const authorize=()=>consents++;
+  const connect=async (_server,work,settings)=>{
+    connections++;
+    if(consents)return work(call);
+    if(!settings.authorize)throw Error('Studio sign-in required.');
+    assert.equal(settings.authorize,authorize);
+    assert.equal(job.mcp.receipt,null);
+    assert.equal(job.mcp.call,null);
+    settings.authorize();
+    return work(call);
+  };
+  await assert.rejects(execute({...options,studio:undefined,connect}),/Studio sign-in required/);
+  assert.deepEqual(calls,['projects.get']);
+  await execute({...options,studio:undefined,connect,authorize});
+  assert.equal(connections,4);
+  assert.equal(consents,1);
+  assert.equal(calls.filter(name=>name==='generate').length,1);
+  assert.ok(job.downloaded);
+});
+test('a failure after Studio work begins does not open sign-in or replay the job',async t=>{
+  const {options,job}=await fixture(t);
+  let connections=0;
+  const authorize=()=>assert.fail('Authorization must precede work');
+  const connect=async (_server,work)=>{
+    connections++;
+    return work(async name=>{
+      assert.equal(name,'generate');
+      throw Error('Studio sign-in required.');
+    });
+  };
+  await assert.rejects(execute({...options,studio:undefined,connect,authorize}),/unconfirmed/);
+  assert.equal(connections,1);
+  assert.equal(job.mcp.receipt.state,'submission_unknown');
+});
 test('a running externally owned receipt can be imported without submission',async t=>{
   const {options,job,calls}=await fixture(t);job.mcp.desktop=false;job.mcp.call={operationId:prep};
   job.mcp.receipt={state:'running',request_id:rid,output_ids:[]};await execute({...options,mode:'recover'});

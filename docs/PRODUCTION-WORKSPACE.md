@@ -71,6 +71,15 @@ requests show their outcome in the strip.
 
 ## Asset Library preview
 
+**Generation activity** shows separate counts for pending work and items that
+need attention. Expand it to see running or queued jobs, including active
+ElevenLabs audio takes, and **Details** for the existing recovery actions.
+Only work in progress animates, and Reduce motion keeps its indicator static.
+An unavailable connection or failed download does not count as pending.
+Completed and cancelled requests are kept in **Completed history**; finished
+media is still in the Library grid.
+
+
 Storycraft uses existing video posters when available. Otherwise FFmpeg extracts
 and caches a frame in the background when a video card or preview first comes into
 view, including for older imports. The cache is local and never changes the source.
