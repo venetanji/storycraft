@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::{json, Value};
 use std::path::Path;
 
 #[derive(Default)]
@@ -9,9 +10,20 @@ pub(super) struct State {
     source_card: Option<(String, String)>,
     pending: Option<(String, String)>,
     pending_generation: bool,
+    operation: Option<String>,
     result: Option<(String, String, String)>,
     audition: Option<String>,
     pub preview: preview::VideoPreview,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Operation {
+    project: String,
+    concept: String,
+    fingerprint: String,
+    status: String,
+    asset_id: Option<String>,
+    error: Option<String>,
 }
 
 impl State {
@@ -104,6 +116,86 @@ impl Project {
 
 
 impl App {
+    pub(super) fn audio_mcp_command(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if method == "audio.connection" {
+            let key = self.concept_audio.key.trim();
+            return Ok(json!({"provider":"ElevenLabs","configured":!key.is_empty() && key.len() <= 256 && key.bytes().all(|b| b.is_ascii_graphic()),"modes":["effect","voice"],"busy":self.concept_audio.pending.is_some()}));
+        }
+        let project = params["project_id"].as_str().ok_or("A project ID is required.")?;
+        let id = params["operation_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 256)
+            .ok_or("A stable operation ID is required.")?;
+        let saved = self.store.audio_operation(id).map_err(|_| "Could not read the saved audio operation.")?;
+        if let Some(operation) = saved {
+            if operation.project != project { return Err("Audio operation not found in this project.".into()); }
+            if method == "audio.generate" && control::fingerprint(&params)? != operation.fingerprint {
+                return Err("This audio operation ID was already used with a different request.".into());
+            }
+            return Ok(self.audio_operation_status(id, operation));
+        }
+        if method == "audio.status" { return Err("Audio operation not found in this project.".into()); }
+        if params["confirm"] != true { return Err("Use confirm:true for an explicitly requested audio take.".into()); }
+        if self.concept_audio.pending.is_some() { return Err("An audio take is already in progress.".into()); }
+        if std::env::var_os("STORYCRAFT_OFFLINE_QA").is_some() { return Err("ElevenLabs generation is disabled in offline QA.".into()); }
+        let key = self.concept_audio.key.trim();
+        if key.is_empty() || key.len() > 256 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Enter your ElevenLabs API key in Storycraft Settings.".into());
+        }
+        let project = self.w.projects.iter().find(|p| p.id == project).ok_or("Project not found.")?;
+        let concept = project.nodes.iter().find(|n| n.concept_kind.is_some() && params["concept_id"].as_str() == Some(&n.id))
+            .ok_or("Choose a destination concept in this project.")?;
+        let mode = match params["mode"].as_str() {
+            Some("effect") => elevenlabs::Mode::Effect,
+            Some("voice") => elevenlabs::Mode::Voice,
+            _ => return Err("Choose effect or voice.".into()),
+        };
+        let draft = elevenlabs::Draft {
+            mode,
+            name: params["name"].as_str().unwrap_or_default().into(),
+            voice: params["voice_id"].as_str().unwrap_or_default().into(),
+            text: params["text"].as_str().unwrap_or_default().into(),
+            duration: if params["duration_seconds"].is_null() { String::new() } else { params["duration_seconds"].to_string() },
+        };
+        let request = draft.prepare(concept.audio_assets.len() + 1)?;
+        let session = project.sessions.first().cloned().unwrap_or_else(|| "Concept audio".into());
+        let operation = Operation {
+            project: project.id.clone(), concept: concept.id.clone(), fingerprint: control::fingerprint(&params)?,
+            status: "submission_unknown".into(), asset_id: None, error: None,
+        };
+        // Persist the operation before sending any request that could be charged.
+        self.store.save_audio_operation(id, &operation).map_err(|_| "Could not save the audio operation.")?;
+        self.start_concept_audio((operation.project.clone(), operation.concept.clone()), session, request, Some(id.into()));
+        Ok(self.audio_operation_status(id, operation))
+    }
+
+    fn audio_operation_status(&self, id: &str, mut operation: Operation) -> Value {
+        if let Some(asset) = self.w.projects.iter().find(|p| p.id == operation.project).and_then(|p| {
+            p.assets.iter().find(|a| a.kind == Kind::Audio && a.origin == "elevenlabs" && a.generation_operation_id.as_deref() == Some(id))
+        }) {
+            operation.status = "completed".into();
+            operation.asset_id = Some(asset.id.clone());
+            operation.error = None;
+        } else if self.concept_audio.operation.as_deref() == Some(id) {
+            operation.status = "running".into();
+        }
+        json!({"operation_id":id,"project_id":operation.project,"concept_id":operation.concept,
+            "status":operation.status,"asset_id":operation.asset_id,"alias":operation.asset_id.as_deref().and_then(alias),"error":operation.error})
+    }
+
+    fn start_concept_audio(&mut self, target: (String, String), session: String, request: elevenlabs::Request, operation: Option<String>) {
+        let state = &mut self.concept_audio;
+        state.pending = Some(target);
+        state.pending_generation = true;
+        state.result = None;
+        state.operation = operation;
+        let key = state.key.trim().to_owned();
+        let root = self.root.clone();
+        let tx = self.tx.clone();
+        self.runtime.spawn(async move {
+            let result = request.generate(key, root, session).await;
+            let _ = tx.send(Event::ConceptAudioFinished(result));
+        });
+    }
+
     pub(super) fn elevenlabs_settings(&mut self, ui: &mut egui::Ui) {
         if std::mem::take(&mut self.ui.focus_audio_settings) {
             ui.scroll_to_cursor(Some(egui::Align::Center));
@@ -256,21 +348,11 @@ impl App {
             ui.add(interface::text_area(&mut draft.text).char_limit(5000).desired_rows(4).desired_width(f32::INFINITY));
             if ui.add_enabled(state.pending.is_none() && !state.key.trim().is_empty(), interface::primary_button("Generate audio take")).clicked() {
                 match draft.prepare(take_number) {
-                    Ok(request) => {
-                        state.pending = Some(target.clone());
-                        state.pending_generation = true;
-                        state.result = None;
-                        let key = state.key.trim().to_owned();
-                        let root = self.root.clone();
-                        let tx = self.tx.clone();
-                        self.runtime.spawn(async move {
-                            let result = request.generate(key, root, session).await;
-                            let _ = tx.send(Event::ConceptAudioFinished(result));
-                        });
-                    }
+                    Ok(request) => self.start_concept_audio(target.clone(), session, request, None),
                     Err(error) => state.result = Some((target.0.clone(), target.1.clone(), error)),
                 }
             }
+            let state = &self.concept_audio;
             if state.pending.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -354,6 +436,7 @@ impl App {
     fn import_concept_audio(&mut self, target: (String, String), session: String) {
         self.concept_audio.pending = Some(target);
         self.concept_audio.pending_generation = false;
+        self.concept_audio.operation = None;
         self.concept_audio.result = None;
         let root = self.root.clone();
         let tx = self.tx.clone();
@@ -373,8 +456,11 @@ impl App {
             return;
         };
         self.concept_audio.pending_generation = false;
+        let operation_id = self.concept_audio.operation.take();
+        let mut attached = None;
         let message = match result {
-            Ok(asset) => {
+            Ok(mut asset) => {
+                asset.generation_operation_id = operation_id.clone();
                 let target = self.w.projects.iter_mut().find(|p| p.id == project_id);
                 if let Some((project, index)) = target.and_then(|p| {
                     let index = p
@@ -392,6 +478,7 @@ impl App {
                     });
                     project.assets.push(asset);
                     if self.save() {
+                        attached = Some(asset_id);
                         "Saved the new take in Concept audio.".into()
                     } else {
                         let project = self
@@ -414,6 +501,14 @@ impl App {
             }
             Err(error) => error,
         };
+        if let Some(id) = operation_id {
+            if let Ok(Some(mut operation)) = self.store.audio_operation(&id) {
+                operation.status = if attached.is_some() { "completed" } else { "needs_review" }.into();
+                operation.error = attached.is_none().then(|| message.clone());
+                operation.asset_id = attached;
+                let _ = self.store.save_audio_operation(&id, &operation);
+            }
+        }
         self.notice = message.clone();
         self.concept_audio.result = Some((project_id, concept_id, message));
     }
@@ -423,6 +518,40 @@ impl App {
 #[cfg(test)]
 mod audio_tag_tests {
     use super::*;
+
+    #[test]
+    fn native_audio_tools_report_connection_and_recover_the_exact_take() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let store = store::Store::open(&directory.path().join("workspace.sqlite")).unwrap();
+        let mut app = App::with_context(&ctx, directory.path().into(), store, Workspace::default());
+        let project = app.p().id.clone();
+        let concept = app.pm().add_concept(ConceptKind::Prop);
+        assert_eq!(app.audio_mcp_command("audio.connection", json!({})).unwrap()["configured"], false);
+        app.concept_audio.key = "fixture-never-sent".into();
+        let connection = app.audio_mcp_command("audio.connection", json!({})).unwrap();
+        assert_eq!(connection["configured"], true);
+        assert!(!connection.to_string().contains(&app.concept_audio.key));
+        let args = json!({"project_id":project,"concept_id":concept,"operation_id":"fixture-audio","mode":"effect","text":"Waves","confirm":true});
+        let operation = Operation {
+            project: project.clone(), concept: concept.clone(), fingerprint: control::fingerprint(&args).unwrap(),
+            status: "submission_unknown".into(), asset_id: None, error: None,
+        };
+        app.store.save_audio_operation("fixture-audio", &operation).unwrap();
+        assert_eq!(app.audio_mcp_command("audio.generate", args.clone()).unwrap()["status"], "submission_unknown");
+        let mut changed = args.clone(); changed["text"] = json!("Wind");
+        assert!(app.audio_mcp_command("audio.generate", changed).is_err());
+        app.concept_audio.pending = Some((project, concept.clone()));
+        app.concept_audio.operation = Some("fixture-audio".into());
+        assert_eq!(app.audio_mcp_command("audio.status", args.clone()).unwrap()["status"], "running");
+        let asset_id = id();
+        app.finish_concept_audio(Ok(Asset { id: asset_id.clone(), kind: Kind::Audio, origin: "elevenlabs".into(), ..Default::default() }));
+        let result = app.audio_mcp_command("audio.generate", args).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["asset_id"], asset_id);
+        assert_eq!(result["alias"], alias(&asset_id).unwrap());
+        assert_eq!(app.p().nodes.iter().find(|n| n.id == concept).unwrap().audio_assets.len(), 1);
+    }
 
     #[test]
     fn library_activity_includes_only_audio_generation_from_the_current_project() {

@@ -185,6 +185,7 @@ impl App {
         store: store::Store,
         w: Workspace,
     ) -> Self {
+        interface::install_system_font_fallbacks(&cc.egui_ctx);
         let app = Self::with_context(&cc.egui_ctx, root, store, w);
         #[cfg(target_os = "linux")]
         let app = Self {

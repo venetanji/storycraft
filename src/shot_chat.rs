@@ -733,24 +733,30 @@ fn render_exchange(
                             ui.add(egui::Spinner::new().size(12.));
                             format!("Running · {}", item.title).into()
                         }
-                        ToolState::Complete => {
+                        ToolState::Complete | ToolState::Failed => {
                             let (rect, _) =
                                 ui.allocate_exact_size(Vec2::splat(12.), egui::Sense::hover());
+                            let (icon, color) = if item.state == ToolState::Failed {
+                                (interface::Icon::Close, Color32::from_rgb(234, 119, 109))
+                            } else {
+                                (interface::Icon::Check, interface::MUTED)
+                            };
                             interface::paint_icon(
                                 ui.painter(),
                                 rect.center(),
-                                interface::Icon::Check,
-                                interface::MUTED,
+                                icon,
+                                color,
                                 0.8,
                             );
                             item.title.as_str().into()
                         }
-                        ToolState::Failed => format!("Failed · {}", item.title).into(),
                         ToolState::Interrupted => format!("Interrupted · {}", item.title).into(),
                     };
                     let row = ui.label(RichText::new(label.into_owned()).small().color(interface::MUTED));
-                    if item.state == ToolState::Complete {
-                        row.on_hover_text("Complete");
+                    match item.state {
+                        ToolState::Complete => { row.on_hover_text("Complete"); }
+                        ToolState::Failed => { row.on_hover_text("Failed"); }
+                        _ => {}
                     }
                 });
             }

@@ -10,6 +10,27 @@ pub(super) const BLUE: Color32 = Color32::from_rgb(108, 181, 238);
 pub(super) const ACTIVE: Color32 = Color32::from_rgb(31, 54, 74);
 pub(super) const CARD: Color32 = Color32::from_rgb(27, 31, 36);
 
+pub(super) fn install_system_font_fallbacks(ctx: &egui::Context) {
+    let paths: &[(&str, &[&str])] = if cfg!(target_os = "linux") {
+        &[
+            ("System CJK", &["/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]),
+            ("System symbols", &["/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]),
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[("System CJK", &["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"])]
+    } else {
+        &[("System CJK", &["C:/Windows/Fonts/msyh.ttc"]), ("System symbols", &["C:/Windows/Fonts/seguisym.ttf"])]
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, choices) in paths {
+        if let Some(data) = choices.iter().find_map(|path| std::fs::read(path).ok()) {
+            fonts.font_data.insert((*name).into(), egui::FontData::from_owned(data).into());
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().push((*name).into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 pub(super) fn camera_editor(ui: &mut egui::Ui, camera: &mut String) {
     ui.add(
         text_area(camera)

@@ -763,6 +763,9 @@ impl App {
         if matches!(method, "agent.send" | "agent.status") {
             return self.agent_mcp_command(method, params);
         }
+        if matches!(method, "audio.connection" | "audio.generate" | "audio.status") {
+            return self.audio_mcp_command(method, params);
+        }
         if method == "ui.navigate" {
             if params["project_id"].as_str().is_some_and(|id| id != self.p().id) {
                 return Err("Open the requested project before navigating its views.".into());
@@ -940,7 +943,7 @@ fn string(params: &Value, key: &str) -> Result<String, String> {
     }
     Ok(value.into())
 }
-fn fingerprint(params: &Value) -> Result<String, String> {
+pub(super) fn fingerprint(params: &Value) -> Result<String, String> {
     use std::process::{Command, Stdio};
     let bytes = serde_json::to_vec(params).map_err(|e| e.to_string())?;
     let mut child = Command::new("sha256sum")

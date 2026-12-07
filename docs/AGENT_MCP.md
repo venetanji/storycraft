@@ -24,6 +24,12 @@ For a crewed cog, preserve hull and rigging, put crew at the bow, amidships, and
 
 ## Keep tool traffic small
 
+For explicitly requested ElevenLabs audio, use `audio.connection` to check the
+key held by the open Storycraft app. Submit one `audio.generate` with the target
+concept and a stable operation ID. Check that ID with `audio.status`. Completed
+takes include the local asset ID and `@` alias. Use a verified Studio Library
+asset before attaching the take on a Studio canvas.
+
 Use `canvas.inspect` for up to eight nodes and their deduplicated references, with exact inline previews when needed. Review up to 64 full edits with `canvas.preview_edits`, then apply that exact proposal with `canvas.apply_edits`; the native cache updates without a full board read. Use `canvas.select_outputs` to verify and select up to eight completed takes together. See [the bulk workflow](MCP-WORKFLOW.md) for revision, selection and recovery contracts. Keep these operations inside Storycraft MCP.
 
 Use focused queries before `projects.get` or `workspace.get`. Share stable IDs, model names, prompt deltas, and status instead of entire projects or transcripts. Reuse a verified input asset or cached status when current. Poll one batch or preparation status and respect its next refresh interval.
