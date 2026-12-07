@@ -121,3 +121,27 @@ test('a transfer failure unrelated to scope keeps the saved session and never op
   await assert.rejects(downloadStudioMedia({server:'klaus_canvas',assetId,dir:root,authorize,connect}), /timed out/);
   assert.equal(attempts, 1);
 });
+
+test('Studio links without confirmation metadata download and cache the original', async t => {
+  const root = await folder(t);
+  const calls = [];
+  const record = await saveOriginal(async (name, args) => {
+    calls.push(name);
+    return {
+      id: args.assetId, kind: 'video',
+      download: {url:'https://example.test/temp', mime:'video/mp4', bytes:3, transferable:true, available:true},
+    };
+  }, assetId, root, async () => new Response('abc'));
+  assert.deepEqual(calls, ['get_asset']);
+  assert.deepEqual(record, {assetId, kind:'video', file:'output.mp4', bytes:3});
+  assert.equal(await readFile(join(root,record.file),'utf8'), 'abc');
+  assert.deepEqual(JSON.parse(await readFile(join(root,'original.json'),'utf8')), record);
+});
+
+test('a malformed confirmation receipt still blocks the transfer', async t => {
+  const root = await folder(t);
+  await assert.rejects(saveOriginal(async (name, args) => ({
+    id:assetId, kind:'video',
+    download:{url:'https://example.test/temp', mime:'video/mp4', bytes:3, downloadId:args.downloadId, receipt:'malformed'},
+  }),assetId,root,() => assert.fail('Unsafe receipt must fail before downloading')), /invalid download receipt/);
+});

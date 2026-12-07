@@ -75,8 +75,8 @@ export async function savePreview(call,assetId,dir) {
   return recordFile;
 }
 
-// The receipt survives a failed acknowledgement. Reuse its download ID for
-// the same save and confirm the file already on disk without downloading again.
+// When Studio includes a confirmation receipt, keep it until acknowledgement
+// so a retry can confirm the saved bytes without downloading them again.
 export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
   const saved = await savedOriginal(dir, assetId);
   if (saved) return saved;
@@ -93,7 +93,7 @@ export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
     if(record.id!==assetId)throw Error('Studio returned a different asset identity.');
     if(!d?.url)throw Error('Studio downloads are unavailable for this connection.');
     const receipt=d.receipt ?? record.receipt ?? record.downloadReceipt?.receipt;
-    if((d.downloadId && d.downloadId!==downloadId) || !/^[\w-]{43}$/.test(receipt ?? ''))throw Error('Studio returned an invalid download receipt.');
+    if((d.downloadId != null && d.downloadId!==downloadId) || (receipt != null && (typeof receipt!=='string' || !/^[\w-]{43}$/.test(receipt))))throw Error('Studio returned an invalid download receipt.');
     const mime=(d.mime ?? '').split(';')[0].toLowerCase(), ext=extensions.get(mime);
     if(!ext || mime.split('/')[0]!==record.kind || !Number.isSafeInteger(d.bytes) || d.bytes<1)throw Error('Studio returned unsupported media metadata.');
     if(new URL(d.url).protocol!=='https:')throw Error('Studio returned an invalid download link.');
@@ -105,7 +105,7 @@ export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
         let bytes=0;
         for await(const chunk of chunks){bytes+=chunk.length;if(bytes>d.bytes)throw Error('Downloaded file exceeds its declared size.');yield chunk;}
       },createWriteStream(temp,{flags:'wx',mode:0o600}));
-      if((await stat(temp)).size!==d.bytes)throw Error('Downloaded file size differs from the Studio receipt.');
+      if((await stat(temp)).size!==d.bytes)throw Error('Downloaded file size differs from the Studio record.');
       pending={assetId,downloadId,receipt,file,bytes:d.bytes,kind:record.kind};
       await rename(temp,join(dir,file));
       await atomicWrite(pendingPath,JSON.stringify(pending));
@@ -113,8 +113,10 @@ export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
   }
   if(pending.assetId!==assetId || pending.downloadId!==downloadId || !/^output\.[a-z0-9]+$/.test(pending.file))throw Error('The saved media receipt is invalid.');
   const bytesSaved=(await stat(join(dir,pending.file))).size;
-  if(bytesSaved!==pending.bytes)throw Error('Cached file size differs from the Studio receipt.');
-  await call('confirm_download',{assetId,downloadId,bytesSaved,receipt:pending.receipt});
+  if(bytesSaved!==pending.bytes)throw Error('Cached file size differs from the Studio record.');
+  if(pending.receipt != null) {
+    await call('confirm_download',{assetId,downloadId,bytesSaved,receipt:pending.receipt});
+  }
   const recordFile={assetId,file:pending.file,kind:pending.kind,bytes:bytesSaved};
   await atomicWrite(join(dir,'original.json'),JSON.stringify(recordFile));
   await rm(pendingPath,{force:true});
