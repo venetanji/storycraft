@@ -486,7 +486,8 @@ fn unknown_acceptance_recovers_the_same_operation_without_adding_or_scheduling_a
     assert_eq!(finished["mcp"]["call"]["operationId"], token);
     assert_eq!(app.w.projects[0].jobs.len(), 1);
     assert!(app.w.projects[0].assets.is_empty());
-    assert!(app.w.projects[0].jobs[0].reserves_target());
+    assert!(app.w.projects[0].jobs[0].ready_for_studio_import());
+    assert!(!app.w.projects[0].jobs[0].reserves_target());
     assert!(app.busy.is_empty());
 }
 
@@ -547,7 +548,8 @@ fn unrelated_output_and_bad_checksum_leave_the_existing_take_selected() {
     assert_eq!(document.shots[0].asset.as_deref(), Some(selected.as_str()));
     assert!(document.shots[0].video_asset.is_none());
     assert!(!document.jobs[1].downloaded);
-    assert!(document.jobs[1].reserves_target());
+    assert!(document.jobs[1].ready_for_studio_import());
+    assert!(!document.jobs[1].reserves_target());
     assert!(!directory
         .path()
         .join(format!("assets/{token}.png"))

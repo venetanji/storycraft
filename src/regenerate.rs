@@ -193,7 +193,7 @@ impl App {
                         "The private MCP bridge is unavailable. No Studio request can be queued."
                     });
                 } else {
-                    ui.small(if self.w.backend==Backend::BflStudio{"Once queued, your external Studio agent uploads these exact inputs. Existing video cuts keep their trim."}else{"Submits these inputs once to Easel. Existing video cuts keep their trim."});
+                    ui.small(if self.w.backend==Backend::BflStudio{"Storycraft submits these reviewed inputs through Studio and checks the resulting take."}else{"Submits these inputs once to Easel. Existing video cuts keep their trim."});
                 }
                 if ui
                     .add_enabled(

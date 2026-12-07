@@ -9,7 +9,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools}={}) 
   if (!/^[a-zA-Z0-9_-]+$/.test(server)) throw Error('Invalid Studio connection name');
   const origin='https://bfl-studio.preview.bfl.ai';
   const allowed=tools ?? (readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas']);
-  const supported=['read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','get_canvas_run','get_generation','get_asset','confirm_download'];
+  const supported=['read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','get_canvas_run','generate','recover_generation','get_generation','get_asset','confirm_download'];
   if (!allowed.length || allowed.some(name=>!supported.includes(name))) throw Error('Unsupported canvas tool scope');
   const cwd=await mkdtemp(join(tmpdir(),'storycraft-canvas-'));
   const cfg=`mcp_servers={${server}={url="${origin}/mcp",enabled_tools=${JSON.stringify(allowed)}}}`;

@@ -43,6 +43,8 @@ pub struct Group {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct BoardCard {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     pub name: String,
     pub kind: String,
     pub xy: [f32; 2],
@@ -676,9 +678,7 @@ impl App {
                     .map(|c| (b.id.clone(), c.clone()))
             });
         if let Some((board, card)) = selection {
-            egui::ScrollArea::vertical()
-                .id_salt(("studio-node", &board, &card.id))
-                .show(ui, |ui| self.studio_node_inspector(ui, &board, &card));
+            self.studio_node_inspector(ui, &board, &card);
         } else {
             ui.label("Select a canvas node to inspect its settings and outputs.");
         }

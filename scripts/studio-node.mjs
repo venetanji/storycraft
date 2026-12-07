@@ -436,7 +436,14 @@ export async function operate(call,r) {
   check(scope[r.action] && typeof r.projectId==='string' && typeof r.nodeId==='string','Expected an action, projectId and nodeId.');
   if (r.action==='status') {check(r.runId,'A durable runId is required.');return getRun(call,r);}
   const state=await read(call,r,['read','select'].includes(r.action));
-  if (r.action==='read') return state;
+  if (r.action==='read') {
+    if (r.includeAliases) {
+      const outline=await call('read_canvas',{projectId:r.projectId});
+      check(outline.projectId===r.projectId && Array.isArray(outline.nodes),'Studio returned a different or incomplete board outline.');
+      state.aliases=Object.fromEntries(outline.nodes.filter(n=>typeof n.alias==='string' && n.alias.length).map(n=>[n.id,n.alias]));
+    }
+    return state;
+  }
   const {projectId,nodeId,revision,node}=state;
   const mode=runMode(r.mode ?? (r.action==='run' ? r.approvedQuote?.mode : undefined));
   const target=mode==='all'?null:nodeId+':'+targetKind(node);

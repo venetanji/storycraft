@@ -55,7 +55,7 @@ function normalize({id, title, revision, scenes, nodes, source, bindings, covera
     const selected = c.selections?.[c.kind]?.assetId ?? c.selected ??
       Object.values(c.selections ?? {}).find(s=>s?.assetId)?.assetId;
     const old = oldCards.get(c.id);
-    return {id:c.id, name:c.name ?? c.id, kind:c.kind,
+    return {id:c.id, name:c.name ?? c.id, kind:c.kind, alias:c.alias,
       local_concept:old?.local_concept,local_shot:old?.local_shot,
       xy:[origin[0]+at[0],origin[1]+at[1]], scene:c.scene || undefined,
       inputs:c.inputs ?? [],text:c.text ?? c.prompt ?? '',

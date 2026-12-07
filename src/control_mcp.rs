@@ -5,6 +5,10 @@ use serde_json::{json, Value};
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct McpJob {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_at_submit: Option<Vec<Option<String>>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy_import_only: bool,
     pub request: api::Request,
     pub bindings: Vec<studio_mcp::MediaBinding>,
@@ -50,6 +54,21 @@ fn job_mut<'a>(workspace: &'a mut Workspace, params: &Value) -> Result<&'a mut J
         .and_then(|p| p.jobs.iter_mut().find(|j| j.submission_id == token))
         .filter(|job| job.backend == Backend::BflStudio && job.mcp.is_some())
         .ok_or_else(|| "MCP generation not found; legacy receipts are preserved separately".into())
+}
+
+pub(super) fn selection(project: &Project, shot: Option<&str>, node: Option<&str>, kind: &Kind) -> Vec<Option<String>> {
+    let mut values = Vec::new();
+    if let Some(s) = shot.and_then(|id| project.shots.iter().find(|s| s.id == id)) {
+        let selected = if *kind == Kind::Video { &s.video_asset } else { &s.anchor_asset };
+        values.push(selected.clone().or_else(|| s.asset.as_ref().and_then(|id| project.assets.iter().find(|a| a.id==*id && a.kind==*kind).map(|a| a.id.clone()))));
+    }
+    if let Some(n) = node.and_then(|id| project.nodes.iter().find(|n| n.id == id)) {
+        values.push(n.selected_variant.clone().or_else(|| n.asset.clone()));
+        if let Some(scope)=n.graph_scope.as_ref().and_then(|id|project.nodes.iter().find(|x| &x.id==id)) {
+            values.push(scope.selected_variant.clone().or_else(||scope.asset.clone()));
+        }
+    }
+    values
 }
 
 fn view(job: &Job) -> Value {
@@ -489,7 +508,7 @@ impl crate::App {
                 Ok(result)
             }
             "generation.mcp_pending" => Ok(
-                json!({"endpoint":studio_mcp::ENDPOINT,"agent_required":true,"jobs":self.w.projects.iter().filter(|p|params["project_id"].as_str().is_none_or(|id|id==p.id)).flat_map(|p|p.jobs.iter().filter(|j|j.mcp.is_some()&&j.reserves_target()).map(|j|json!({"project_id":p.id,"shot_id":j.shot,"node_id":j.node,"generation":view(j)}))).collect::<Vec<_>>()}),
+                json!({"endpoint":studio_mcp::ENDPOINT,"agent_required":true,"jobs":self.w.projects.iter().filter(|p|params["project_id"].as_str().is_none_or(|id|id==p.id)).flat_map(|p|p.jobs.iter().filter(|j|j.mcp.as_ref().is_some_and(|m| !m.desktop)&&(j.reserves_target()||j.ready_for_studio_import())).map(|j|json!({"project_id":p.id,"shot_id":j.shot,"node_id":j.node,"generation":view(j)}))).collect::<Vec<_>>()}),
             ),
             "generation.mcp_bind" => {
                 self.control_apply_mutation(method, &params, |workspace| bind(workspace, &params))
@@ -679,7 +698,8 @@ mod tests {
         receipt(&mut workspace, &params).unwrap();
         assert_eq!(workspace.projects[0].jobs[0].status, "completed");
         assert!(!workspace.projects[0].jobs[0].downloaded);
-        assert!(workspace.projects[0].jobs[0].reserves_target());
+        assert!(workspace.projects[0].jobs[0].ready_for_studio_import());
+        assert!(!workspace.projects[0].jobs[0].reserves_target());
         let before = serde_json::to_value(&workspace).unwrap();
         receipt(&mut workspace, &params).unwrap();
         assert_eq!(serde_json::to_value(&workspace).unwrap(), before);

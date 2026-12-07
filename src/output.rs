@@ -214,6 +214,29 @@ impl Project {
         if job.detached_reason.is_some() {
             return key;
         }
+        if let Some(mcp) = &job.mcp {
+            let current = crate::control_mcp::selection(self, job.shot.as_deref(), job.node.as_deref(), &job.kind);
+            let selection_changed = mcp.selected_at_submit.as_ref()
+                .map_or_else(|| current.iter().any(Option::is_some), |frozen| frozen != &current);
+            let newer = self.jobs.iter().skip_while(|j| j.submission_id != job.submission_id).skip(1)
+                .any(|j| j.shot == job.shot && j.node == job.node && j.kind == job.kind
+                    && j.detached_reason.is_none() && !matches!(j.status.as_str(), "cancelled" | "failed"));
+            if selection_changed || newer {
+                if let Some(shot) = self.shots.iter_mut().find(|s| Some(&s.id) == job.shot.as_ref()) {
+                    if !shot.output_assets.contains(&key) { shot.output_assets.push(key.clone()); }
+                }
+                if let Some(node) = job.node.as_ref() {
+                    let scope = self.nodes.iter().find(|n| &n.id == node && n.design_role == Some(DesignRole::Generator))
+                        .and_then(|n| n.graph_scope.clone()).filter(|scope| self.edges.contains(&(node.clone(),scope.clone())));
+                    for n in self.nodes.iter_mut().filter(|n| &n.id == node || Some(&n.id) == scope.as_ref()) {
+                        if job.kind == Kind::Image && !n.reference_asset_ids().contains(&key.as_str()) {
+                            n.reference_assets.push(key.clone());
+                        }
+                    }
+                }
+                return key;
+            }
+        }
         let graph_generator = job.node.as_ref().is_some_and(|id| {
             self.nodes
                 .iter()
@@ -288,6 +311,40 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_studio_import_preserves_the_selected_anchor_and_adds_an_alternate() {
+        let mut p = trimmed_project();
+        let shot = p.shots[0].id.clone();
+        p.shots[0].anchor_asset = Some("chosen-anchor".into());
+        let job = Job {
+            id: "old".into(), submission_id: "old".into(), shot: Some(shot.clone()), kind: Kind::Image,
+            mcp: Some(Box::new(crate::control_mcp::McpJob {
+                selected_at_submit: Some(vec![Some("previous-anchor".into())]),
+                ..Default::default()
+            })), ..Default::default()
+        };
+        p.jobs.push(job.clone());
+        let key = p.accept_output(&job, "/workspace/assets/late.png", None);
+        assert_eq!(p.shots[0].anchor_asset.as_deref(), Some("chosen-anchor"));
+        assert!(p.shots[0].output_assets.contains(&key));
+        assert!(p.jobs[0].downloaded);
+    }
+
+    #[test]
+    fn older_studio_take_cannot_choose_a_still_empty_slot_ahead_of_a_newer_request() {
+        let mut p = trimmed_project();
+        let job = Job {
+            id:"older".into(),submission_id:"older".into(),shot:Some(p.shots[0].id.clone()),kind:Kind::Image,
+            mcp:Some(Box::new(crate::control_mcp::McpJob {selected_at_submit:Some(vec![None]),..Default::default()})),
+            ..Default::default()
+        };
+        p.jobs.push(job.clone());
+        p.jobs.push(Job {id:"later".into(),submission_id:"later".into(),..job.clone()});
+        let key = p.accept_output(&job, "/workspace/assets/older.png", None);
+        assert!(p.shots[0].anchor_asset.is_none());
+        assert!(p.shots[0].output_assets.contains(&key));
+    }
 
     fn trimmed_project() -> Project {
         let mut project = Project::new("Selected take");
