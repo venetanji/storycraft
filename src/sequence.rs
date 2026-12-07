@@ -14,6 +14,7 @@ pub struct Clip {
     pub start: f64,
     pub duration: f64,
     pub source_start: f64,
+    pub black_gap: bool,
     pub start_frame: u64,
     pub frames: u64,
     pub video: Option<Asset>,
@@ -49,6 +50,9 @@ impl Timeline {
                     1.
                 };
                 let media = |slot: &Option<String>, kind: Kind| {
+                    if shot.black_gap {
+                        return None;
+                    }
                     assets
                         .iter()
                         .find(|a| Some(&a.id) == slot.as_ref() && a.kind == kind)
@@ -66,11 +70,16 @@ impl Timeline {
                 let frames = frames(duration);
                 let clip = Clip {
                     shot_id: shot.id.clone(),
-                    title: shot.title.clone(),
+                    title: if shot.black_gap {
+                        "Black gap".into()
+                    } else {
+                        shot.title.clone()
+                    },
                     description: shot.description.clone(),
                     start: start_frame as f64 / FPS,
                     duration,
                     source_start: edit.map_or(0., |e| e.start()),
+                    black_gap: shot.black_gap,
                     start_frame,
                     frames,
                     video,

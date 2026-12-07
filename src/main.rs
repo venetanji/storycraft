@@ -172,7 +172,7 @@ impl App {
         let selected_shot = w
             .projects
             .get(w.active)
-            .and_then(|p| p.shots.first())
+            .and_then(|p| p.shots.iter().find(|shot| !shot.black_gap))
             .map(|s| s.id.clone());
         let collection = w
             .projects
@@ -303,6 +303,12 @@ impl App {
             .collect()
     }
     fn visible_shots(&self) -> Vec<Shot> {
+        self.visible_cut()
+            .into_iter()
+            .filter(|shot| !shot.black_gap)
+            .collect()
+    }
+    fn visible_cut(&self) -> Vec<Shot> {
         let scenes = self.visible_scenes();
         self.p()
             .shots
@@ -439,7 +445,12 @@ impl App {
         self.selected_edge = None;
         self.link_from = None;
         self.selected_scene = None;
-        self.selected_shot = self.p().shots.first().map(|s| s.id.clone());
+        self.selected_shot = self
+            .p()
+            .shots
+            .iter()
+            .find(|s| !s.black_gap)
+            .map(|s| s.id.clone());
         self.collection = self
             .p()
             .scenes
@@ -1226,7 +1237,6 @@ impl App {
                 self.page = Page::Storyboard;
                 self.ui.storyboard_view = interface::StoryboardView::Generations;
                 self.ui.shot_media = interface::ShotMedia::Video;
-                self.ui.output_filter = interface::OutputFilter::Videos;
                 self.notice = "Video ready in the shot preview".into();
                 return;
             }
@@ -1627,6 +1637,7 @@ fn main() -> anyhow::Result<()> {
     w.active = w.active.min(w.projects.len() - 1);
     for p in &mut w.projects {
         p.normalize_scenes();
+        p.normalize_black_gaps();
         p.normalize_shot_outputs();
         if p.sessions.is_empty() {
             p.sessions.push("Session 1".into());
