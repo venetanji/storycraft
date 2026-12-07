@@ -67,7 +67,7 @@ export function mergeBoardEdits(board,edits,revision,links=[]) {
 }
 
 function editsFor(params,project,board) {
-  const edits=params.edits;bounded(edits,64,'canvas edits');
+  const edits=params.edits;bounded(edits,30,'canvas edits');
   check(nonempty(params.operation_id),'A stable operation_id is required.');
   check(Number.isInteger(params.base_revision)&&board.revision===params.base_revision,'Sync this canvas before editing its new revision.');
   check(Buffer.byteLength(JSON.stringify(params))<240*1024,'Canvas edit request exceeds limit.');
@@ -85,6 +85,7 @@ function editsFor(params,project,board) {
     if(l.concept_id)check(project.nodes.some(n=>n.id===l.concept_id&&n.concept_kind),'Native concept belongs to another project.');
   }
   const proposed=mergeBoardEdits(board,edits,params.base_revision+1,links);
+  check(proposed.cards.length<=100,"Canvas exceeds Studio's 100-card limit. Use another loaded canvas for additional studies.");
   check(Buffer.byteLength(JSON.stringify(proposed))<240*1024,'Updated canvas exceeds native cache limit.');
   return proposed;
 }

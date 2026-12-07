@@ -93,6 +93,20 @@ test('stale native revisions, missing proposal hash and cleared selections fail 
   await assert.rejects(f.invoke('canvas.preview_edits',{...params,base_revision:1,edits:[{type:'select',id:'v0',selection:null}]}),/confirm_removal/);
   assert.equal(f.opens,0);
 });
+test('the live Studio limit permits thirty edits and rejects thirty-one before connecting',async()=>{
+  const f=fixture({count:31}),edits=f.videos.map(v=>({type:'put_card',card:{...v,prompt:'@klaus waits.'}}));
+  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'thirty',edits:edits.slice(0,30)});
+  assert.equal(f.opens,1);
+  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'too-many',edits}),/1-30/);
+  assert.equal(f.opens,1);
+});
+test('a full Studio board fails locally without deleting existing cards or opening a client',async()=>{
+  const f=fixture({count:97}),add=i=>({type:'put_card',card:{id:'new-'+i,kind:'text',name:'Note',text:'Study',position:{x:10,y:20},inputs:[]}});
+  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'one-more',edits:[add(0)]});
+  assert.equal(f.opens,1);
+  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'full',edits:[add(0),add(1)]}),/100-card limit/);
+  assert.equal(f.opens,1);assert.equal(f.project.board_library.boards[0].cards.length,99);
+});
 test('lost edit reply preserves uncertainty and does not mutate native cache or retry',async()=>{
   const f=fixture({loseReply:true});await assert.rejects(f.invoke('canvas.apply_edits',{base_revision:1,operation_id:'frozen-edit',edits:f.edits(),proposal_hash:'exact-proposal'}),/frozen-edit.*no retry/i);
   assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);assert.equal(f.localCalls.filter(c=>c.name==='canvas.import_board').length,0);

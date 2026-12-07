@@ -36,10 +36,15 @@ It never rebinds an uncertain receipt, selects a take or retries generation.
 
 Use `canvas.preview_edits`, then `canvas.apply_edits` with the exact same
 `operation_id`, `base_revision`, edits and returned `proposal_hash`. Each accepts
-up to 64 full `put_card`/`put_scene` records or `select` edits. Use full records
+up to 30 full `put_card`/`put_scene` records or `select` edits. Use full records
 from inspection when editing an existing node, preserving its settings,
 reference order and selection. Node/scene deletion is outside this bulk path.
 Clearing an existing selection requires explicit `confirm_removal:true`.
+
+Studio currently limits an edit proposal to 30 records and a canvas to 100
+cards. Split larger authoring packs into reviewed chunks, using each applied
+revision for the next preview. Use another loaded canvas when the board is
+full; never discard existing nodes to fit a batch.
 
 The preview is free and does not save. Applying the reviewed proposal never
 generates. Once Studio acknowledges the edit, Storycraft updates its native
