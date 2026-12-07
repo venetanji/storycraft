@@ -658,6 +658,18 @@ impl App {
             && self.p().board_library.concept.is_some()
     }
 
+    pub(super) fn selected_production_graph_shot(&self) -> Option<&str> {
+        let state = &self.ui.boards;
+        let library = &self.p().board_library;
+        let active = library.episodes.get(&state.episode)?.active.as_deref()?;
+        if state.project != self.p().id || state.view_key != active {
+            return None;
+        }
+        let selected = state.selected.as_deref()?;
+        library.boards.iter().find(|board| board.id == active)?
+            .cards.iter().find(|card| card.id == selected)?.local_shot.as_deref()
+    }
+
     pub(super) fn production_card_inspector(&mut self, ui: &mut egui::Ui) {
         let state = &self.ui.boards;
         let lib = &self.p().board_library;

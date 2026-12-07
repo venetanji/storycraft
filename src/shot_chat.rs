@@ -741,7 +741,7 @@ impl App {
             ui.label("Open OpenAI’s device verification page and enter this one-time code:");
             ui.monospace(code);
             ui.hyperlink_to("Open ChatGPT sign-in", url);
-            if ui.small_button("Cancel sign-in").clicked() {
+            if interface::control_button(ui, "Cancel sign-in").clicked() {
                 self.chat.login = None;
                 self.chat.action(Action::CancelSignIn);
             }
@@ -807,7 +807,7 @@ impl App {
         if self.chat.mode == Mode::External {
             ui.label("External MCP");
             ui.small(if cfg!(windows){platform::WINDOWS_STUDIO}else if self.controller.is_some(){"Connect your external agent to the private Storycraft MCP bridge. This drawer does not send messages."}else{"Private local bridge unavailable. You can still copy this snapshot manually."});
-            if ui.small_button("Connection settings").clicked() {
+            if interface::control_button(ui, "Connection settings").clicked() {
                 self.open_agent_settings();
             }
             if let Ok(context) = pinned_context(self.p(), shot, "") {
@@ -831,7 +831,7 @@ impl App {
                 "Responses API · text only"
             });
             if (!self.chat.configuration_ready() || self.chat.mode == Mode::Responses)
-                && ui.small_button("Agent settings").clicked()
+                && interface::control_button(ui, "Agent settings").clicked()
             {
                 self.open_agent_settings();
             }
@@ -840,7 +840,7 @@ impl App {
             } else {
                 "History"
             };
-            if ui.small_button(label).clicked() {
+            if interface::control_button(ui, label).clicked() {
                 self.chat.history = !self.chat.history;
             }
             if self.chat.history

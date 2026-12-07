@@ -79,10 +79,7 @@ impl App {
             self.close_regen();
             return;
         };
-        egui::SidePanel::right("regenerate_draft")
-            .exact_width(interface::drawer_width(ctx))
-            .frame(interface::drawer_frame(ctx))
-            .show(ctx, |ui| {
+        interface::workspace_drawer(ctx, "regenerate_draft", |ui| {
                 let opened = *self.ui.drawer_opened.get_or_insert_with(|| ui.input(|i| i.time));
                 interface::drawer_reveal(ui, Some(opened), self.ui.reduce_motion);
                 if interface::drawer_title(ui, "Regenerate shot", "Close and discard unsubmitted changes") {

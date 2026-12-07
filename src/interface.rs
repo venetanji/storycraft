@@ -86,7 +86,7 @@ pub(super) fn install_style(ctx: &egui::Context) {
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.));
     style.spacing.item_spacing = Vec2::new(8., 8.);
     style.spacing.button_padding = Vec2::new(10., 6.);
-    style.spacing.interact_size = Vec2::new(32., 30.);
+    style.spacing.interact_size = Vec2::splat(CONTROL_HEIGHT);
     style.spacing.text_edit_width = 260.;
     style.spacing.combo_width = 184.;
     style.visuals = egui::Visuals::dark();
@@ -159,8 +159,12 @@ pub(super) fn paint_reference(ui: &egui::Ui, path: &str, frame: Rect) {
 
 pub(super) fn list_graph_switch(ui: &mut egui::Ui, graph: &mut bool) -> bool {
     let old = *graph;
-    ui.selectable_value(graph, false, "List");
-    ui.selectable_value(graph, true, "Graph");
+    if control_chip(ui, "List", !*graph).clicked() {
+        *graph = false;
+    }
+    if control_chip(ui, "Graph", *graph).clicked() {
+        *graph = true;
+    }
     *graph != old
 }
 
@@ -521,7 +525,7 @@ fn shot_row(
 ) -> egui::Response {
     let letter = shot_letter(index);
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width.max(32.), 31.), egui::Sense::click());
+        ui.allocate_exact_size(Vec2::new(width.max(32.), CONTROL_HEIGHT), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -639,10 +643,27 @@ pub(super) fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: 
     action_row(ui, Vec2::splat(32.), icon, label, None, selected, false)
 }
 
+pub(super) const CONTROL_HEIGHT: f32 = 32.;
+
+pub(super) fn control_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(egui::Button::new(label).min_size(Vec2::new(0., CONTROL_HEIGHT)))
+}
+
+pub(super) fn control_chip(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    ui.add(
+        egui::Button::new(label)
+            .min_size(Vec2::new(0., CONTROL_HEIGHT))
+            .selected(selected),
+    )
+}
+
 pub(super) const INPUT_INSET: egui::Margin = egui::Margin::symmetric(12, 9);
 
 pub(super) fn line_edit(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
-    egui::TextEdit::singleline(text).margin(INPUT_INSET)
+    egui::TextEdit::singleline(text)
+        .margin(INPUT_INSET)
+        .min_size(Vec2::new(0., 34.))
+        .vertical_align(egui::Align::Center)
 }
 
 pub(super) fn text_area(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
@@ -681,6 +702,56 @@ pub(super) fn drawer_frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::new()
         .fill(PANEL)
         .inner_margin(egui::Margin::symmetric(inset, 18))
+}
+
+/// Compact drawers float above the viewer, rather than consuming the central layout.
+fn overlay_panel(
+    ctx: &egui::Context,
+    id: &'static str,
+    width: f32,
+    right: bool,
+    frame: egui::Frame,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let available = ctx.available_rect();
+    if !available.is_positive() {
+        return;
+    }
+    let width = width.min(available.width());
+    let x = if right { available.right() - width } else { available.left() };
+    let bounds = Rect::from_min_size(Pos2::new(x, available.top()), Vec2::new(width, available.height()));
+    let margins = frame.total_margin().sum();
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(bounds.min)
+        .default_size(bounds.size())
+        .constrain(false)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(bounds);
+            frame.show(ui, |ui| {
+                let inner = (bounds.size() - margins).max(Vec2::ZERO);
+                ui.set_width(inner.x);
+                ui.set_height(inner.y);
+                contents(ui);
+            });
+        });
+}
+
+pub(super) fn workspace_drawer(
+    ctx: &egui::Context,
+    id: &'static str,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let frame = drawer_frame(ctx);
+    if ctx.screen_rect().width() < 900. {
+        let width = (ctx.available_rect().width() * 0.64).clamp(340., 420.);
+        overlay_panel(ctx, id, width, true, frame, contents);
+    } else {
+        egui::SidePanel::right(id)
+            .exact_width(drawer_width(ctx))
+            .frame(frame)
+            .show(ctx, contents);
+    }
 }
 
 /// Reserve space immediately; reveal the drawer's contents without scaling the viewer
@@ -911,22 +982,91 @@ impl App {
     fn delete_shot_menu(&mut self, ui: &mut egui::Ui, shot: &Shot) -> bool {
         let mut deleted = false;
         ui.push_id(("delete_shot", &shot.id), |ui| {
-            ui.menu_button("Delete shot…", |ui| {
-                ui.set_max_width(280.);
-                ui.strong(format!("Delete “{}” from {}?", shot.title, self.p().scene_title(&shot.scene)));
-                ui.label("The shot leaves the cut. Its media stays in the Library.");
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        ui.close_menu();
-                    }
-                    if ui.button("Delete shot").clicked() {
-                        deleted = self.delete_scene_shot(&shot.scene, &shot.id);
-                        ui.close_menu();
-                    }
-                });
-            });
+            let response = icon_button(ui, Icon::More, "Shot actions", false);
+            let popup = response.id.with("shot_actions");
+            if response.clicked() {
+                ui.memory_mut(|memory| memory.toggle_popup(popup));
+            }
+            egui::popup::popup_below_widget(
+                ui,
+                popup,
+                &response,
+                egui::PopupCloseBehavior::CloseOnClickOutside,
+                |ui| {
+                    ui.set_max_width(280.);
+                    ui.collapsing("Delete shot…", |ui| {
+                        ui.strong(format!("Delete “{}” from {}?", shot.title, self.p().scene_title(&shot.scene)));
+                        ui.label("The shot leaves the cut. Its media stays in the Library.");
+                        ui.horizontal(|ui| {
+                            if control_button(ui, "Cancel").clicked() {
+                                ui.memory_mut(|memory| memory.close_popup());
+                            }
+                            if control_button(ui, "Delete shot").clicked() {
+                                deleted = self.delete_scene_shot(&shot.scene, &shot.id);
+                                ui.memory_mut(|memory| memory.close_popup());
+                            }
+                        });
+                    });
+                },
+            );
         });
         deleted
+    }
+
+    fn agent_shot_target(&self) -> Option<&str> {
+        if self.page != Page::Storyboard {
+            return None;
+        }
+        let target = if self.ui.storyboard_view == StoryboardView::ProductionCanvas {
+            self.selected_production_graph_shot()
+        } else {
+            self.selected_shot.as_deref()
+        }?;
+        self.p()
+            .shots
+            .iter()
+            .any(|shot| {
+                shot.id == target
+                    && !shot.black_gap
+                    && (self.ui.storyboard_view == StoryboardView::ProductionCanvas
+                        || (self.selected_scene.as_ref().is_none_or(|scene| scene == &shot.scene)
+                            && self.p().scenes.iter().any(|scene| {
+                                scene.id == shot.scene
+                                    && (self.collection.is_empty() || scene.collection == self.collection)
+                            })))
+            })
+            .then_some(target)
+    }
+
+    fn agent_header_action(&mut self, ui: &mut egui::Ui, width: f32) {
+        let Some(shot) = self.agent_shot_target().map(str::to_owned) else {
+            return;
+        };
+        let open = matches!(&self.ui.story.panel,
+            Some(crate::storyworld::Panel::Brief(project, id)) if project == &self.p().id && id == &shot);
+        let label = if open { "Close agent" } else { "Open agent" };
+        let text = (width >= 590.).then_some(label);
+        if action_row(
+            ui,
+            Vec2::new(if text.is_some() { 112. } else { 32. }, CONTROL_HEIGHT),
+            Icon::Agent,
+            label,
+            text,
+            open,
+            true,
+        )
+        .clicked()
+        {
+            if open {
+                self.ui.story.panel = None;
+                self.show_inspector = Some(false);
+            } else {
+                self.close_regen();
+                self.ui.story.panel = Some(crate::storyworld::Panel::Brief(self.p().id.clone(), shot));
+                self.ui.drawer_opened = Some(ui.input(|i| i.time));
+                self.show_inspector = Some(true);
+            }
+        }
     }
 
     fn outline_open(&self, width: f32) -> bool {
@@ -1005,6 +1145,9 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if page == Page::Storyboard {
+                            self.agent_header_action(ui, width);
+                        }
                         if page != Page::Settings && self.has_inspector() {
                             let inspector = self.inspector_visible(width);
                             if icon_button(
@@ -1122,12 +1265,10 @@ impl App {
             && !(width < 900. && self.show_inspector == Some(true))
             && (self.is_graph_workspace() || matches!(self.page, Page::Storyboard | Page::Generate))
         {
-            egui::SidePanel::left("context_outline")
-                .default_width(if width >= 1440. { 276. } else { 230. })
-                .resizable(true)
-                .width_range(190. ..=320.)
-                .frame(panel_frame())
-                .show(ctx, |ui| {
+            let floating = width < 900.
+                && self.page == Page::Storyboard
+                && self.ui.storyboard_view == StoryboardView::Generations;
+            let content = |ui: &mut egui::Ui| {
                     if self.ui.settings_open {
                         ui.disable();
                     }
@@ -1243,6 +1384,9 @@ impl App {
                                                     self.ui.storyboard_view =
                                                         StoryboardView::Generations;
                                                     self.show_inspector = Some(false);
+                                                    if width < 900. {
+                                                        self.show_outline = Some(false);
+                                                    }
                                                 }
                                             }
                                         });
@@ -1283,7 +1427,17 @@ impl App {
                         }
                         _ => {}
                     }
-                });
+            };
+            if floating {
+                overlay_panel(ctx, "compact_shot_outline", 240., false, panel_frame(), content);
+            } else {
+                egui::SidePanel::left("context_outline")
+                    .default_width(if width >= 1440. { 276. } else { 230. })
+                    .resizable(true)
+                    .width_range(190. ..=320.)
+                    .frame(panel_frame())
+                    .show(ctx, content);
+            }
         }
     }
 
@@ -2939,32 +3093,6 @@ impl App {
                 .iter()
                 .find(|s| Some(&s.id) == self.selected_shot.as_ref())
                 .unwrap_or(&shots[0]);
-            let agent_open = matches!(&self.ui.story.panel,
-                Some(crate::storyworld::Panel::Brief(_, id)) if id == &shot.id);
-            if action_row(
-                ui,
-                Vec2::new(85., 32.),
-                Icon::Agent,
-                "Discuss this pinned shot",
-                Some("Agent"),
-                agent_open,
-                true,
-            )
-            .clicked()
-            {
-                if agent_open {
-                    self.ui.story.panel = None;
-                    self.show_inspector = Some(false);
-                } else {
-                    self.close_regen();
-                    self.ui.story.panel = Some(crate::storyworld::Panel::Brief(
-                        self.p().id.clone(),
-                        shot.id.clone(),
-                    ));
-                    self.ui.drawer_opened = Some(ui.input(|i| i.time));
-                    self.show_inspector = Some(true);
-                }
-            }
             if action_row(
                 ui,
                 Vec2::new(146., 32.),
@@ -3470,6 +3598,70 @@ mod production_tests {
         let store = store::Store::open(&directory.path().join("workspace.sqlite")).unwrap();
         let app = App::with_context(&ctx, directory.path().into(), store, Workspace::default());
         (directory, ctx, app)
+    }
+
+    #[test]
+    fn compact_drawers_leave_the_viewer_layout_intact() {
+        for width in [520., 746., 900., 1440.] {
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 650.))),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let _ = ctx.run(input(), |ctx| {
+                    egui::TopBottomPanel::top("drawer_test_header").exact_height(44.)
+                        .show(ctx, |ui| { ui.label("Production"); });
+                    let before = ctx.available_rect();
+                    workspace_drawer(ctx, "drawer_test_agent", |ui| {
+                        assert!(control_chip(ui, "@Margaret", false).rect.height() >= CONTROL_HEIGHT);
+                        assert!(control_button(ui, "History").rect.height() >= CONTROL_HEIGHT);
+                    });
+                    let after = ctx.available_rect();
+                    if width < 900. {
+                        assert_eq!(before, after, "compact drawer must not resize the viewer");
+                    } else {
+                        assert!(after.width() < before.width(), "desktop drawer should dock");
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn production_agent_only_targets_a_visible_shot_or_exact_graph_link() {
+        let (_dir, ctx, mut app) = fixture();
+        app.page = Page::Storyboard;
+        app.add_shot();
+        let shot = app.selected_shot.clone().unwrap();
+        assert_eq!(app.agent_shot_target(), Some(shot.as_str()));
+        app.selected_scene = Some("different scene".into());
+        assert_eq!(app.agent_shot_target(), None);
+        app.selected_scene = None;
+        let board_id = id();
+        let board = serde_json::from_value(serde_json::json!({
+            "id":board_id,"title":"Episode board","groups":[],
+            "cards":[
+                {"id":"linked","name":"Ship at anchor","kind":"video","xy":[0,0],"local_shot":shot},
+                {"id":"unlinked","name":"Unlinked image","kind":"image","xy":[0,300]}
+            ]
+        })).unwrap();
+        app.pm().board_library.install(board).unwrap();
+        app.pm().board_library.select(Some("Pilot"), Some(board_id));
+        app.control_command("ui.navigate", serde_json::json!({
+            "page":"production_canvas","episode":"Pilot","shot_id":shot
+        })).unwrap();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.storyboard(ui));
+        });
+        assert_eq!(app.agent_shot_target(), Some(shot.as_str()));
+        app.control_command("ui.navigate", serde_json::json!({
+            "page":"production_canvas","episode":"Pilot","node_id":"unlinked"
+        })).unwrap();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.storyboard(ui));
+        });
+        assert_eq!(app.agent_shot_target(), None);
     }
 
     #[test]

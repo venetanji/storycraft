@@ -1,6 +1,6 @@
 # Discuss a shot
 
-Open a shot in **Production**, then choose **Agent**. The right-hand drawer stays pinned to that shot, even if the production outline or playhead moves. It shares the drawer slot with Regenerate.
+Select a shot in **Production → List**, then choose **Open agent** in the top-right toolbar. In **Production → Graph**, this action is available when the selected node is linked to a local shot. The right-hand drawer stays pinned to that shot, even if the production outline or playhead moves. It shares the drawer slot with Regenerate.
 
 ## Embedded Codex
 

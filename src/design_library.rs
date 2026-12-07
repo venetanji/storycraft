@@ -69,11 +69,15 @@ impl App {
                         n.concept_kind.is_some() && self.p().concept_category_id(n) == category.id
                     })
                     .count();
-                ui.selectable_value(
-                    &mut self.design.category,
-                    category.id.clone(),
-                    format!("{}  {count}", category.name),
-                );
+                if interface::control_chip(
+                    ui,
+                    &format!("{}  {count}", category.name),
+                    self.design.category == category.id,
+                )
+                .clicked()
+                {
+                    self.design.category = category.id.clone();
+                }
             }
         });
         ui.add_space(8.);
