@@ -610,6 +610,66 @@ fn render_reply(ui: &mut egui::Ui, cache: &mut egui_commonmark::CommonMarkCache,
         });
 }
 
+fn message_bubble(
+    ui: &mut egui::Ui,
+    sender: &str,
+    from_user: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let available = ui.available_width();
+    let width = available * if from_user { 0.82 } else { 0.92 };
+    let (fill, label_color) = if from_user {
+        (interface::ACTIVE, interface::BLUE)
+    } else {
+        (interface::FIELD, interface::MUTED)
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.;
+        if from_user {
+            ui.add_space(available - width);
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 0.),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1_f32, interface::BORDER))
+                    .corner_radius(10.)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new(sender).small().strong().color(label_color));
+                        contents(ui);
+                    });
+            },
+        );
+    });
+}
+
+fn render_exchange(
+    ui: &mut egui::Ui,
+    cache: &mut egui_commonmark::CommonMarkCache,
+    question: &str,
+    answer: &str,
+    responses: bool,
+    status: Option<&str>,
+) {
+    message_bubble(ui, "You", true, |ui| {
+        ui.add(egui::Label::new(question).wrap());
+    });
+    if !answer.is_empty() {
+        let sender = if responses { "Responses API" } else { "Codex" };
+        message_bubble(ui, sender, false, |ui| {
+            render_reply(ui, cache, answer);
+            if let Some(status) = status {
+                ui.small(status);
+            }
+        });
+    }
+}
+
 fn pinned_context(p: &Project, shot_id: &str, question: &str) -> Result<Value, String> {
     if question.len() > MAX_PROMPT {
         return Err("Shorten your message before sending.".into());
@@ -992,36 +1052,30 @@ impl App {
                     );
                 }
                 for row in &conversation.pairs {
-                    ui.strong("You");
-                    ui.label(&row.question);
-                    ui.strong(if row.route.is_some() {
-                        "Responses API"
-                    } else {
-                        "Codex"
-                    });
-                    render_reply(ui, &mut self.chat.markdown, &row.answer);
-                    match row.state {
-                        PairState::Stopped => {
-                            ui.small("Stopped");
-                        }
-                        PairState::Incomplete => {
-                            ui.small("Incomplete");
-                        }
-                        PairState::Complete => {}
-                    }
-                    ui.separator();
+                    let status = match row.state {
+                        PairState::Stopped => Some("Stopped"),
+                        PairState::Incomplete => Some("Incomplete"),
+                        PairState::Complete => None,
+                    };
+                    render_exchange(
+                        ui,
+                        &mut self.chat.markdown,
+                        &row.question,
+                        &row.answer,
+                        row.route.is_some(),
+                        status,
+                    );
+                    ui.add_space(4.);
                 }
                 if let Some(a) = active {
-                    ui.strong("You");
-                    ui.label(&a.question);
-                    if !a.answer.is_empty() {
-                        ui.strong(if a.route.is_some() {
-                            "Responses API"
-                        } else {
-                            "Codex"
-                        });
-                        render_reply(ui, &mut self.chat.markdown, &a.answer);
-                    }
+                    render_exchange(
+                        ui,
+                        &mut self.chat.markdown,
+                        &a.question,
+                        &a.answer,
+                        a.route.is_some(),
+                        None,
+                    );
                 }
             });
     }
@@ -1679,7 +1733,11 @@ mod tests {
         let profile = settings(&server);
         let receipt = server.try_clone().unwrap();
         let (release, hold) = mpsc::channel();
-        let question = "Review the scene pacing.\n".repeat(35);
+        let question = if reject {
+            "Review the scene pacing.\n".repeat(35)
+        } else {
+            "Review the scene pacing.".into()
+        };
         let expected = question.clone();
         let worker = std::thread::spawn(move || {
             let (mut socket, _) = server.accept().unwrap();
@@ -1805,6 +1863,11 @@ mod tests {
             let _ = frame(&mut app, vec![]);
             let layout = frame(&mut app, vec![]);
             assert!(text_rect(&layout, "Opening beat.").is_some());
+            assert!(
+                text_rect(&layout, "You").unwrap().left()
+                    > text_rect(&layout, "Responses API").unwrap().left(),
+                "the user's message and the streaming reply should sit on opposite sides"
+            );
             release.send(()).unwrap();
         }
         pump(&mut app, |c| c.active.is_none());
@@ -1832,6 +1895,11 @@ mod tests {
             assert_eq!(saved.pairs.len(), 1);
             assert_eq!(saved.pairs[0].answer, "Opening beat. Let the pause play.");
             assert!(text_rect(&layout, &saved.pairs[0].answer).is_some());
+            assert!(
+                text_rect(&layout, "You").unwrap().left()
+                    > text_rect(&layout, "Responses API").unwrap().left(),
+                "the saved exchange should retain the sender alignment"
+            );
         }
     }
 }
