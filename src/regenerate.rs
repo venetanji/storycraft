@@ -80,19 +80,13 @@ impl App {
         let narrow = ctx.screen_rect().width() < 900.;
         egui::SidePanel::right("regenerate_draft")
             .exact_width(if narrow { width } else { width.min(400.) })
+            .frame(interface::drawer_frame())
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Regenerate shot");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button("Close")
-                            .on_hover_text("Discard unsubmitted changes")
-                            .clicked()
-                        {
-                            self.close_regen();
-                        }
-                    });
-                });
+                let opened = *self.ui.drawer_opened.get_or_insert_with(|| ui.input(|i| i.time));
+                interface::drawer_reveal(ui, Some(opened), self.ui.reduce_motion);
+                if interface::drawer_title(ui, "Regenerate shot", "Close and discard unsubmitted changes") {
+                    self.close_regen();
+                }
                 if self.ui.regen.is_none() {
                     return;
                 }

@@ -144,16 +144,17 @@ impl App {
             } else {
                 width.min(400.)
             })
+            .frame(interface::drawer_frame())
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading(match &panel {
+                interface::drawer_reveal(ui, self.ui.drawer_opened, self.ui.reduce_motion);
+                close = interface::drawer_title(
+                    ui,
+                    match &panel {
                         Panel::Brief(..) => "Agent",
                         Panel::Scene(..) => "Scene drafts",
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui.button("Close").clicked();
-                    });
-                });
+                    },
+                    "Close drawer",
+                );
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| match &mut panel {
                     Panel::Brief(project, shot) => self.shot_chat(ui, project, shot),

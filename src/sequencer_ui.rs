@@ -685,6 +685,7 @@ impl App {
                                 bounds,
                                 preview::PlaybackControl {
                                     segment: &clip.shot_id,
+                                    source_start: clip.source_start,
                                     position: clip.source_start + offset,
                                     playing: self.play,
                                     seek,
@@ -693,19 +694,27 @@ impl App {
                             );
                             let state = controlled.snapshot;
                             actions = controlled.actions;
-                            if state.error.is_some() {
-                                self.play = false;
-                            } else if self.play
-                                && !state.loading
-                                && !state.seeking
-                                && !seek
-                                && actions.seek.is_none()
-                            {
-                                if let Some(index) =
-                                    cut.clips.iter().position(|c| c.shot_id == clip.shot_id)
+                            if self.play && !seek && actions.seek.is_none() {
+                                let next = if state.error.is_some() {
+                                    // A broken take is a picture gap, not a stop
+                                    // command. Keep the cut clock and later takes usable.
+                                    (self.playhead + dt.min(0.25)).min(clip.end())
+                                } else if !state.loading && !state.seeking && state.frame.is_some()
                                 {
-                                    self.playhead =
-                                        cut.video_position(index, state.position, state.eof);
+                                    let index = cut
+                                        .clips
+                                        .iter()
+                                        .position(|c| c.shot_id == clip.shot_id)
+                                        .unwrap();
+                                    cut.video_position(index, state.position, state.eof)
+                                } else {
+                                    self.playhead
+                                };
+                                self.playhead = self.playhead.max(next);
+                                if self.playhead >= clip.end() {
+                                    // Don't let the outgoing clip play past its trim
+                                    // while waiting for the next UI/frame update.
+                                    self.preview.pause();
                                 }
                             }
                         } else {
@@ -728,12 +737,27 @@ impl App {
                             };
                             actions = self.preview.show_transport_overlay(ui, rect, transport);
                             if self.play {
-                                self.playhead = (self.playhead + dt.min(0.25))
-                                    .min(clip.start + clip.timeline_duration());
+                                self.playhead = (self.playhead + dt.min(0.25)).min(clip.end());
                             }
                         }
                         ui.weak(&clip.title);
                     });
+                    self.preview.prepare_timeline(
+                        ui.ctx(),
+                        cut.clips
+                            .iter()
+                            .skip_while(|future| future.shot_id != clip.shot_id)
+                            .skip(1)
+                            .filter(|future| future.frames > 0)
+                            .filter_map(|future| {
+                                let asset = future.video.as_ref()?;
+                                Some(preview::TimelineSource {
+                                    segment: future.shot_id.clone(),
+                                    path: asset.path.clone().into(),
+                                    source_start: future.source_start,
+                                })
+                            }),
+                    );
                     if let Some(position) = actions.seek {
                         self.seek_sequence((frame(position) as f64 / FPS).clamp(0., cut.duration));
                     }
@@ -898,8 +922,7 @@ impl App {
             apply = ui.button("Apply trim").clicked();
             split = ui
                 .add_enabled(
-                    self.playhead > clip.start
-                        && self.playhead < clip.start + clip.timeline_duration(),
+                    self.playhead > clip.start && self.playhead < clip.end(),
                     egui::Button::new("Split at playhead"),
                 )
                 .clicked();
@@ -1207,6 +1230,90 @@ mod tests {
         app.sequence_scope = app.editor_scope();
         app.sequence_editor.clip = Some("first".into());
         (directory, app)
+    }
+
+    #[test]
+    fn live_cut_keeps_playing_across_short_videos_a_missing_take_and_a_gap() {
+        let (directory, mut app) = app_fixture();
+        let make_video = |name: &str, color: &str| {
+            let path = directory.path().join(name);
+            assert!(std::process::Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+                .arg(format!("color={color}:size=160x96:rate=24"))
+                .args(["-t", "1.5", "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+            path
+        };
+        let assets: Vec<_> = [
+            (make_video("one.mp4", "red"), "first-video"),
+            (make_video("two.mp4", "blue"), "second-video"),
+            (directory.path().join("missing.mp4"), "missing-video"),
+            (make_video("three.mp4", "green"), "last-video"),
+        ]
+        .into_iter()
+        .map(|(path, id)| Asset {
+            id: id.into(),
+            kind: Kind::Video,
+            path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .collect();
+        let shots: Vec<_> = [
+            ("first", 0.75, Some("first-video")),
+            ("short", 0.125, Some("second-video")),
+            ("offline", 0.25, Some("missing-video")),
+            ("gap", 0.125, None),
+            ("last", 0.25, Some("last-video")),
+        ]
+        .into_iter()
+        .map(|(id, duration, video)| Shot {
+            id: id.into(),
+            title: id.into(),
+            duration,
+            video_asset: video.map(str::to_string),
+            ..Default::default()
+        })
+        .collect();
+        let cut = sequence::Timeline::new(&shots, &assets);
+        let ctx = egui::Context::default();
+        let mut previous = std::time::Instant::now();
+        let started = previous;
+        let mut visited = std::collections::BTreeSet::new();
+        let mut displayed_videos = std::collections::BTreeSet::new();
+        app.play = true;
+        while app.play {
+            let (clip, _) = cut.at(app.playhead).unwrap();
+            visited.insert(clip.shot_id.clone());
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(previous).as_secs_f64();
+            previous = now;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.sequence_viewer(ui, dt, &cut));
+            });
+            if clip
+                .video
+                .as_ref()
+                .is_some_and(|asset| app.preview.position_for(&asset.path).is_some())
+            {
+                displayed_videos.insert(clip.shot_id.clone());
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(6),
+                "stalled on {} at {:.3}s",
+                clip.shot_id,
+                app.playhead,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        assert_eq!(app.playhead, cut.duration);
+        assert_eq!(visited.len(), shots.len());
+        assert_eq!(
+            displayed_videos,
+            ["first", "last", "short"].map(str::to_string).into()
+        );
     }
 
     fn clip_tools_frame(

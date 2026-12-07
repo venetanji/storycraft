@@ -24,6 +24,16 @@ impl Store {
         self.0.execute("INSERT INTO workspace(id,document) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET document=excluded.document",params![serde_json::to_string(w)?])?;
         Ok(())
     }
+    pub fn reduced_motion(&self) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM editor_settings WHERE key='reduce_motion' AND document='true')",
+            [], |r| r.get(0),
+        ).map_err(Into::into)
+    }
+    pub fn set_reduced_motion(&self, reduced: bool) -> Result<()> {
+        self.0.execute("INSERT INTO editor_settings VALUES('reduce_motion',?1) ON CONFLICT(key) DO UPDATE SET document=excluded.document", [if reduced { "true" } else { "false" }])?;
+        Ok(())
+    }
     pub fn chat_mode(&self) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
         Ok(self

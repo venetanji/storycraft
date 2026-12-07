@@ -24,6 +24,12 @@ impl Clip {
     pub fn timeline_duration(&self) -> f64 {
         self.frames as f64 / FPS
     }
+
+    pub fn end(&self) -> f64 {
+        // Use the exact same frame index as the next clip's start. Adding
+        // two floating-point times can straddle that boundary by one ulp.
+        (self.start_frame + self.frames) as f64 / FPS
+    }
 }
 
 pub struct Timeline {
@@ -89,7 +95,7 @@ impl Timeline {
         };
         self.clips
             .iter()
-            .find(|clip| time < clip.start + clip.timeline_duration())
+            .find(|clip| time < clip.end())
             .or_else(|| self.clips.last())
             .map(|clip| (clip, (time - clip.start).clamp(0., clip.duration)))
     }
@@ -101,12 +107,11 @@ impl Timeline {
         } else {
             0.
         };
-        clip.start
-            + if eof || position >= clip.duration {
-                clip.timeline_duration()
-            } else {
-                position.min(clip.timeline_duration())
-            }
+        if eof || position >= clip.duration.min(clip.timeline_duration()) {
+            clip.end()
+        } else {
+            (clip.start + position).min(clip.end())
+        }
     }
 }
 
@@ -213,6 +218,32 @@ mod tests {
         let (last, offset) = cut.at(9.).unwrap();
         assert_eq!(last.shot_id, "last");
         assert_eq!(offset, 4.);
+    }
+
+    #[test]
+    fn each_fractional_cut_uses_the_next_clips_exact_start_frame() {
+        // Use non-binary fractions for both clip starts and durations. The
+        // old start + duration arithmetic could leave at(end) on the old shot.
+        let shots: Vec<_> = [1, 5, 8, 2, 7, 11, 1, 2, 3, 4, 9, 5]
+            .into_iter()
+            .enumerate()
+            .map(|(i, frames)| Shot {
+                id: i.to_string(),
+                duration: frames as f32 / FPS as f32,
+                ..Default::default()
+            })
+            .collect();
+        let cut = Timeline::new(&shots, &[]);
+        for i in 0..cut.clips.len() - 1 {
+            let next = &cut.clips[i + 1];
+            for eof in [true, false] {
+                let time = cut.video_position(i, cut.clips[i].timeline_duration(), eof);
+                assert_eq!(time, next.start);
+                let (clip, local) = cut.at(time).unwrap();
+                assert_eq!(clip.shot_id, next.shot_id);
+                assert_eq!(local, 0.);
+            }
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod platform;
 use platform::PrivateOptions;
+mod agent_responses;
 mod api;
 mod app_runtime;
 mod bfl;
@@ -182,13 +183,17 @@ impl App {
         let model = w.backend.default_model(&Kind::Image).into();
         let control_generations = control_generation::GenerationState::load(&root);
         let control_boundaries = control_boundary::BoundaryState::load(&root);
+        let reduce_motion = store.reduced_motion().unwrap_or(false);
         let mut app = Self {
             store,
             w,
             chat,
             root,
             page: Page::Storyboard,
-            ui: Default::default(),
+            ui: interface::UiState {
+                reduce_motion,
+                ..Default::default()
+            },
             design: Default::default(),
             preview: Default::default(),
             selected: None,
@@ -356,6 +361,7 @@ impl App {
         self.close_regen();
         self.ui.composer = Some(regenerate::ComposerSnapshot::capture(self));
         self.ui.story.panel = None;
+        self.ui.drawer_opened = None;
         let shot = self.p().shots[index].clone();
         let anchor = self
             .p()
@@ -1360,27 +1366,92 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.label("Project name");
-        ui.add(egui::TextEdit::singleline(&mut self.pm().name).desired_width(f32::INFINITY));
-        ui.label("Production notes");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.pm().notes)
-                .desired_rows(5)
-                .desired_width(f32::INFINITY),
+        use interface::settings_section;
+        settings_section(
+            ui,
+            "Project",
+            "Name, notes and project files.",
+            false,
+            |ui| {
+                ui.label("Project name");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.pm().name)
+                        .margin(egui::Margin::symmetric(9, 7))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label("Production notes");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.pm().notes)
+                        .margin(egui::Margin::symmetric(9, 7))
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_enabled_ui(self.file_task.is_none(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Import project JSON").clicked() {
+                            self.import_project();
+                        }
+                        if ui.button("Export project JSON").clicked() {
+                            self.export_project();
+                        }
+                    });
+                });
+            },
         );
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Import project JSON").clicked() {
-                self.import_project();
-            }
-            if ui.button("Export project JSON").clicked() {
-                self.export_project();
-            }
-        });
-        ui.separator();
+        let jump = std::mem::take(&mut self.ui.jump_to_agent);
+        settings_section(
+            ui,
+            "Agent",
+            "Choose how to discuss shots and their references.",
+            jump,
+            |ui| self.agent_settings(ui),
+        );
+        settings_section(
+            ui,
+            "Generation",
+            "Image and video provider. Separate from shot chat.",
+            false,
+            |ui| self.generation_settings(ui),
+        );
+        settings_section(
+            ui,
+            "Desktop",
+            "Display preferences and workspace location.",
+            false,
+            |ui| {
+                if ui
+                    .checkbox(&mut self.ui.reduce_motion, "Reduce motion")
+                    .changed()
+                {
+                    if self
+                        .store
+                        .set_reduced_motion(self.ui.reduce_motion)
+                        .is_err()
+                    {
+                        self.notice = "Could not save the motion preference.".into();
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Local workspace");
+                    if ui.button("Copy folder path").clicked() {
+                        ui.ctx().copy_text(self.root.display().to_string());
+                        self.notice = "Workspace folder path copied.".into();
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(self.root.display().to_string())
+                            .small()
+                            .weak(),
+                    )
+                    .wrap(),
+                );
+            },
+        );
+    }
+
+    fn generation_settings(&mut self, ui: &mut egui::Ui) {
         let previous = self.w.backend;
-        self.agent_settings(ui);
-        ui.separator();
         ui.label("Generation backend");
         if cfg!(windows) {
             ui.label(platform::WINDOWS_STUDIO);
@@ -1427,12 +1498,17 @@ impl App {
             self.discover_models();
         }
         ui.label("Audio default: Suno. Audio generation is not connected yet.");
-        ui.label(format!("Local data: {}", self.root.display()));
-        ui.small("Each job keeps its backend, submission ID and source shot. Unknown submissions can be recovered without resending.");
+        ui.collapsing("About generation jobs", |ui| {
+            ui.small("Each job keeps its backend, submission ID and source shot. Unknown submissions can be recovered without resending.");
+        });
     }
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let animation_time = if self.ui.reduce_motion { 0. } else { 0.15 };
+        if ctx.style().animation_time != animation_time {
+            ctx.style_mut(|style| style.animation_time = animation_time);
+        }
         self.chat.update(&self.store);
         if self.ui.regen.is_some() && !self.regen_matches() {
             self.close_regen();
@@ -1459,18 +1535,14 @@ impl eframe::App for App {
         if self.ui.regen.is_some() && !self.regen_matches() {
             self.close_regen();
         }
-        if !self.ui.settings_open
-            && (matches!(self.page, Page::Generate | Page::Storyboard)
-                || (self.page == Page::Canvas
-                    && self.design.view != design_library::DesignView::Library))
-        {
+        if !self.ui.settings_open && self.has_inspector() {
             self.inspector(ctx);
         }
         if !self.ui.settings_open {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(16, 16, 16))
+                        .fill(interface::BACKGROUND)
                         .inner_margin(egui::Margin::same(20)),
                 )
                 .show(ctx, |ui| {
@@ -1479,7 +1551,7 @@ impl eframe::App for App {
                     }
                     if ctx.screen_rect().width() < 900.
                         && self.show_inspector == Some(true)
-                        && matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard)
+                        && self.has_inspector()
                     {
                         return;
                     }

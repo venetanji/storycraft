@@ -1,14 +1,14 @@
 use super::*;
 
-const BACKGROUND: Color32 = Color32::from_rgb(16, 16, 16);
-const PANEL: Color32 = Color32::from_rgb(25, 25, 25);
-const FIELD: Color32 = Color32::from_rgb(18, 18, 18);
-const BORDER: Color32 = Color32::from_rgb(43, 43, 43);
-const TEXT: Color32 = Color32::from_rgb(238, 238, 238);
-const MUTED: Color32 = Color32::from_rgb(160, 160, 160);
-const BLUE: Color32 = Color32::from_rgb(29, 139, 218);
-const ACTIVE: Color32 = Color32::from_rgb(20, 46, 62);
-const CARD: Color32 = Color32::from_rgb(30, 30, 30);
+pub(super) const BACKGROUND: Color32 = Color32::from_rgb(18, 20, 23);
+const PANEL: Color32 = Color32::from_rgb(24, 27, 31);
+const FIELD: Color32 = Color32::from_rgb(16, 18, 21);
+const BORDER: Color32 = Color32::from_rgb(44, 49, 56);
+const TEXT: Color32 = Color32::from_rgb(236, 239, 243);
+const MUTED: Color32 = Color32::from_rgb(169, 178, 189);
+const BLUE: Color32 = Color32::from_rgb(108, 181, 238);
+const ACTIVE: Color32 = Color32::from_rgb(31, 54, 74);
+const CARD: Color32 = Color32::from_rgb(27, 31, 36);
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum ShotMedia {
@@ -44,21 +44,12 @@ pub(super) struct UiState {
     pub settings_open: bool,
     pub shot_search: String,
     pub preview_output: Option<(String, String)>,
+    pub drawer_opened: Option<f64>,
+    pub jump_to_agent: bool,
+    pub reduce_motion: bool,
 }
 
 pub(super) fn install_style(ctx: &egui::Context) {
-    if let Ok(bytes) = std::fs::read("/usr/share/fonts/TTF/OpenSans-Regular.ttf") {
-        let mut fonts = egui::FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("open-sans".into(), egui::FontData::from_owned(bytes).into());
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "open-sans".into());
-        ctx.set_fonts(fonts);
-    }
     let mut style = (*ctx.style()).clone();
     style
         .text_styles
@@ -71,10 +62,10 @@ pub(super) fn install_style(ctx: &egui::Context) {
         .insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
     style
         .text_styles
-        .insert(egui::TextStyle::Heading, egui::FontId::proportional(18.));
-    style.spacing.item_spacing = Vec2::new(8., 6.);
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.));
+    style.spacing.item_spacing = Vec2::new(8., 8.);
     style.spacing.button_padding = Vec2::new(10., 5.);
-    style.spacing.interact_size = Vec2::new(30., 28.);
+    style.spacing.interact_size = Vec2::new(32., 30.);
     style.spacing.text_edit_width = 260.;
     style.spacing.combo_width = 240.;
     style.visuals = egui::Visuals::dark();
@@ -86,7 +77,8 @@ pub(super) fn install_style(ctx: &egui::Context) {
     style.visuals.selection.bg_fill = ACTIVE;
     style.visuals.selection.stroke = Stroke::new(1.0_f32, BLUE);
     style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.window_corner_radius = 14.into();
+    style.visuals.window_corner_radius = 9.into();
+    style.animation_time = 0.15;
     for widget in [
         &mut style.visuals.widgets.noninteractive,
         &mut style.visuals.widgets.inactive,
@@ -94,17 +86,17 @@ pub(super) fn install_style(ctx: &egui::Context) {
         &mut style.visuals.widgets.active,
         &mut style.visuals.widgets.open,
     ] {
-        widget.corner_radius = 7.into();
+        widget.corner_radius = 5.into();
         widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
         widget.fg_stroke = Stroke::new(1.5_f32, TEXT);
         widget.expansion = 0.;
     }
     style.visuals.widgets.noninteractive.bg_fill = PANEL;
     style.visuals.widgets.noninteractive.weak_bg_fill = PANEL;
-    style.visuals.widgets.inactive.bg_fill = Color32::from_gray(38);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_gray(38);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_gray(52);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_gray(52);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 38, 44);
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(33, 38, 44);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 50, 59);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(43, 50, 59);
     style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_gray(84));
     style.visuals.widgets.active.bg_fill = ACTIVE;
     style.visuals.widgets.active.weak_bg_fill = ACTIVE;
@@ -136,7 +128,15 @@ fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 fn breadcrumb_item(ui: &mut egui::Ui, title: &str, width: f32, current: bool) {
-    ui.label(RichText::new("›").color(MUTED));
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(7., 14.), egui::Sense::hover());
+    ui.painter().line(
+        vec![
+            rect.center() + Vec2::new(-1.5, -3.),
+            rect.center() + Vec2::new(1.5, 0.),
+            rect.center() + Vec2::new(-1.5, 3.),
+        ],
+        Stroke::new(1.0_f32, MUTED),
+    );
     let text = RichText::new(title)
         .size(12.)
         .color(if current { TEXT } else { MUTED });
@@ -152,7 +152,7 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 #[derive(Clone, Copy)]
 enum Icon {
     Board,
-    Canvas,
+    Concepts,
     Generate,
     Library,
     Sequence,
@@ -161,6 +161,10 @@ enum Icon {
     Inspector,
     Image,
     Close,
+    Back,
+    Forward,
+    Agent,
+    Import,
 }
 
 fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale: f32) {
@@ -182,6 +186,38 @@ fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale
             line((-6., -6.), (6., 6.));
             line((6., -6.), (-6., 6.));
         }
+        Icon::Back | Icon::Forward => {
+            let d = if matches!(icon, Icon::Back) { -1. } else { 1. };
+            line((-7. * d, 0.), (7. * d, 0.));
+            line((7. * d, 0.), (1. * d, -6.));
+            line((7. * d, 0.), (1. * d, 6.));
+        }
+        Icon::Agent => {
+            p.line(
+                vec![
+                    point(-8., -7.),
+                    point(8., -7.),
+                    point(8., 5.),
+                    point(-1., 5.),
+                    point(-6., 9.),
+                    point(-6., 5.),
+                    point(-8., 5.),
+                    point(-8., -7.),
+                ],
+                s,
+            );
+            line((-4., -2.), (4., -2.));
+            line((-4., 1.), (1., 1.));
+        }
+        Icon::Import => {
+            line((0., -9.), (0., 3.));
+            line((-4., -1.), (0., 3.));
+            line((4., -1.), (0., 3.));
+            p.line(
+                vec![point(-8., 1.), point(-8., 8.), point(8., 8.), point(8., 1.)],
+                s,
+            );
+        }
         Icon::Board => {
             outline((-9., -9.), (9., 9.));
             line((-3., -9.), (-3., 9.));
@@ -189,11 +225,14 @@ fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale
             line((-9., -3.), (9., -3.));
             line((-9., 3.), (9., 3.));
         }
-        Icon::Canvas => {
-            outline((-9., -8.), (9., 8.));
-            line((-5., 4.), (4., -4.));
-            line((2., -5.), (5., -2.));
-            line((-5., 4.), (-6., 6.));
+        Icon::Concepts => {
+            line((-4., 3.), (-1., -3.));
+            line((3., -4.), (6., 1.));
+            line((-3., 5.), (5., 4.));
+            for (x, y) in [(-6., 5.), (0., -6.), (7., 4.)] {
+                p.circle_filled(point(x, y), 3. * scale, PANEL);
+                p.circle_stroke(point(x, y), 3. * scale, s);
+            }
         }
         Icon::Generate => {
             line((0., -10.), (2., -2.));
@@ -249,34 +288,148 @@ fn paint_icon(p: &egui::Painter, center: Pos2, icon: Icon, color: Color32, scale
     }
 }
 
-fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.), egui::Sense::click());
+fn action_row(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    icon: Icon,
+    label: &str,
+    visible_label: Option<&str>,
+    selected: bool,
+    framed: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
     });
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(
-            rect,
-            8,
-            if selected {
-                ACTIVE
-            } else {
-                Color32::from_gray(35)
-            },
+    let fill = if selected {
+        ACTIVE
+    } else if response.hovered() {
+        Color32::from_rgb(37, 43, 51)
+    } else if framed {
+        CARD
+    } else {
+        Color32::TRANSPARENT
+    };
+    let focus = if response.has_focus() {
+        Stroke::new(1.5_f32, BLUE)
+    } else if framed {
+        Stroke::new(1.0_f32, BORDER)
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(rect, 5, fill, focus, egui::StrokeKind::Inside);
+    let color = if !ui.is_enabled() {
+        Color32::from_rgb(105, 114, 125)
+    } else if selected || response.has_focus() {
+        BLUE
+    } else if response.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
+    let center = if visible_label.is_some() {
+        Pos2::new(rect.left() + 17., rect.center().y)
+    } else {
+        rect.center()
+    };
+    paint_icon(ui.painter(), center, icon, color, 0.82);
+    if let Some(text) = visible_label {
+        ui.painter().text(
+            Pos2::new(rect.left() + 34., rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(13.),
+            if selected { TEXT } else { color },
         );
     }
-    paint_icon(
-        ui.painter(),
-        rect.center(),
-        icon,
-        if selected {
-            Color32::from_rgb(111, 196, 255)
-        } else {
-            MUTED
-        },
-        0.9,
-    );
     response.on_hover_text(label)
+}
+
+fn icon_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> egui::Response {
+    action_row(ui, Vec2::splat(32.), icon, label, None, selected, false)
+}
+
+pub(super) fn drawer_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .inner_margin(egui::Margin::symmetric(18, 12))
+}
+
+/// Reserve space immediately; reveal the drawer's contents without scaling the viewer
+/// or moving the controls under a pointer. The layout and focus work on the first frame.
+pub(super) fn drawer_reveal(ui: &mut egui::Ui, opened: Option<f64>, reduce_motion: bool) {
+    let elapsed = opened.map_or(1., |opened| (ui.input(|i| i.time) - opened).max(0.));
+    if !reduce_motion && elapsed < 0.16 {
+        let t = (elapsed / 0.16) as f32;
+        ui.multiply_opacity(0.70 + 0.30 * (1. - (1. - t).powi(3)));
+        ui.ctx().request_repaint();
+    }
+}
+
+pub(super) fn drawer_title(ui: &mut egui::Ui, title: &str, close_label: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.heading(title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            icon_button(ui, Icon::Close, close_label, false).clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
+fn centered_settings(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width().min(900.);
+    let gutter = (ui.available_width() - width) * 0.5;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.;
+        ui.add_space(gutter);
+        ui.allocate_ui_with_layout(
+            Vec2::new(width, 0.),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(width);
+                contents(ui);
+            },
+        );
+    });
+}
+
+pub(super) fn settings_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    jump: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.add_space(20.);
+    let heading = |ui: &mut egui::Ui| {
+        let label = ui.label(RichText::new(title).strong().size(17.));
+        if jump {
+            label.scroll_to_me(Some(egui::Align::Min));
+        }
+        ui.label(RichText::new(description).size(13.).color(MUTED));
+    };
+    if ui.available_width() >= 665. {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 30.;
+            ui.allocate_ui_with_layout(
+                Vec2::new(182., 0.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(182.);
+                    heading(ui);
+                },
+            );
+            ui.vertical(|ui| contents(ui));
+        });
+    } else {
+        heading(ui);
+        ui.add_space(9.);
+        contents(ui);
+    }
+    ui.add_space(16.);
+    ui.separator();
 }
 
 fn empty_state(ui: &mut egui::Ui, title: &str, body: &str, icon: Icon) {
@@ -337,18 +490,6 @@ fn frame_preview(ui: &mut egui::Ui, asset: Option<&Asset>, width: f32) {
     }
 }
 
-fn page_name(page: Page) -> &'static str {
-    match page {
-        Page::Storyboard => "PRODUCTION",
-        Page::Canvas => "DESIGN CANVAS",
-        Page::Generate => "GENERATOR",
-        Page::Library => "ASSET LIBRARY",
-        Page::Sequencer => "SEQUENCER",
-        Page::Settings => "PROJECT SETTINGS",
-        Page::Prompts => "PROMPT LIBRARY",
-    }
-}
-
 fn model_name(model: &str) -> &str {
     match model {
         "qwen-image-2.1" => "Qwen Image 2.1",
@@ -365,6 +506,46 @@ fn model_name(model: &str) -> &str {
 }
 
 impl App {
+    pub(super) fn has_inspector(&self) -> bool {
+        matches!(self.page, Page::Storyboard | Page::Generate)
+            || (self.page == Page::Canvas
+                && self.design.view != crate::design_library::DesignView::Library)
+    }
+
+    fn inspector_visible(&self, width: f32) -> bool {
+        self.ui.story.panel.is_some()
+            || self.ui.regen.is_some()
+            || self
+                .show_inspector
+                .unwrap_or(self.page != Page::Storyboard && width >= 900.)
+    }
+
+    fn toggle_inspector(&mut self, width: f32) {
+        let close = self.inspector_visible(width);
+        if close {
+            self.close_regen();
+            self.ui.story.panel = None;
+        }
+        self.show_inspector = Some(!close);
+    }
+
+    fn navigate_workspace(&mut self, page: Page) {
+        if self.page != page || self.ui.settings_open {
+            self.close_regen();
+            if page != self.page {
+                self.ui.story.panel = None;
+            }
+            self.ui.settings_open = false;
+            self.ui.jump_to_agent = false;
+            self.page = page;
+        }
+    }
+
+    pub(super) fn open_agent_settings(&mut self) {
+        self.ui.settings_open = true;
+        self.ui.jump_to_agent = true;
+    }
+
     fn outline_open(&self, width: f32) -> bool {
         self.show_outline.unwrap_or(
             width >= 1050.
@@ -375,23 +556,25 @@ impl App {
 
     pub(super) fn header(&mut self, ctx: &egui::Context) {
         let width = ctx.screen_rect().width();
+        let page = if self.ui.settings_open {
+            Page::Settings
+        } else {
+            self.page
+        };
         if !self.ui.settings_open
-            && matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard)
+            && self.has_inspector()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::I))
         {
-            self.show_inspector = Some(!self.show_inspector.unwrap_or(width >= 900.));
+            self.toggle_inspector(width);
         }
         egui::TopBottomPanel::top("header")
-            .exact_height(42.)
+            .exact_height(44.)
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
-                if self.ui.settings_open {
-                    ui.disable();
-                }
                 ui.horizontal_centered(|ui| {
                     let previous = self.w.active;
                     egui::ComboBox::from_id_salt("project")
@@ -411,7 +594,7 @@ impl App {
                     if previous != self.w.active {
                         self.reset_selection();
                     }
-                    if self.page == Page::Storyboard && width >= 900. {
+                    if page == Page::Storyboard && width >= 900. {
                         let shot = self
                             .selected_shot
                             .as_ref()
@@ -420,7 +603,9 @@ impl App {
                             if let Some(scene) =
                                 self.p().scenes.iter().find(|scene| scene.id == shot.scene)
                             {
-                                breadcrumb_item(ui, &scene.collection, 118., false);
+                                if scene.collection != scene.title && width >= 1120. {
+                                    breadcrumb_item(ui, &scene.collection, 118., false);
+                                }
                                 breadcrumb_item(ui, &scene.title, 118., false);
                             }
                             if width >= 1080. {
@@ -434,8 +619,8 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if matches!(self.page, Page::Canvas | Page::Generate | Page::Storyboard) {
-                            let inspector = self.show_inspector.unwrap_or(width >= 900.);
+                        if page != Page::Settings && self.has_inspector() {
+                            let inspector = self.inspector_visible(width);
                             if icon_button(
                                 ui,
                                 Icon::Inspector,
@@ -444,28 +629,35 @@ impl App {
                             )
                             .clicked()
                             {
-                                self.show_inspector = Some(!inspector);
+                                self.toggle_inspector(width);
                             }
+                        }
+                        if matches!(page, Page::Storyboard | Page::Generate) {
                             let outline = self.outline_open(width);
                             if icon_button(ui, Icon::Outline, "Toggle outline", outline).clicked() {
                                 self.show_outline = Some(!outline);
                             }
                         }
-                        if ui
-                            .add_enabled(
-                                self.file_task.is_none(),
-                                egui::Button::new("Import media"),
-                            )
-                            .on_disabled_hover_text(
-                                "Finish the current file action before starting another.",
-                            )
-                            .clicked()
-                        {
-                            self.import();
-                        }
-                        if width >= 1180. {
-                            ui.add_space(18.);
-                            ui.label(RichText::new(page_name(self.page)).size(13.).strong());
+                        if page != Page::Settings {
+                            let labeled = width >= 760.;
+                            if ui
+                                .add_enabled_ui(self.file_task.is_none(), |ui| {
+                                    action_row(
+                                        ui,
+                                        Vec2::new(if labeled { 118. } else { 32. }, 32.),
+                                        Icon::Import,
+                                        "Import media",
+                                        labeled.then_some("Import media"),
+                                        false,
+                                        true,
+                                    )
+                                })
+                                .inner
+                                .on_disabled_hover_text("Finish the current file action first.")
+                                .clicked()
+                            {
+                                self.import();
+                            }
                         }
                     });
                 });
@@ -503,57 +695,56 @@ impl App {
                     });
                 });
             });
+        let wide_rail = width >= 1020.;
         egui::SidePanel::left("navigation_rail")
-            .exact_width(if width >= 1020. { 132. } else { 46. })
+            .exact_width(if wide_rail { 140. } else { 45. })
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BACKGROUND)
-                    .inner_margin(egui::Margin::symmetric(6, 10)),
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(6, 12)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
                 for (page, icon, label) in [
                     (Page::Storyboard, Icon::Board, "Production"),
-                    (Page::Canvas, Icon::Canvas, "Concepts"),
+                    (Page::Sequencer, Icon::Sequence, "Sequencer"),
+                    (Page::Canvas, Icon::Concepts, "Concepts"),
                     (Page::Library, Icon::Library, "Library"),
                 ] {
-                    let selected = self.page == page && !self.ui.settings_open;
-                    let click = if width >= 1020. {
-                        ui.add_sized(
-                            [ui.available_width(), 34.],
-                            egui::Button::new(label).selected(selected),
-                        )
-                        .clicked()
-                    } else {
-                        icon_button(ui, icon, label, selected).clicked()
-                    };
-                    if click {
-                        self.close_regen();
-                        self.ui.settings_open = false;
-                        self.page = page;
+                    let selected = !self.ui.settings_open
+                        && (self.page == page
+                            || (page == Page::Storyboard && self.page == Page::Generate)
+                            || (page == Page::Library && self.page == Page::Prompts));
+                    if action_row(
+                        ui,
+                        Vec2::new(ui.available_width(), 36.),
+                        icon,
+                        label,
+                        wide_rail.then_some(label),
+                        selected,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.navigate_workspace(page);
                     }
-                    ui.add_space(4.);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if ui
-                        .selectable_label(
-                            self.ui.settings_open,
-                            if width >= 1020. { "Settings" } else { "⚙" },
-                        )
-                        .on_hover_text("Project settings")
-                        .clicked()
+                    if action_row(
+                        ui,
+                        Vec2::new(ui.available_width(), 36.),
+                        Icon::Settings,
+                        "Settings",
+                        wide_rail.then_some("Settings"),
+                        self.ui.settings_open,
+                        false,
+                    )
+                    .clicked()
                     {
                         self.close_regen();
                         self.ui.settings_open = !self.ui.settings_open;
-                    }
-                    if ui
-                        .button(if width >= 1020. { "Sequencer" } else { "▶" })
-                        .on_hover_text("Open sequencer")
-                        .clicked()
-                    {
-                        self.close_regen();
-                        self.ui.settings_open = false;
-                        self.page = Page::Sequencer;
+                        self.ui.jump_to_agent = false;
                     }
                 });
             });
@@ -606,6 +797,7 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.ui.shot_search)
                                     .desired_width(f32::INFINITY)
+                                    .margin(egui::Margin::symmetric(8, 5))
                                     .hint_text("Find a scene or shot…"),
                             );
                             let query = self.ui.shot_search.trim().to_lowercase();
@@ -1006,13 +1198,7 @@ impl App {
             self.regeneration_drawer(ctx);
             return;
         }
-        if !self
-            .show_inspector
-            .unwrap_or(ctx.screen_rect().width() >= 900.)
-        {
-            return;
-        }
-        if self.page == Page::Storyboard && self.show_inspector != Some(true) {
+        if !self.inspector_visible(ctx.screen_rect().width()) {
             return;
         }
         let compact = ctx.screen_rect().width() < 900.;
@@ -1361,19 +1547,39 @@ impl App {
         if !self.ui.settings_open {
             return;
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Settings");
-                if ui.button("Back to workspace").clicked() {
-                    self.ui.settings_open = false;
-                }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(20, 0)),
+            )
+            .show(ctx, |ui| {
+                centered_settings(ui, |ui| {
+                    ui.add_space(20.);
+                    ui.horizontal(|ui| {
+                        if action_row(
+                            ui,
+                            Vec2::new(78., 34.),
+                            Icon::Back,
+                            "Back to workspace",
+                            Some("Back"),
+                            false,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            self.ui.settings_open = false;
+                        }
+                        ui.label(RichText::new("Settings").size(25.).strong());
+                    });
+                    ui.add_space(9.);
+                    ui.separator();
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("workspace_settings")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| centered_settings(ui, |ui| self.settings(ui)));
             });
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.set_max_width(760.);
-                self.settings(ui);
-            });
-        });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.ui.settings_open = false;
         }
@@ -2006,21 +2212,46 @@ impl App {
     }
 
     pub(super) fn storyboard(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Production").size(15.).strong());
-            ui.add_space(4.);
-            if self.ui.storyboard_view == StoryboardView::Generations
-                && ui.button("‹ Scene").clicked()
-            {
-                self.close_regen();
-                self.ui.storyboard_view = StoryboardView::Board;
-                self.show_inspector = Some(false);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Add shot").clicked() {
-                    self.add_shot();
+        let focused = self.ui.storyboard_view == StoryboardView::Generations;
+        ui.horizontal(|ui| {
+            if focused {
+                if action_row(
+                    ui,
+                    Vec2::new(86., 32.),
+                    Icon::Back,
+                    "Back to storyboard",
+                    Some("Board"),
+                    false,
+                    false,
+                )
+                .clicked()
+                {
+                    self.close_regen();
+                    self.ui.story.panel = None;
+                    self.ui.storyboard_view = StoryboardView::Board;
+                    self.show_inspector = Some(false);
                 }
-            });
+                if let Some(shot) = self
+                    .selected_shot
+                    .as_ref()
+                    .and_then(|id| self.p().shots.iter().find(|shot| &shot.id == id))
+                {
+                    ui.add_sized(
+                        [ui.available_width(), 32.],
+                        egui::Label::new(RichText::new(&shot.title).size(21.).strong()).truncate(),
+                    )
+                    .on_hover_text(&shot.title);
+                } else {
+                    ui.heading("Shot");
+                }
+            } else {
+                ui.heading("Storyboard");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Add shot").clicked() {
+                        self.add_shot();
+                    }
+                });
+            }
         });
         ui.add_space(4.);
         ui.separator();
@@ -2031,6 +2262,9 @@ impl App {
         let shots = self.visible_shots();
         if shots.is_empty() {
             self.collection_picker(ui);
+            if ui.button("Add shot").clicked() {
+                self.add_shot();
+            }
             empty_state(
                 ui,
                 "Plan this scene",
@@ -2071,14 +2305,17 @@ impl App {
             .unwrap_or(0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(selected > 0, egui::Button::new("<"))
-                .on_hover_text("Previous shot")
+                .add_enabled_ui(selected > 0, |ui| {
+                    icon_button(ui, Icon::Back, "Previous shot", false)
+                })
+                .inner
                 .clicked()
             {
                 self.selected_shot = Some(shots[selected - 1].id.clone());
             }
             egui::ComboBox::from_id_salt("focused_shot")
-                .width((ui.available_width() - 78.).clamp(140., 380.))
+                .width((ui.available_width() - 116.).clamp(64., 360.))
+                .truncate()
                 .selected_text(&shots[selected].title)
                 .show_ui(ui, |ui| {
                     for shot in &shots {
@@ -2090,8 +2327,10 @@ impl App {
                     }
                 });
             if ui
-                .add_enabled(selected + 1 < shots.len(), egui::Button::new(">"))
-                .on_hover_text("Next shot")
+                .add_enabled_ui(selected + 1 < shots.len(), |ui| {
+                    icon_button(ui, Icon::Forward, "Next shot", false)
+                })
+                .inner
                 .clicked()
             {
                 self.selected_shot = Some(shots[selected + 1].id.clone());
@@ -2117,19 +2356,43 @@ impl App {
                 .size(12.)
                 .color(MUTED),
             );
-            if ui
-                .small_button("Agent")
-                .on_hover_text("Discuss this pinned shot with your agent")
-                .clicked()
+            let agent_open = matches!(&self.ui.story.panel,
+                Some(crate::storyworld::Panel::Brief(_, id)) if id == &shot.id);
+            if action_row(
+                ui,
+                Vec2::new(85., 32.),
+                Icon::Agent,
+                "Discuss this pinned shot",
+                Some("Agent"),
+                agent_open,
+                true,
+            )
+            .clicked()
             {
-                self.close_regen();
-                self.ui.story.panel = Some(crate::storyworld::Panel::Brief(
-                    self.p().id.clone(),
-                    shot.id.clone(),
-                ));
-                self.show_inspector = Some(true);
+                if agent_open {
+                    self.ui.story.panel = None;
+                    self.show_inspector = Some(false);
+                } else {
+                    self.close_regen();
+                    self.ui.story.panel = Some(crate::storyworld::Panel::Brief(
+                        self.p().id.clone(),
+                        shot.id.clone(),
+                    ));
+                    self.ui.drawer_opened = Some(ui.input(|i| i.time));
+                    self.show_inspector = Some(true);
+                }
             }
-            if ui.small_button("Open sequencer").clicked() {
+            if action_row(
+                ui,
+                Vec2::new(146., 32.),
+                Icon::Sequence,
+                "Open this scene in Sequencer",
+                Some("Open sequencer"),
+                false,
+                false,
+            )
+            .clicked()
+            {
                 self.open_scene_preview(&shot.scene);
             }
         });
@@ -2143,12 +2406,22 @@ impl App {
         ui.horizontal(|ui| {
             ui.strong("Takes");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(if shot.video_asset.is_some() {
-                        "Regenerate"
-                    } else {
-                        "Generate take"
-                    })
+                let editing = self.ui.regen.as_ref().is_some_and(|(_, id)| id == &shot.id);
+                let label = if shot.video_asset.is_some() {
+                    "Regenerate"
+                } else {
+                    "Generate take"
+                };
+                if !editing
+                    && action_row(
+                        ui,
+                        Vec2::new(133., 32.),
+                        Icon::Generate,
+                        label,
+                        Some(label),
+                        false,
+                        true,
+                    )
                     .clicked()
                 {
                     if let Some(index) = self.p().shots.iter().position(|s| s.id == shot.id) {
@@ -2426,6 +2699,7 @@ impl App {
                             .clicked()
                         {
                             self.close_regen();
+                            self.ui.drawer_opened = Some(ui.input(|i| i.time));
                             self.ui.story.panel = Some(crate::storyworld::Panel::Scene(
                                 self.p().id.clone(),
                                 scene.id.clone(),
@@ -2560,6 +2834,42 @@ mod production_tests {
         let store = store::Store::open(&directory.path().join("workspace.sqlite")).unwrap();
         let app = App::with_context(&ctx, directory.path().into(), store, Workspace::default());
         (directory, ctx, app)
+    }
+
+    #[test]
+    fn inspector_toggle_closes_the_visible_pinned_drawer() {
+        let (_dir, _ctx, mut app) = fixture();
+        let project = app.p().id.clone();
+        app.ui.story.panel = Some(crate::storyworld::Panel::Brief(project, "shot".into()));
+        assert!(app.inspector_visible(740.));
+        app.toggle_inspector(740.);
+        assert!(app.ui.story.panel.is_none());
+        assert!(!app.inspector_visible(740.));
+        app.toggle_inspector(740.);
+        assert!(app.inspector_visible(740.));
+    }
+
+    #[test]
+    fn agent_settings_link_keeps_workspace_and_targets_agent_section() {
+        let (_dir, _ctx, mut app) = fixture();
+        app.page = Page::Storyboard;
+        app.open_agent_settings();
+        assert!(app.ui.settings_open && app.ui.jump_to_agent);
+        assert!(app.page == Page::Storyboard);
+        app.navigate_workspace(Page::Sequencer);
+        assert!(!app.ui.settings_open && !app.ui.jump_to_agent);
+        assert!(app.page == Page::Sequencer);
+    }
+
+    #[test]
+    fn reduced_motion_survives_restart_without_changing_project_json() {
+        let (dir, _ctx, app) = fixture();
+        let json = serde_json::to_value(&app.w).unwrap();
+        assert!(!app.store.reduced_motion().unwrap());
+        app.store.set_reduced_motion(true).unwrap();
+        let other = crate::store::Store::open(&dir.path().join("workspace.sqlite")).unwrap();
+        assert!(other.reduced_motion().unwrap());
+        assert_eq!(serde_json::to_value(&app.w).unwrap(), json);
     }
 
     fn outline_text(ctx: &egui::Context, app: &mut App) -> Vec<String> {

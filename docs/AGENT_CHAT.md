@@ -15,3 +15,11 @@ Open a shot in **Production**, then choose **Agent**. The right-hand drawer stay
 ## External MCP
 
 Choose **External MCP** in **Settings → Agent** to continue in your separately configured agent. **Copy shot context** copies the inspected text snapshot, without an embedded composer or send. The existing private local [Storycraft MCP setup](../README.md#mcp-and-automation) is separate from Codex chat. On Windows, the Unix bridge isn’t available; the snapshot can still be copied manually. Studio generation still requires an agent with the proper BFL Studio connection and does not happen in the discussion drawer.
+
+## Custom Responses API
+
+Choose **Responses API** in **Settings → Agent**. Enter the full endpoint (for example, `https://api.openai.com/v1/responses`, or a trusted local service at `http://localhost:1234/v1/responses`), and the provider’s model ID. Save those settings, then enter its bearer key. A key is optional only on loopback. The endpoint and model stay in workspace SQLite; the key stays in memory and is cleared on quitting or saving a different endpoint. Storycraft does not use your Codex login, read API keys from the environment, follow redirects, use a system proxy, or transmit anything when you save settings.
+
+The shot’s **Agent** drawer previews the scoped text, then sends it only when you click **Send**. The request uses [OpenAI’s Responses format](https://developers.openai.com/api/reference/resources/responses/methods/create), with no tools, `store: false` and a streamed reply; complete JSON responses also work. History replay is limited to five completed exchanges from the same conversation, endpoint and model. Old conversations stay visible locally when you switch providers, but their content is not automatically sent to the new provider. A non-OpenAI provider may handle retention differently; send private material only to a provider you trust.
+
+**Stop** disconnects Storycraft’s request and keeps your original draft. It cannot guarantee the provider stops processing or waives usage charges. Errors are shown without provider response bodies or headers, and failed requests are not retried. This mode does not use Chat Completions, run tools or media jobs, or modify your cut.

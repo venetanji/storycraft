@@ -43,3 +43,17 @@ implemented by these layout changes. Continue using the existing Sequencer and
 provider setup rather than exposing placeholders. Large retimed takes can exceed
 the MCP import cap: reuse the asynchronous native media-import path in future work,
 with explicit file limits and replay behavior, instead of only raising that cap.
+
+## Navigation and settings
+
+The same icon rail leads to Production, Sequencer, Concepts and Library.
+On narrow windows, the icons retain their tooltips and keyboard focus.
+Settings keeps the current workspace open behind it; **Back** or **Escape**
+returns to it. Agent drawer links jump to the Agent section, not to Generation.
+**Settings → Desktop → Reduce motion** skips the short drawer reveal, and
+the preference stays local to this workspace.
+
+Sequencer preloads up to two upcoming video takes at their trim-in while the
+current cut plays. A missing take does not stop the transport. The first clip
+after a cold open or jump can still wait for the decoder; no source media is
+rewritten.

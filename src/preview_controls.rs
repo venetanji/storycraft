@@ -18,6 +18,7 @@ pub(super) struct Status<'a> {
     pub error: Option<&'a str>,
     pub muted: bool,
     pub audio_available: bool,
+    pub timeline: bool,
 }
 
 #[derive(Default)]
@@ -112,7 +113,8 @@ impl Overlay {
         );
         overlay.set_clip_rect(ui.clip_rect().intersect(rect));
         let id = overlay.id();
-        let enabled = !status.loading && status.error.is_none() && transport.duration > 0.;
+        let enabled = (status.timeline || !status.loading && status.error.is_none())
+            && transport.duration > 0.;
         let background = overlay.interact(rect, id.with("background"), egui::Sense::click());
         background.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -513,6 +515,7 @@ mod tests {
                                 error: self.error.as_deref(),
                                 muted: false,
                                 audio_available: true,
+                                timeline: false,
                             },
                         );
                         assert_eq!(

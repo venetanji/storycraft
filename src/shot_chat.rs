@@ -1,6 +1,7 @@
 //! Native discussion UI and private, per-shot discussion records. These records
 //! do not participate in production snapshots, project import/export, or MCP.
 use super::*;
+use agent_responses::{Profile, Turn as ResponsesTurn};
 use codex_chat::{Action, Handle, Outcome, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -49,6 +50,8 @@ struct Pair {
     question: String,
     answer: String,
     state: PairState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 enum PairState {
@@ -57,11 +60,19 @@ enum PairState {
     Incomplete,
 }
 
-#[derive(Default, PartialEq, Eq, Copy, Clone)]
+#[derive(Default, PartialEq, Eq, Copy, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Mode {
     #[default]
     Codex,
+    Responses,
     External,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Preferences {
+    mode: Mode,
+    responses: Profile,
 }
 #[derive(PartialEq, Eq, Default)]
 enum Ready {
@@ -78,6 +89,7 @@ struct Active {
     answer: String,
     started: bool,
     stopping: bool,
+    route: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,6 +97,10 @@ pub(super) struct Chat {
     mode: Mode,
     ready: Ready,
     runtime: Option<Handle>,
+    response_turn: Option<ResponsesTurn>,
+    responses: Profile,
+    response_settings: Profile,
+    response_key: String,
     records: BTreeMap<Pin, Conversation>,
     active: Option<Active>,
     login: Option<(String, String)>,
@@ -97,6 +113,14 @@ impl Chat {
         let mut c = Self::default();
         match store.chat_mode() {
             Ok(Some(s)) if s == "external" => c.mode = Mode::External,
+            Ok(Some(s)) if s != "codex" => match serde_json::from_str::<Preferences>(&s) {
+                Ok(preference) => {
+                    c.mode = preference.mode;
+                    c.responses = preference.responses;
+                    c.response_settings = c.responses.clone();
+                }
+                Err(_) => c.notice = "Could not read the agent preference.",
+            },
             Err(_) => c.notice = "Could not read the agent preference.",
             _ => {}
         }
@@ -158,6 +182,7 @@ impl Chat {
         }
     }
     pub(super) fn flush(&mut self, store: &store::Store) {
+        self.response_turn.take();
         // A message already in flight is not replayed automatically. Its draft was
         // saved before sending, so process/window exit never loses the writing.
         if let Some(id) = self.active.as_ref().map(|a| a.id.clone()) {
@@ -171,6 +196,17 @@ impl Chat {
         }
     }
     pub(super) fn update(&mut self, store: &store::Store) {
+        if let (Some(turn), Some(active)) = (&self.response_turn, &mut self.active) {
+            let snapshot = turn.progress();
+            active.started = snapshot.started;
+            active.answer = snapshot.answer;
+            if let Some(result) = snapshot.finished {
+                let id = active.id.clone();
+                self.response_turn.take();
+                let outcome = result.map_or_else(Outcome::Failed, |_| Outcome::Complete);
+                self.apply(store, Update::Finished { id, outcome });
+            }
+        }
         for _ in 0..192 {
             match self.runtime.as_ref().map(|r| r.updates.try_recv()) {
                 Some(Ok(u)) => self.apply(store, u),
@@ -245,6 +281,7 @@ impl Chat {
                         record.pairs.push(Pair {
                             question: a.question,
                             answer: a.answer,
+                            route: a.route,
                             state: match outcome {
                                 Outcome::Complete => PairState::Complete,
                                 Outcome::Interrupted => PairState::Stopped,
@@ -273,31 +310,77 @@ impl Chat {
             true
         }
     }
+    fn persist_settings(&mut self, store: &store::Store, mode: Mode, profile: &Profile) -> bool {
+        let data = Preferences {
+            mode,
+            responses: profile.clone(),
+        };
+        if serde_json::to_string(&data)
+            .ok()
+            .is_some_and(|value| store.set_chat_mode(&value).is_ok())
+        {
+            true
+        } else {
+            self.notice = "Could not save the agent preference.";
+            false
+        }
+    }
     fn set_mode(&mut self, store: &store::Store, mode: Mode) {
-        if self.mode == mode {
+        if self.mode == mode || self.active.is_some() || self.login.is_some() {
             return;
         }
-        if store
-            .set_chat_mode(if mode == Mode::Codex {
-                "codex"
-            } else {
-                "external"
-            })
-            .is_err()
-        {
-            self.notice = "Could not save the agent mode.";
+        if !self.persist_settings(store, mode, &self.responses.clone()) {
             return;
         }
         self.mode = mode;
-        if mode == Mode::External {
+        if mode != Mode::Codex {
             self.runtime.take();
             self.ready = Ready::Disconnected;
             self.login = None;
         }
         self.notice = "";
     }
-    fn send(&mut self, store: &store::Store, pin: &Pin, input: String) {
-        if self.active.is_some() || self.ready != Ready::SignedIn || !self.save(store, pin) {
+    fn save_response_settings(&mut self, store: &store::Store) {
+        if self.active.is_some() {
+            return;
+        }
+        match self.response_settings.verified() {
+            Ok(profile) => {
+                if !self.persist_settings(store, self.mode, &profile) {
+                    return;
+                }
+                if profile.endpoint != self.responses.endpoint {
+                    self.response_key.clear();
+                }
+                self.response_settings = profile.clone();
+                self.responses = profile;
+                self.notice = "";
+            }
+            Err(e) => self.notice = e,
+        }
+    }
+    fn configuration_ready(&self) -> bool {
+        match self.mode {
+            Mode::Codex => self.ready == Ready::SignedIn,
+            Mode::Responses => {
+                self.response_settings == self.responses
+                    && self.responses.verified().is_ok()
+                    && self.responses.accepts_key(&self.response_key).is_ok()
+            }
+            Mode::External => false,
+        }
+    }
+    fn route(&self) -> Option<String> {
+        (self.mode == Mode::Responses).then(|| self.responses.route())
+    }
+    fn send(
+        &mut self,
+        store: &store::Store,
+        runtime: &tokio::runtime::Runtime,
+        pin: &Pin,
+        input: String,
+    ) {
+        if self.active.is_some() || !self.configuration_ready() || !self.save(store, pin) {
             return;
         }
         let id = model::id();
@@ -308,10 +391,47 @@ impl Chat {
             answer: String::new(),
             started: false,
             stopping: false,
+            route: self.route(),
         };
         self.notice = "";
-        if self.action(Action::Send { id, input }) {
-            self.active = Some(a);
+        match self.mode {
+            Mode::Codex => {
+                if self.action(Action::Send { id, input }) {
+                    self.active = Some(a);
+                }
+            }
+            Mode::Responses => {
+                match ResponsesTurn::start(runtime, &self.responses, &self.response_key, input) {
+                    Ok(turn) => {
+                        self.response_turn = Some(turn);
+                        self.active = Some(a);
+                    }
+                    Err(e) => self.notice = e,
+                }
+            }
+            Mode::External => {}
+        }
+    }
+    fn stop(&mut self, store: &store::Store) {
+        let Some(a) = &self.active else {
+            return;
+        };
+        let id = a.id.clone();
+        if let Some(turn) = self.response_turn.take() {
+            let progress = turn.progress();
+            if let Some(a) = &mut self.active {
+                a.answer = progress.answer;
+            }
+            drop(turn);
+            let outcome = match progress.finished {
+                Some(Ok(())) => Outcome::Complete,
+                _ => Outcome::Interrupted,
+            };
+            self.apply(store, Update::Finished { id, outcome });
+        } else if self.action(Action::Stop { id }) {
+            if let Some(a) = &mut self.active {
+                a.stopping = true;
+            }
         }
     }
 }
@@ -358,13 +478,12 @@ fn pinned_context(p: &Project, shot_id: &str, question: &str) -> Result<Value, S
     }
     Ok(context)
 }
-fn envelope(question: &str, context: &Value, c: &Conversation) -> String {
-    // A fresh ephemeral Codex thread per explicit send; the visible local history
-    // serves as follow-up context without recording native session rollouts.
+fn envelope(question: &str, context: &Value, c: &Conversation, route: Option<&str>) -> String {
+    // Replay bounded completed history only to the same service and model.
     let pairs = c
         .pairs
         .iter()
-        .filter(|p| p.state == PairState::Complete)
+        .filter(|p| p.state == PairState::Complete && p.route.as_deref() == route)
         .rev()
         .take(5)
         .collect::<Vec<_>>();
@@ -377,7 +496,6 @@ fn envelope(question: &str, context: &Value, c: &Conversation) -> String {
 }
 impl App {
     pub(super) fn agent_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Agent");
         ui.add_enabled_ui(
             self.chat.active.is_none() && self.chat.login.is_none(),
             |ui| {
@@ -389,6 +507,12 @@ impl App {
                         self.chat.set_mode(&self.store, Mode::Codex);
                     }
                     if ui
+                        .selectable_label(self.chat.mode == Mode::Responses, "Responses API")
+                        .clicked()
+                    {
+                        self.chat.set_mode(&self.store, Mode::Responses);
+                    }
+                    if ui
                         .selectable_label(self.chat.mode == Mode::External, "External MCP")
                         .clicked()
                     {
@@ -397,6 +521,10 @@ impl App {
                 });
             },
         );
+        if self.chat.mode == Mode::Responses {
+            self.responses_settings(ui);
+            return;
+        }
         if self.chat.mode == Mode::External {
             ui.small("Use a separately connected agent. Storycraft does not create a chat connection or send text in this mode.");
             ui.small(if cfg!(windows) {
@@ -452,6 +580,27 @@ impl App {
             ui.small(self.chat.notice);
         }
     }
+    fn responses_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label("Use a custom OpenAI-compatible endpoint for text chat. This is separate from Codex sign-in and media generation.");
+        ui.add_enabled_ui(self.chat.active.is_none(),|ui|{
+            ui.label("Responses endpoint");
+            ui.add(egui::TextEdit::singleline(&mut self.chat.response_settings.endpoint).hint_text("https://api.openai.com/v1/responses").desired_width(f32::INFINITY));
+            ui.label("Model ID");
+            ui.add(egui::TextEdit::singleline(&mut self.chat.response_settings.model).hint_text("Model ID from your provider").desired_width(f32::INFINITY));
+            if ui.button("Save connection settings").clicked(){self.chat.save_response_settings(&self.store);}
+            ui.add_space(6.);
+            ui.label("API key · optional for local endpoints");
+            ui.horizontal_wrapped(|ui|{
+                ui.add(egui::TextEdit::singleline(&mut self.chat.response_key).password(true).hint_text("Bearer key").desired_width(280.));
+                if ui.small_button("Clear key").clicked(){self.chat.response_key.clear();}
+            });
+            ui.small("The key stays in memory and is cleared if you change endpoints or quit. Enter a key only for a provider you trust.");
+        });
+        ui.small("Nothing is sent until you click Send. The selected provider receives the visible text snapshot and applies its own usage and data policies.");
+        if !self.chat.notice.is_empty() {
+            ui.small(self.chat.notice);
+        }
+    }
     pub(super) fn shot_chat(&mut self, ui: &mut egui::Ui, project: &str, shot: &mut String) {
         let pin = (project.into(), shot.clone());
         let Some(s) = self.p().shots.iter().find(|s| &s.id == shot) else {
@@ -468,7 +617,7 @@ impl App {
             ui.label("External MCP");
             ui.small(if cfg!(windows){platform::WINDOWS_STUDIO}else if self.controller.is_some(){"Connect your external agent to the private Storycraft MCP bridge. This drawer does not send messages."}else{"Private local bridge unavailable. You can still copy this snapshot manually."});
             if ui.small_button("Connection settings").clicked() {
-                self.ui.settings_open = true;
+                self.open_agent_settings();
             }
             if let Ok(context) = pinned_context(self.p(), shot, "") {
                 ui.collapsing("View pinned snapshot", |ui| {
@@ -510,9 +659,15 @@ impl App {
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.small("Codex · text only");
-            if self.chat.ready != Ready::SignedIn && ui.small_button("Agent settings").clicked() {
-                self.ui.settings_open = true;
+            ui.small(if self.chat.mode == Mode::Codex {
+                "Codex · text only"
+            } else {
+                "Responses API · text only"
+            });
+            if (!self.chat.configuration_ready() || self.chat.mode == Mode::Responses)
+                && ui.small_button("Agent settings").clicked()
+            {
+                self.open_agent_settings();
             }
         });
         let active = self.chat.active.as_ref().filter(|a| a.pin == pin);
@@ -524,12 +679,12 @@ impl App {
                 }
                 for row in &conversation.pairs {
                     ui.strong("You");ui.label(&row.question);
-                    ui.strong("Codex");ui.label(&row.answer);
+                    ui.strong(if row.route.is_some(){"Responses API"}else{"Codex"});ui.label(&row.answer);
                     match row.state{PairState::Stopped=>{ui.small("Stopped");},PairState::Incomplete=>{ui.small("Incomplete");},PairState::Complete=>{}}
                     ui.separator();
                 }
                 if let Some(a)=active{
-                    ui.strong("You");ui.label(&a.question);ui.strong("Codex");
+                    ui.strong("You");ui.label(&a.question);ui.strong(if a.route.is_some(){"Responses API"}else{"Codex"});
                     if !a.answer.is_empty(){ui.label(&a.answer);}else{ui.small(if a.started{"Waiting for reply…"}else{"Preparing discussion…"});}
                 }
             });
@@ -550,7 +705,13 @@ impl App {
             Ok(snapshot) => {
                 ui.collapsing("Context sent with this message",|ui|{
                     egui::ScrollArea::vertical().max_height(110.).show(ui,|ui|{ui.label(snapshot.to_string());});
-                    ui.small("Includes up to five previous completed exchanges from this shot. No files, images, or project-wide notes.");
+                    let route=self.chat.route();
+                    let count=self.chat.records[&pin].pairs.iter().filter(|p|p.state==PairState::Complete&&p.route==route).take(5).count();
+                    if count>0{ui.small(format!("{count} previous completed exchanges from this discussion with the same provider and model."));}
+                    if self.chat.mode==Mode::Responses && self.chat.configuration_ready(){
+                        ui.small(format!("Recipient: {} · {}",self.chat.responses.endpoint,self.chat.responses.model));
+                    }
+                    ui.small("No files, images, or project-wide notes.");
                 });
             }
             Err(e) => {
@@ -568,28 +729,32 @@ impl App {
                 )
                 .clicked()
             {
-                let id = a.id.clone();
-                if self.chat.action(Action::Stop { id }) {
-                    if let Some(a) = &mut self.chat.active {
-                        a.stopping = true;
-                    }
-                }
+                self.chat.stop(&self.store);
             }
         } else {
             let can_send =
-                self.chat.ready == Ready::SignedIn && !draft.trim().is_empty() && context.is_ok();
+                self.chat.configuration_ready() && !draft.trim().is_empty() && context.is_ok();
+            let hint = if self.chat.mode == Mode::Responses {
+                "Save a valid Responses URL and model ID, enter a key for a non-local endpoint, and check your concept tags."
+            } else {
+                "Sign in and enter a message with valid concept tags."
+            };
             if ui
                 .add_enabled(can_send, egui::Button::new("Send"))
-                .on_disabled_hover_text("Sign in and enter a message with valid concept tags.")
+                .on_disabled_hover_text(hint)
                 .clicked()
             {
-                self.chat.send(
-                    &self.store,
-                    &pin,
-                    envelope(&draft, context.as_ref().unwrap(), &self.chat.records[&pin]),
+                let route = self.chat.route();
+                let request = envelope(
+                    &draft,
+                    context.as_ref().unwrap(),
+                    &self.chat.records[&pin],
+                    route.as_deref(),
                 );
+                self.chat.send(&self.store, &self.runtime, &pin, request);
             }
         }
+
         if !self.chat.notice.is_empty() {
             ui.small(self.chat.notice);
         }
@@ -790,14 +955,16 @@ mod tests {
                 question: format!("earlier {i}"),
                 answer: "Answer".into(),
                 state: PairState::Complete,
+                route: None,
             });
         }
         record.pairs.push(Pair {
             question: "stopped reply".into(),
             answer: "not in new context".into(),
             state: PairState::Stopped,
+            route: None,
         });
-        let v: Value = serde_json::from_str(&envelope(text, &snapshot, &record)).unwrap();
+        let v: Value = serde_json::from_str(&envelope(text, &snapshot, &record, None)).unwrap();
         assert_eq!(v["pinned_context"]["shot"]["id"], "pinned-shot");
         assert_eq!(
             v["pinned_context"]["mentioned_concepts"][0]["backstory"],
@@ -844,6 +1011,7 @@ mod tests {
                 answer: String::new(),
                 started: false,
                 stopping: true,
+                route: None,
             });
             c.apply(
                 &store,
@@ -873,6 +1041,61 @@ mod tests {
         assert_eq!(c.records[&pin].draft, initial_question());
         assert!(c.records[&pin].pairs.is_empty());
         assert!(store.chat_history("another-project").unwrap().is_empty());
+    }
+    #[test]
+    fn responses_endpoint_and_model_persist_but_not_key_and_history_never_changes_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("prefs.sqlite");
+        let store = store::Store::open(&path).unwrap();
+        let mut c = Chat::default();
+        c.set_mode(&store, Mode::Responses);
+        c.response_key = "previous-secret".into();
+        c.response_settings = Profile {
+            endpoint: "https://models.example/v1/responses".into(),
+            model: "example-model".into(),
+        };
+        assert!(
+            !c.configuration_ready(),
+            "unsaved settings must not enable Send"
+        );
+        c.save_response_settings(&store);
+        assert!(
+            c.response_key.is_empty(),
+            "switching hosts must not reuse keys"
+        );
+        assert!(
+            !c.configuration_ready(),
+            "a non-local endpoint requires an explicit key"
+        );
+        c.response_key = "fixture-key".into();
+        assert!(c.configuration_ready());
+        let route = c.route().unwrap();
+        let pref = store.chat_mode().unwrap().unwrap();
+        assert!(!pref.contains("fixture-key"));
+        assert!(!pref.contains("previous-secret"));
+        let reloaded = Chat::load(&store);
+        assert!(reloaded.mode == Mode::Responses && reloaded.response_key.is_empty());
+        assert_eq!(reloaded.route().as_deref(), Some(route.as_str()));
+        c.set_mode(&store, Mode::Codex);
+        c.set_mode(&store, Mode::Responses);
+        assert_eq!(c.route(), Some(route.clone()));
+        let mut record = Conversation::default();
+        for (question, provider) in [
+            ("Codex private", None),
+            ("Other model", Some("other".into())),
+            ("Same provider", Some(route.clone())),
+        ] {
+            record.pairs.push(Pair {
+                question: question.into(),
+                answer: "Answer".into(),
+                state: PairState::Complete,
+                route: provider,
+            });
+        }
+        let output = envelope("Now", &json!({}), &record, Some(&route));
+        assert!(output.contains("Same provider"));
+        assert!(!output.contains("Codex private"));
+        assert!(!output.contains("Other model"));
     }
     fn initial_question() -> String {
         "A draft that must survive".into()
