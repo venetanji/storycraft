@@ -24,6 +24,8 @@ For a crewed cog, preserve hull and rigging, put crew at the bow, amidships, and
 
 ## Keep tool traffic small
 
+Use `canvas.inspect` for up to eight nodes and their deduplicated references, with exact inline previews when needed. Review up to 64 full edits with `canvas.preview_edits`, then apply that exact proposal with `canvas.apply_edits`; the native cache updates without a full board read. Use `canvas.select_outputs` to verify and select up to eight completed takes together. See [the bulk workflow](MCP-WORKFLOW.md) for revision, selection and recovery contracts. Keep these operations inside Storycraft MCP.
+
 Use focused queries before `projects.get` or `workspace.get`. Share stable IDs, model names, prompt deltas, and status instead of entire projects or transcripts. Reuse a verified input asset or cached status when current. Poll one batch or preparation status and respect its next refresh interval.
 
 ## Connect the desktop Agent to MCP

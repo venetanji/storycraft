@@ -1,0 +1,99 @@
+# Production through Storycraft MCP
+
+The agent works through Storycraft MCP. Storycraft owns the document, exact
+reference choices, provider requests and saved receipts. Its adapter uses the
+existing authenticated Studio connection internally; the operator does not need
+to alternate between a Storycraft tool and many direct Studio calls per shot.
+OAuth stays with that connection. No browser session or credential copy is used.
+
+## Inspect a group once
+
+`canvas.inspect` accepts one loaded `canvas_id` and 1-8 explicit `node_ids`.
+It returns full authored prompts, camera, settings, selected media and the
+deduplicated direct/scene inputs with one authenticated client. Reads run with
+bounded concurrency; the revision must remain consistent through the snapshot.
+Image and audio roles stay distinct, and no required sheet is inferred or dropped.
+
+```js
+await storycraft_canvas_inspect({
+  project_id: project,
+  canvas_id: canvas,
+  node_ids: [opening, storm],
+  previews: [{node_id: klausSheetNode, asset_id: selectedKlausSheet}]
+});
+```
+
+Up to eight exact previews can be included. An asset must be selected on an
+inspected node/reference or recorded in that node's native run history. The MCP
+reply includes inline image/poster content and separate metadata, so visual
+reference review also stays within Storycraft. This does not download full media.
+
+An explicit `latest_run:true` includes the current Canvas run as an **unbound
+candidate**. Its presence does not establish which batch operation created it.
+It never rebinds an uncertain receipt, selects a take or retries generation.
+
+## Edit a group together
+
+Use `canvas.preview_edits`, then `canvas.apply_edits` with the exact same
+`operation_id`, `base_revision`, edits and returned `proposal_hash`. Each accepts
+up to 64 full `put_card`/`put_scene` records or `select` edits. Use full records
+from inspection when editing an existing node, preserving its settings,
+reference order and selection. Node/scene deletion is outside this bulk path.
+Clearing an existing selection requires explicit `confirm_removal:true`.
+
+The preview is free and does not save. Applying the reviewed proposal never
+generates. Once Studio acknowledges the edit, Storycraft updates its native
+cache from the accepted records without re-reading every card. Native links
+and run history survive. Optional `links:[{node_id,shot_id}]` or
+`links:[{node_id,concept_id}]` must identify real objects in this project.
+
+If Studio's edit reply is lost, inspect before recovery using the original
+operation identity. The adapter does not replay the write. If the provider
+acknowledges an edit but native caching fails, the result reports `cached:false`
+and the applied revision. Use `canvas.sync`; do not apply the edit again.
+
+`canvas.sync` is the explicit full refresh for an already-loaded board. It uses
+four concurrent node reads with revision checks, paginates long text and stops
+starting new reads after a failure. It has no per-card retry loop. The normal
+edit/selection path does not need a full refresh after each operation.
+
+## Choose outputs together
+
+`canvas.select_outputs` accepts 1-8 exact `{node_id,run_id,asset_id}` selections.
+It verifies completion and output ownership, deduplicates shared run reads,
+and applies one selection edit followed by one native cache update. Previous
+run records and reference wiring remain available. This chooses Canvas outputs;
+it does not fabricate native assets, change a local edit or download every take.
+
+## Submit and follow one batch
+
+Use `canvas.quote_batch` and one confirmed `canvas.run_batch` for independent,
+already-wired nodes. Keep the complete quote and stable operation ID. Then use
+`canvas.batch_status` for the whole batch and honor `next_check_after_ms`.
+Early checks use the cache; due checks share a connection and back off to
+30/60/120 seconds. Do not spin through one model turn for each job.
+
+An uncertain paid submission stays held. Inspect existing evidence and use only
+verified run identities for recovery; a timeout or empty operation lookup is
+not proof that no job was accepted. None of the bulk inspect/edit/selection
+methods can call `generate` or `run_canvas`.
+
+Dependent work still has review boundaries: inspect/select a completed new
+reference, then quote its downstream video. Independent video jobs can run
+while another reference is being made. There is no unattended paid worker or
+automatic reroll. See [the generation contract](BATCH-GENERATION.md).
+
+## Qualification and installation
+
+Offline tests cover bounded parallel reads, shared-reference/run deduplication,
+exact typed media, revision drift, one edit/cache update, lost replies and
+cache-only recovery. A packaged adapter is exercised through official SDK
+1.32.2 using a synthetic provider and a native-control fixture; it performs no
+real provider generation. The native binary/control methods are unchanged.
+
+Install the matching adapter resources, including `studio-workflow.mjs`.
+Point the Storycraft connector at the intended document owner's socket and
+set `STORYCRAFT_CANVAS_SERVER` plus `STORYCRAFT_STUDIO_CWD` to the existing
+approved Studio registration/project. A source fetch does not upgrade an old
+MCP process or its cached tool catalog. Preserve other running owners and their
+workspaces; qualify changes before using them for production.

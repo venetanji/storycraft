@@ -2,6 +2,7 @@ import {readFile} from 'node:fs/promises';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
+import {concurrent} from './studio-batch.mjs';
 
 function pair(value, a, b) {
   const xy = Array.isArray(value) ? value : [value?.[a], value?.[b]];
@@ -95,15 +96,7 @@ export async function loadFile(path) {
 }
 
 export async function loadStudio(call, id, cached) {
-  const read = async args => {
-    for (let attempt=0;;attempt++) {
-      try { return await call('read_canvas',{projectId:id,...args}); }
-      catch (error) {
-        if (attempt >= 3 || !/temporarily unavailable|timed out/i.test(error.message)) throw error;
-        await new Promise(resolve=>setTimeout(resolve, 800 * 2 ** attempt));
-      }
-    }
-  };
+  const read = args => call('read_canvas',{projectId:id,...args});
   const first = await read({});
   if (!Array.isArray(first.nodes) || !Array.isArray(first.scenes) || !Number.isInteger(first.revision)) {
     throw Error('Studio returned an incomplete canvas outline.');
@@ -112,8 +105,10 @@ export async function loadStudio(call, id, cached) {
     if (page.revision != null && page.revision !== first.revision) throw Error('Canvas revision changed during the read. Reload the canvas.');
     return page;
   }
-  const nodes=[];
-  for (const brief of first.nodes) {
+  let failed=false;
+  const results=await concurrent(first.nodes,4,async brief=>{
+    if(failed)throw Error('Canvas sync stopped after an earlier read failure.');
+    try {
     const detail = checked(await read({section:'node',nodeId:brief.id,limit:10000})).node;
     if (!detail || detail.id !== brief.id) throw Error('Missing Studio card '+brief.id);
     const card={...brief,...detail};
@@ -126,8 +121,12 @@ export async function loadStudio(call, id, cached) {
       }
       card.text=text;
     }
-    nodes.push(card);
-  }
+      return card;
+    } catch(error) {failed=true;throw error;}
+  });
+  const errors=results.filter(r=>!r.ok);
+  if(errors.length)throw Error(errors.map(r=>r.error).join('; '));
+  const nodes=results.map(r=>r.value);
   checked(await read({}));
   return normalize({id,title:first.title ?? first.name ?? cached?.title ?? 'Studio canvas',revision:first.revision,
     scenes:first.scenes,nodes,source:'Studio MCP revision '+first.revision,cached:cached?.id===id ? cached : null});
