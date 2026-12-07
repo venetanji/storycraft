@@ -108,6 +108,21 @@ function editArgs(p) {
 export async function workflowCommand(method,p,{local,withStudio}) {
   const {project}=await local('projects.get',{project_id:p.project_id});
   check(project.id===p.project_id,'Native project identity mismatch.');
+  if(method==='canvas.create') {
+    check(typeof p.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.operation_id),'Canvas creation requires a stable UUID operation_id.');
+    check(typeof p.title==='string'&&p.title.trim()&&p.title.length<=120,'Choose a canvas title of 1-120 characters.');
+    return withStudio(async call=>{
+      let created;
+      try {created=await call('create_canvas',{operationId:p.operation_id,title:p.title});}
+      catch(error){throw Error(`Canvas creation reply unavailable for ${p.operation_id}; preserve this identity and inspect before recovery. ${error.message}`);}
+      check(nonempty(created.projectId),'Incomplete creation receipt; preserve the operation identity.');
+      const result={project_id:p.project_id,canvas_id:created.projectId,operation_id:p.operation_id,created};
+      let loaded;
+      try {loaded=await loadStudio(call,created.projectId);}
+      catch(error){return {...result,cached:false,cache_error:error.message,recovery:'Canvas was created. Import or sync its existing ID; do not create a replacement.'};}
+      return cache(local,{...p,canvas_id:created.projectId},loaded,result);
+    },['create_canvas','read_canvas']);
+  }
   const board=project.board_library?.boards.find(b=>b.id===p.canvas_id);
   check(board,'Load this Studio canvas into the native project first.');
   if(method==='canvas.sync') {

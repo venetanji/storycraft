@@ -6,6 +6,11 @@ existing authenticated Studio connection internally; the operator does not need
 to alternate between a Storycraft tool and many direct Studio calls per shot.
 OAuth stays with that connection. No browser session or credential copy is used.
 
+Use `canvas.create` with a stable UUID and title for another experiment board.
+It creates and caches that exact Studio canvas without generation. Preserve the
+creation receipt if caching fails; recover the existing canvas ID instead of
+creating a replacement. The original project and canvases remain intact.
+
 ## Inspect a group once
 
 `canvas.inspect` accepts one loaded `canvas_id` and 1-8 explicit `node_ids`.

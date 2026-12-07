@@ -55,6 +55,23 @@ test('one inspection returns several targets and deduplicated exact image/audio 
   assert.equal(result.nodes[0].camera,'Slow push.');assert.equal(result.references.find(r=>r.kind==='audio').selections.audio.assetId,'exact-mp3');
   assert.equal(f.localCalls.filter(c=>c.name!=='projects.get').length,0);
 });
+test('canvas creation uses the saved UUID and caches only the acknowledged new board',async()=>{
+  const calls=[],localCalls=[];
+  const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},
+    withStudio:async(work,allowed)=>work(async(name,args)=>{assert.ok(allowed.includes(name));calls.push({name,args});return name==='create_canvas'?{projectId:'new-board'}:{projectId:'new-board',revision:0,title:'New',nodes:[],scenes:[]};})};
+  const id='1446b475-5276-4b94-bcc3-96ff4607910e';
+  const r=await workflowCommand('canvas.create',{project_id:'p',operation_id:id,title:'Night'},deps);
+  assert.equal(r.cached,true);assert.equal(r.canvas_id,'new-board');
+  assert.deepEqual(calls[0],{name:'create_canvas',args:{operationId:id,title:'Night'}});
+  assert.equal(localCalls[1].name,'canvas.import_board');assert.equal(localCalls[1].args.board.id,'new-board');
+});
+test('canvas creation refuses invalid identity before connecting and retains an acknowledged ID after read failure',async()=>{
+  let opens=0,creates=0;
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async work=>{opens++;return work(async name=>{if(name==='create_canvas'){creates++;return {projectId:'created-once'};}throw Error('read unavailable');});}};
+  const p={project_id:'p',operation_id:'1446b475-5276-4b94-bcc3-96ff4607910e',title:'Night'};
+  await assert.rejects(workflowCommand('canvas.create',{...p,operation_id:'not-a-uuid'},deps),/stable UUID/);assert.equal(opens,0);
+  const r=await workflowCommand('canvas.create',p,deps);assert.equal(r.cached,false);assert.equal(r.canvas_id,'created-once');assert.equal(creates,1);assert.match(r.recovery,/do not create a replacement/);
+});
 test('inspection rejects duplicate/excess targets without opening Studio',async()=>{
   const f=fixture();await assert.rejects(f.invoke('canvas.inspect',{node_ids:['v0','v0']}),/Duplicate/);
   await assert.rejects(f.invoke('canvas.inspect',{node_ids:Array.from({length:9},(_,i)=>'v'+i)}),/1-8/);assert.equal(f.opens,0);
