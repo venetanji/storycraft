@@ -988,7 +988,7 @@ impl App {
         self.ui.settings_tab = SettingsTab::Agent;
     }
 
-    fn is_graph_workspace(&self) -> bool {
+    pub(super) fn is_graph_workspace(&self) -> bool {
         (self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas)
         || (self.page == Page::Canvas && self.design.view == design_library::DesignView::Library && self.ui.story.graph)
     }
@@ -3181,7 +3181,7 @@ impl App {
 
     pub(super) fn storyboard(&mut self, ui: &mut egui::Ui) {
         let focused = self.ui.storyboard_view == StoryboardView::Generations;
-        ui.horizontal_wrapped(|ui| {
+        graph_header(ui, self.is_graph_workspace(), |ui| {
             if focused {
                 if action_row(
                     ui,
@@ -3223,8 +3223,6 @@ impl App {
                 }
             }
         });
-        ui.add_space(4.);
-        ui.separator();
         if self.ui.storyboard_view == StoryboardView::ProductionCanvas {
             if let Some(id) = self.active_board(true) {
                 self.draw_imported_board(ui, &id);
@@ -3233,6 +3231,8 @@ impl App {
             }
             return;
         }
+        ui.add_space(4.);
+        ui.separator();
         if self.ui.storyboard_view == StoryboardView::Board {
             self.storyboard_board(ui);
             return;
@@ -3876,6 +3876,11 @@ impl App {
                 }
             });
     }
+}
+
+pub(super) fn graph_header(ui: &mut egui::Ui, full_bleed: bool, contents: impl FnOnce(&mut egui::Ui)) {
+    let inset = if full_bleed { egui::Margin::symmetric(20, 8) } else { egui::Margin::ZERO };
+    egui::Frame::new().inner_margin(inset).show(ui, |ui| ui.horizontal_wrapped(contents));
 }
 
 #[cfg(test)]

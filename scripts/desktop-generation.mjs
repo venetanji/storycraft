@@ -1,11 +1,11 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {createReadStream} from 'node:fs';
-import {mkdir,readFile,stat,writeFile} from 'node:fs/promises';
+import {copyFile,mkdir,stat,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {command} from './storycraft-mcp.mjs';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
-import {saveOriginal} from './canvas-output-media.mjs';
+import {saveOriginal,savedOriginal} from './canvas-output-media.mjs';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sleep=ms=>new Promise(done=>setTimeout(done,ms));
@@ -65,13 +65,15 @@ async function importOutput({native,studio,root,projectId,prep,job,pause}) {
   let status=active, operation=active?.operation_id;
   if(active?.status==='importing')status=await native('generation.mcp_import',active.params);
   if(!active) {
+    const server=process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio';
+    if(!/^[a-zA-Z0-9_-]+$/.test(server))throw Error('Invalid Studio connection name.');
+    const cacheDir=join(root,'canvas-media',server,remote);
     const dir=join(root,'assets','.studio-downloads',prep,remote);
     await mkdir(dir,{recursive:true,mode:0o700});
-    let saved;
-    try {saved=JSON.parse(await readFile(join(dir,'original.json'),'utf8'));}
-    catch(e){if(e.code!=='ENOENT')throw e;}
-    if(!saved)saved=await studio(['get_asset','confirm_download'],call=>saveOriginal(call,remote,dir));
+    const cached=await savedOriginal(cacheDir,remote);
+    const saved=cached ?? await studio(['get_asset','confirm_download'],call=>saveOriginal(call,remote,dir));
     if(saved.assetId!==remote || saved.kind!==job.kind.toLowerCase() || !/^output\.(jpg|jpeg|png|webp|mp4|mov)$/.test(saved.file))throw Error('The downloaded output does not match the frozen request.');
+    if(cached)await copyFile(join(cacheDir,saved.file),join(dir,saved.file));
     const path=join(dir,saved.file), bytes=(await stat(path)).size;
     if(bytes!==saved.bytes || bytes===0)throw Error('The downloaded output size differs from the Studio record.');
     operation=randomUUID();
