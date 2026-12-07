@@ -413,6 +413,8 @@ pub struct Project {
     pub board_library: crate::board_library::BoardLibrary,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub scene_revisions: std::collections::BTreeMap<String, Vec<crate::storyworld::SceneRevision>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_audio: Vec<crate::sequence::AudioPlacement>,
 }
 impl Project {
     pub fn new(name: &str) -> Self {
@@ -433,6 +435,7 @@ impl Project {
             story_canvas: Default::default(),
             board_library: Default::default(),
             scene_revisions: Default::default(),
+            edit_audio: Vec::new(),
         }
     }
     pub fn normalize_scenes(&mut self) {
@@ -592,6 +595,7 @@ impl Project {
                 anyhow::bail!("Scene {} has an unknown location prompt", scene.title);
             }
         }
+        crate::sequence::validate_audio(self)?;
         self.validate_storyworld().map_err(anyhow::Error::msg)?;
         self.validate_canvas().map_err(anyhow::Error::msg)?;
         crate::continuity::validate_project(self)?;

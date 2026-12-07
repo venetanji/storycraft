@@ -1745,6 +1745,7 @@ impl eframe::App for App {
             self.last_save = Instant::now();
         }
         self.preview.finish_frame();
+        self.sequence_editor.mixer.finish_frame();
         self.concept_audio.preview.finish_frame();
         self.ui.canvas_media.player.finish_frame();
         ctx.request_repaint_after(Duration::from_millis(if self.play { 30 } else { 250 }));
