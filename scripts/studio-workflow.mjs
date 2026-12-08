@@ -5,6 +5,11 @@ import {exactBindings} from './desktop-generation.mjs';
 
 const check=(ok,message)=>{if(!ok)throw Error(message);};
 const nonempty=s=>typeof s==='string'&&s.length>0;
+const studioUuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const studioEditMethods=['canvas.preview_edits','canvas.apply_edits','canvas.select_outputs','canvas.add_concept_reference'];
+export function requireStudioOperationId(id) {
+  check(typeof id==='string'&&studioUuid.test(id),'A stable UUID operation_id is required for Studio Canvas.');
+}
 const selected=c=>Object.values(c.selections??{}).find(s=>s?.assetId)?.assetId??c.selected??null;
 const pair=v=>Array.isArray(v)&&v.length===2&&v.every(Number.isFinite);
 async function parallel(values,work) {
@@ -69,7 +74,6 @@ export function mergeBoardEdits(board,edits,revision,links=[]) {
 
 function editsFor(params,project,board) {
   const edits=params.edits;bounded(edits,30,'canvas edits');
-  check(nonempty(params.operation_id),'A stable operation_id is required.');
   check(Number.isInteger(params.base_revision)&&board.revision===params.base_revision,'Sync this canvas before editing its new revision.');
   check(Buffer.byteLength(JSON.stringify(params))<240*1024,'Canvas edit request exceeds limit.');
   for(const e of edits) {
@@ -110,6 +114,9 @@ function editArgs(p) {
 }
 
 export async function workflowCommand(method,p,{local,withStudio}) {
+  if(method==='canvas.create') {
+    check(typeof p.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.operation_id),'Canvas creation requires a stable UUID operation_id.');
+  } else if(studioEditMethods.includes(method)) requireStudioOperationId(p.operation_id);
   const {project}=await local('projects.get',{project_id:p.project_id});
   check(project.id===p.project_id,'Native project identity mismatch.');
   if(method==='studio.inspect') {
@@ -153,7 +160,7 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     },['read_canvas',...(p.latest_run?['get_canvas_run']:[])]);
   }
   if(method==='canvas.load') {
-    check(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(p.canvas_id??''),'Choose an exact Studio canvas UUID.');
+    check(studioUuid.test(p.canvas_id??''),'Choose an exact Studio canvas UUID.');
     check(nonempty(p.operation_id),'A stable operation_id is required.');
     const prior=project.board_library?.boards.find(b=>b.id===p.canvas_id);
     return withStudio(async call=>{
@@ -162,7 +169,6 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     },['read_canvas']);
   }
   if(method==='canvas.create') {
-    check(typeof p.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.operation_id),'Canvas creation requires a stable UUID operation_id.');
     check(typeof p.title==='string'&&p.title.trim()&&p.title.length<=120,'Choose a canvas title of 1-120 characters.');
     return withStudio(async call=>{
       let created;
@@ -193,7 +199,6 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     const alias=concept?.reference_name?.trim()?concept.reference_name:
       (concept?.title??'').replace(/[^a-zA-Z0-9]/gu,'-').toLowerCase().replace(/^-+|-+$/g,'').slice(0,32);
     check(asset?.sha256&&/^[a-z0-9][a-z0-9_-]{0,31}$/.test(alias??''),'Choose a concept with a selected, Studio-bound image and a valid reference handle.');
-    check(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(p.operation_id??''),'A stable UUID operation_id is required.');
     return withStudio(async call=>{
       const outline=await call('read_canvas',{projectId:p.canvas_id});
       check(outline.projectId===p.canvas_id&&Number.isInteger(outline.revision)&&Array.isArray(outline.nodes),'Incomplete Studio canvas revision.');
@@ -299,7 +304,7 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     },method==='canvas.preview_edits'?['preview_canvas_edits']:['update_canvas']);
   }
   if(method==='canvas.select_outputs') {
-    bounded(p.selections,8,'output selections');check(nonempty(p.operation_id),'A stable operation_id is required.');
+    bounded(p.selections,8,'output selections');
     check(new Set(p.selections.map(s=>s.node_id)).size===p.selections.length,'Duplicate selection target.');
     return withStudio(async call=>{
       const memo=new Map(),cachedCall=(name,args)=>{

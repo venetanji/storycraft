@@ -6,6 +6,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {workflowCommand,mergeBoardEdits} from './studio-workflow.mjs';
 
+const editOperationId='1446B475-5276-4B94-BCC3-96FF4607910E';
+
 function fixture({count=2,loseReply=false,cacheFails=false,failRead=false}={}) {
   const group={id:'g',name:'Sea',position:{x:100,y:200},size:{width:1200,height:900},inputs:[]};
   const sheet={id:'sheet',kind:'image',name:'Klaus sheet',alias:'klaus',scene:'g',position:{x:10,y:10},inputs:[],supplied:true,selections:{image:{assetId:'exact-sheet'}}};
@@ -163,11 +165,24 @@ test('latest run is an explicit unbound candidate and never records or resubmits
   assert.equal(r.latest_run_candidate.run.id,'run');assert.match(r.recovery_note,/No receipt was rebound/);assert.equal(r.references.length,0);
   assert.deepEqual(f.localCalls.map(c=>c.name),['projects.get']);
 });
+test('Canvas writes reject malformed operation UUIDs before native or Studio calls',async()=>{
+  const f=fixture();
+  for(const method of ['canvas.create','canvas.add_concept_reference','canvas.preview_edits','canvas.apply_edits','canvas.select_outputs']) {
+    for(const operation_id of [undefined,editOperationId+':retry']) {
+      await assert.rejects(f.invoke(method,{operation_id}),/stable UUID operation_id/);
+    }
+  }
+  assert.equal(f.opens,0);
+  assert.deepEqual(f.calls,[]);
+  assert.deepEqual(f.localCalls,[]);
+});
 test('a reviewed multi-card edit applies once and updates native cache without a full reload',async()=>{
-  const f=fixture(),original=structuredClone(f.project.shots),params={base_revision:1,operation_id:'edit',edits:f.edits()};
+  const f=fixture(),original=structuredClone(f.project.shots),params={base_revision:1,operation_id:editOperationId,edits:f.edits()};
   const preview=await f.invoke('canvas.preview_edits',params);assert.equal(f.project.board_library.boards[0].revision,1);
   const result=await f.invoke('canvas.apply_edits',{...params,proposal_hash:preview.proposal_hash});
   assert.equal(result.cached,true);assert.equal(f.opens,2);assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);
+  assert.deepEqual(f.calls.map(c=>c.args.operationId),[editOperationId,editOperationId]);
+  assert.equal(f.localCalls.find(c=>c.name==='canvas.import_board').args.operation_id,editOperationId+':cache');
   assert.equal(f.calls.filter(c=>c.name==='read_canvas').length,0);
   const card=f.project.board_library.boards[0].cards.find(c=>c.id==='v0');
   assert.equal(card.text,'@klaus waits. Dialogue from @dialogue.');assert.equal(card.selected_asset,'old-0');
@@ -175,7 +190,7 @@ test('a reviewed multi-card edit applies once and updates native cache without a
   assert.deepEqual(f.project.shots,original);
 });
 test('stale native revisions, missing proposal hash and cleared selections fail before write',async()=>{
-  const f=fixture(),params={base_revision:0,operation_id:'edit',edits:f.edits(),proposal_hash:'exact-proposal'};
+  const f=fixture(),params={base_revision:0,operation_id:editOperationId,edits:f.edits(),proposal_hash:'exact-proposal'};
   await assert.rejects(f.invoke('canvas.apply_edits',params),/Sync/);
   await assert.rejects(f.invoke('canvas.apply_edits',{...params,base_revision:1,proposal_hash:''}),/proposal_hash/);
   await assert.rejects(f.invoke('canvas.preview_edits',{...params,base_revision:1,edits:[{type:'select',id:'v0',selection:null}]}),/confirm_removal/);
@@ -183,43 +198,43 @@ test('stale native revisions, missing proposal hash and cleared selections fail 
 });
 test('the live Studio limit permits thirty edits and rejects thirty-one before connecting',async()=>{
   const f=fixture({count:31}),edits=f.videos.map(v=>({type:'put_card',card:{...v,prompt:'@klaus waits.'}}));
-  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'thirty',edits:edits.slice(0,30)});
+  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:editOperationId,edits:edits.slice(0,30)});
   assert.equal(f.opens,1);
-  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'too-many',edits}),/1-30/);
+  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:editOperationId,edits}),/1-30/);
   assert.equal(f.opens,1);
 });
 test('a full Studio board fails locally without deleting existing cards or opening a client',async()=>{
   const f=fixture({count:97}),add=i=>({type:'put_card',card:{id:'new-'+i,kind:'text',name:'Note',text:'Study',position:{x:10,y:20},inputs:[]}});
-  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'one-more',edits:[add(0)]});
+  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:editOperationId,edits:[add(0)]});
   assert.equal(f.opens,1);
-  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'full',edits:[add(0),add(1)]}),/100-card limit/);
+  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:editOperationId,edits:[add(0),add(1)]}),/100-card limit/);
   assert.equal(f.opens,1);assert.equal(f.project.board_library.boards[0].cards.length,99);
 });
 test('lost edit reply preserves uncertainty and does not mutate native cache or retry',async()=>{
-  const f=fixture({loseReply:true});await assert.rejects(f.invoke('canvas.apply_edits',{base_revision:1,operation_id:'frozen-edit',edits:f.edits(),proposal_hash:'exact-proposal'}),/frozen-edit.*no retry/i);
+  const f=fixture({loseReply:true});await assert.rejects(f.invoke('canvas.apply_edits',{base_revision:1,operation_id:editOperationId,edits:f.edits(),proposal_hash:'exact-proposal'}),new RegExp(editOperationId+'.*no retry','i'));
   assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);assert.equal(f.localCalls.filter(c=>c.name==='canvas.import_board').length,0);
   assert.equal(f.project.board_library.boards[0].revision,1);
 });
 test('accepted edit followed by failed cache import returns an honest sync-only recovery',async()=>{
-  const f=fixture({cacheFails:true}),r=await f.invoke('canvas.apply_edits',{base_revision:1,operation_id:'edit',edits:f.edits(),proposal_hash:'exact-proposal'});
+  const f=fixture({cacheFails:true}),r=await f.invoke('canvas.apply_edits',{base_revision:1,operation_id:editOperationId,edits:f.edits(),proposal_hash:'exact-proposal'});
   assert.equal(r.cached,false);assert.equal(r.revision,2);assert.match(r.recovery,/do not submit the edit again/);
   assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);
 });
 test('bulk output selection verifies each node, coalesces its run and uses one provider edit',async()=>{
-  const f=fixture(),old=structuredClone(f.project.shots),r=await f.invoke('canvas.select_outputs',{operation_id:'choose',selections:[{node_id:'v0',run_id:'run',asset_id:'new-0'},{node_id:'v1',run_id:'run',asset_id:'new-1'}]});
+  const f=fixture(),old=structuredClone(f.project.shots),r=await f.invoke('canvas.select_outputs',{operation_id:editOperationId,selections:[{node_id:'v0',run_id:'run',asset_id:'new-0'},{node_id:'v1',run_id:'run',asset_id:'new-1'}]});
   assert.equal(r.cached,true);assert.equal(f.opens,1);assert.equal(f.calls.filter(c=>c.name==='get_canvas_run').length,1);
   assert.equal(f.calls.filter(c=>c.name==='preview_canvas_edits').length,1);assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,1);
   assert.equal(f.localCalls.filter(c=>c.name==='canvas.import_board').length,1);assert.deepEqual(f.project.shots,old);
   assert.deepEqual(f.project.board_library.boards[0].cards.filter(c=>c.kind==='video').map(c=>c.selected_asset),['new-0','new-1']);
 });
 test('cross-node and unfinished outputs cannot be selected',async()=>{
-  const f=fixture();await assert.rejects(f.invoke('canvas.select_outputs',{operation_id:'choose',selections:[{node_id:'v0',run_id:'run',asset_id:'new-1'}]}),/not an output/);
+  const f=fixture();await assert.rejects(f.invoke('canvas.select_outputs',{operation_id:editOperationId,selections:[{node_id:'v0',run_id:'run',asset_id:'new-1'}]}),/not an output/);
   f.runs.get('run').run.steps[0].state='submitted';
-  await assert.rejects(f.invoke('canvas.select_outputs',{operation_id:'choose',selections:[{node_id:'v0',run_id:'run',asset_id:'new-0'}]}),/not completed/);
+  await assert.rejects(f.invoke('canvas.select_outputs',{operation_id:editOperationId,selections:[{node_id:'v0',run_id:'run',asset_id:'new-0'}]}),/not completed/);
   assert.equal(f.calls.filter(c=>c.name==='update_canvas').length,0);
 });
 test('native links must exist in the explicit project',async()=>{
-  const f=fixture();await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'edit',edits:f.edits(),links:[{node_id:'v0',shot_id:'foreign'}]}),/another project/);assert.equal(f.opens,0);
+  const f=fixture();await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:editOperationId,edits:f.edits(),links:[{node_id:'v0',shot_id:'foreign'}]}),/another project/);assert.equal(f.opens,0);
 });
 test('scene moves preserve relative positions, native media links and selection geometry',()=>{
   const f=fixture(),b=mergeBoardEdits(f.board,[{type:'put_scene',scene:{id:'g',name:'Moved sea',position:{x:500,y:600},size:{width:1200,height:900},inputs:[]}}],2);

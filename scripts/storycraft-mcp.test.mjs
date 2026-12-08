@@ -40,6 +40,15 @@ test('socket adapter preserves method, params and operation identity', async () 
   });
 });
 
+test('single-node runs reject a suffixed Studio operation UUID before lookup or dispatch',async()=>{
+  await fixture(async(socket,requests)=>{
+    await assert.rejects(command('canvas.run_node',{
+      project_id:'fixture',operation_id:'11111111-1111-4111-8111-111111111111:retry',confirm:true
+    },socket),/stable UUID operation_id/);
+    assert.equal(requests.length,0);
+  });
+});
+
 test('oversized requests fail before connecting', async () => {
   await assert.rejects(command('nodes.update', { prompt: 'x'.repeat(256 * 1024) }, '/not-a-socket'), /256 KiB/);
 });
@@ -208,12 +217,25 @@ lines.on('line',line=>{
       const inspect=await client.callTool({name:'storycraft_canvas_inspect',arguments:{project_id:'project',canvas_id:'board',node_ids:['shot'],previews:[{node_id:'sheet',asset_id:'chosen-sheet'}]}});
       assert.equal(inspect.isError,undefined,JSON.stringify(inspect));assert.equal(inspect.structuredContent.references[0].selections.image.assetId,'chosen-sheet');
       assert.equal(inspect.content.filter(c=>c.type==='image').length,1);assert.equal(inspect.structuredContent.preview_content,undefined);
-      const params={project_id:'project',canvas_id:'board',base_revision:1,operation_id:'stable-edit',edits:[{type:'put_card',card:{...raw.nodes[1],prompt:'@cast grips the rail.'}}]};
+      const params={project_id:'project',canvas_id:'board',base_revision:1,operation_id:'11111111-1111-4111-8111-111111111111',edits:[{type:'put_card',card:{...raw.nodes[1],prompt:'@cast grips the rail.'}}]};
+      const invalid={...params,operation_id:params.operation_id+':retry'};
+      const invalidPreview=await client.callTool({name:'storycraft_canvas_preview_edits',arguments:invalid});
+      assert.equal(invalidPreview.isError,true);
+      assert.match(invalidPreview.content[0].text,/UUID/);
+      const invalidApply=await client.callTool({name:'storycraft_command',arguments:{
+        method:'canvas.apply_edits',params:{...invalid,proposal_hash:'reviewed'}
+      }});
+      assert.equal(invalidApply.isError,true);
+      assert.match(invalidApply.content[0].text,/UUID/);
       const preview=await client.callTool({name:'storycraft_canvas_preview_edits',arguments:params});assert.equal(preview.isError,undefined,JSON.stringify(preview));
       const apply=await client.callTool({name:'storycraft_canvas_apply_edits',arguments:{...params,proposal_hash:preview.structuredContent.proposal_hash}});assert.equal(apply.isError,undefined,JSON.stringify(apply));assert.equal(apply.structuredContent.cached,true);
       const card=project.board_library.boards[0].cards.find(c=>c.id==='shot');assert.equal(card.text,'@cast grips the rail.');assert.equal(card.selected_asset,'prior-take');assert.equal(card.local_shot,'native-shot');assert.equal(card.runs[0].run_id,'prior-run');
       assert.equal(project.shots[0].video_asset,'keep-local');assert.equal(requests.filter(r=>r.method==='canvas.import_board').length,1);
       const calls=(await readFile(log,'utf8')).trim().split('\n').map(JSON.parse);
+      assert.deepEqual(calls.filter(c=>['preview_canvas_edits','update_canvas'].includes(c.tool))
+        .map(c=>[c.tool,c.args.operationId]),[
+        ['preview_canvas_edits',params.operation_id],['update_canvas',params.operation_id]
+      ]);
       assert.deepEqual(calls.filter(c=>c.args.transferableDownload).map(c=>c.args.assetId),[missingId]);
       assert.equal(calls.filter(c=>c.tool==='read_canvas').length,4);assert.equal(calls.filter(c=>c.tool==='update_canvas').length,1);assert.ok(!calls.some(c=>['generate','run_canvas'].includes(c.tool)));
     } finally {await client.close();}
@@ -250,6 +272,14 @@ test('bulk authoring tools expose bounded scopes and explicit revision/proposal 
   const select=tools.find(t=>t.name==='storycraft_canvas_select_outputs').inputSchema;
   assert.equal(select.properties.selections.maxItems,8);
   assert.ok(tools.some(t=>t.name==='storycraft_canvas_sync'));
+});
+
+test('Canvas schemas require UUIDs for Studio operations and retain native string IDs',()=>{
+  const operationId = name=>tools.find(t=>t.name==='storycraft_'+name).inputSchema.properties.operation_id;
+  for(const name of ['canvas_create','canvas_add_concept_reference','canvas_preview_edits','canvas_apply_edits',
+    'canvas_select_outputs','canvas_run_node']) assert.equal(operationId(name).format,'uuid',name);
+  for(const name of ['canvas_load','canvas_sync','canvas_import_board','canvas_recover_run','canvas_run_batch',
+    'concepts_create']) assert.equal(operationId(name).format,undefined,name);
 });
 
 test('Library download batch advertises strict exact IDs, per-item limits and bounded concurrency',()=>{
