@@ -209,6 +209,25 @@ export async function libraryInspect({project_id, items}, {local, withStudio}) {
   }, scopes);
 }
 
+function downloadDiagnostic(error, method) {
+  const detail = error?.message ?? '';
+  const code = error?.code;
+  const status = Number(error?.status ?? error?.statusCode ?? code);
+  if (code === 'insufficient_scope' || /\binsufficient[ _-]+scope\b/i.test(detail))
+    return 'The configured Studio connection lacks the media:download scope for Library originals.';
+  if (status === 401 || /\b401\b|unauthori[sz]ed|sign-in required/i.test(detail))
+    return 'Studio did not authorize this download for the configured connection.';
+  if (status === 403 || /\b403\b|forbidden|permission denied/i.test(detail))
+    return 'Studio denied access to this Library original.';
+  if ([429,500,502,503,504].includes(status) || /\b(?:429|500|502|503|504)\b|timed? out|temporarily unavailable/i.test(detail) ||
+      ['ETIMEDOUT','ECONNRESET','EAI_AGAIN'].includes(code))
+    return 'Studio could not serve this download temporarily. Retry the same asset after a pause.';
+  if (error instanceof SyntaxError) return 'Studio returned an unreadable download response.';
+  return method === 'confirm_download'
+    ? 'Studio could not confirm the saved download. Retry the same asset to reconcile its receipt.'
+    : 'Studio could not provide this Library original.';
+}
+
 export async function libraryDownload({project_id, asset_id, max_bytes},
     {local, withStudio, root, server, fetchBytes = fetch}) {
   const assetId = identifier(asset_id, true);
@@ -229,7 +248,7 @@ export async function libraryDownload({project_id, asset_id, max_bytes},
   const saved = cached ?? await withStudio(call => saveOriginal(async (name, args) => {
     let reply;
     try { reply = await call(name, args); }
-    catch { throw Error('Studio could not provide or confirm this asset download.'); }
+    catch (error) { throw Error(downloadDiagnostic(error, name)); }
     if (name === 'get_asset') {
       check(reply?.id === assetId && ['audio','image','video'].includes(reply.kind),
         'Studio returned a different asset identity or unsupported media kind.');

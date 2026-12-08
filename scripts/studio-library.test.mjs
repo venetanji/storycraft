@@ -419,7 +419,8 @@ test('Library download verifies pending bytes before reconciling confirmation', 
   const f = await downloadFixture(t);
   const confirm = f.behavior.confirm;
   f.behavior.confirm = async () => { throw Error('Interrupted confirmation at '+signed); };
-  await assert.rejects(libraryDownload(f.params,f.deps), {message:'Studio could not provide or confirm this asset download.'});
+  await assert.rejects(libraryDownload(f.params,f.deps),
+    {message:'Studio could not confirm the saved download. Retry the same asset to reconcile its receipt.'});
   const pending = join(f.cache,'pending.json');
   const original = join(f.cache,'output.mp3');
   const held = JSON.parse(await readFile(pending,'utf8'));
@@ -454,4 +455,22 @@ test('Library download refuses a symlink out of the standard cache', async t => 
   await assert.rejects(libraryDownload(f.params,f.deps), /cache must resolve inside/);
   assert.deepEqual(await readdir(outside), []);
   assert.equal(f.calls.length, 0);
+});
+
+test('Library download reports safe scope, auth, permission, temporary and response failures', async t => {
+  const f = await downloadFixture(t);
+  const privateDetail = ' https://private.invalid/?signed=token Authorization: Bearer secret-header-value';
+  for (const [error, message] of [
+    [Error('Insufficient scope'+privateDetail), 'The configured Studio connection lacks the media:download scope for Library originals.'],
+    [Object.assign(Error(privateDetail), {status:401}), 'Studio did not authorize this download for the configured connection.'],
+    [Error('403 Forbidden'+privateDetail), 'Studio denied access to this Library original.'],
+    [Object.assign(Error(privateDetail), {code:'ECONNRESET'}), 'Studio could not serve this download temporarily. Retry the same asset after a pause.'],
+    [new SyntaxError(privateDetail), 'Studio returned an unreadable download response.'],
+    [Error(privateDetail), 'Studio could not provide this Library original.'],
+  ]) {
+    f.behavior.get = async () => { throw error; };
+    await assert.rejects(libraryDownload(f.params,f.deps), {message});
+  }
+  assert(f.calls.every(([name]) => name === 'get_asset'));
+  assert.deepEqual(await readdir(f.cache), ['download-id']);
 });
