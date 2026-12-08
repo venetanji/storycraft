@@ -40,6 +40,14 @@ by the eight approved targets; completion does not create more jobs. Unknown
 acceptance holds its dispatch slot until reconciled. The native owner enforces
 the dispatch cap even when two clients try to resume the same batch.
 
+Within one adapter process, the batch adapter dispatches one paid request at
+a time per Canvas, in the approved node order for that Canvas. Free slots go
+to other ready canvases.
+The next submission can start after the previous call returns, so several
+accepted jobs on the same Canvas can render concurrently. This is conservative
+Canvas write ordering based on uncertain submission replies observed during
+production. The cause of those replies remains unverified.
+
 ## References and dependencies
 
 Choose exact nodes from boards loaded into this native project. Each quote must

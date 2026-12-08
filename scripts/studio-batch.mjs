@@ -17,6 +17,29 @@ export async function concurrent(items,limit,work) {
   }));
   return results;
 }
+
+const canvasWriters = new Map();
+async function dispatchByCanvas(entries, concurrency, work) {
+  const queue = [...entries];
+  const active = new Set();
+  while (queue.length) {
+    // An earlier node waiting for its canvas leaves capacity for other canvases.
+    const index = queue.findIndex(entry => !canvasWriters.has(entry.canvas_id));
+    if (index < 0 || active.size >= concurrency || canvasWriters.size >= 8) {
+      await Promise.race(active.size >= concurrency ? active : canvasWriters.values());
+      continue;
+    }
+    const [entry] = queue.splice(index, 1);
+    const task = Promise.resolve().then(() => work(entry)).catch(() => {}).finally(() => {
+      canvasWriters.delete(entry.canvas_id);
+      active.delete(task);
+    });
+    canvasWriters.set(entry.canvas_id, task);
+    active.add(task);
+  }
+  await Promise.all(active);
+}
+
 function validateTargets(project,targets) {
   check(Array.isArray(targets)&&targets.length>0&&targets.length<=8,'Choose 1-8 independent canvas nodes.');
   const seen=new Set();
@@ -91,7 +114,7 @@ export async function batchCommand(method,params,{local,withStudio}) {
     if(pending.length) await withStudio(async call=>{
       for(let wave=0;pending.length&&wave<8;wave++) {
         let claimed=0;
-        await concurrent(pending,concurrency,async e=>{
+        await dispatchByCanvas(pending,concurrency,async e=>{
           let dispatching=false;
           try {
             const result=await operate(call,{projectId:e.canvas_id,nodeId:e.node_id,action:'run',

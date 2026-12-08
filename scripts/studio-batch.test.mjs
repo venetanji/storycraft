@@ -2,14 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {batchCommand} from './studio-batch.mjs';
 
-function fixture(count=4,{loseReply}={}) {
+function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=2,observe}={}) {
   const nodes=Array.from({length:count},(_,i)=>({id:'n'+i,name:'Shot '+i,kind:'video',inputs:['sheet'],supplied:false,
     prompt:'@cast holds the rail.',camera:'Slow push.',videoSettings:{model:'flux-3-omni',resolution:'uhd',speed:'quality'},
     selections:{video:{assetId:'accepted-'+i}}}));
-  const project={id:'p',board_library:{boards:[{id:'b',cards:nodes}]}};
-  const targets=nodes.map(n=>({canvas_id:'b',node_id:n.id}));
+  const targets=nodes.map((node,i)=>({canvas_id:canvases[i],node_id:node.id}));
+  const project={id:'p',board_library:{boards:[...new Set(canvases)].map(id=>({
+    id,cards:nodes.filter((_,i)=>canvases[i]===id),
+  }))}};
   const entries=[];const calls=[];const runs=new Map();
-  let now=1_000_000, opens=0,active=0,peak=0,preparedSnapshot;
+  const active=new Set();
+  let now=1_000_000, opens=0,peak=0,preparedSnapshot;
   function state() {return structuredClone({project_id:'p',batch_id:'batch',entries,now_ms:now});}
   async function local(name,args) {
     calls.push({local:name,args:structuredClone(args)});
@@ -49,20 +52,23 @@ function fixture(count=4,{loseReply}={}) {
   }
   async function studio(name,args) {
     calls.push({studio:name,args:structuredClone(args)});
-    if(name==='read_canvas') return {projectId:'b',revision:1,node:structuredClone(nodes.find(n=>n.id===args.nodeId))};
-    if(name==='quote_canvas') return {projectId:'b',revision:1,quote:'quote/'+args.target,credits:1,readyCredits:1,waiting:0,
+    if(name==='read_canvas') return {projectId:args.projectId,revision:1,node:structuredClone(nodes.find(n=>n.id===args.nodeId))};
+    if(name==='quote_canvas') return {projectId:args.projectId,revision:1,quote:'quote/'+args.target,credits:1,readyCredits:1,waiting:0,
       steps:[{key:args.target,state:'pending'}]};
     if(name==='run_canvas') {
       const e=entries.find(e=>e.run.operation===args.operationId);
       assert.equal(e.run.status,'submission_unknown','paid call requires a saved uncertainty record');
+      assert.equal(args.projectId,e.canvas_id);
       assert.equal(args.target,e.node_id+':video');
       assert.equal(args.operationId,e.run.operation);
       assert.equal(args.fresh,true);assert.equal(args.maxCredits,1);
-      active++;peak=Math.max(peak,active);
-      await new Promise(resolve=>setTimeout(resolve,15));
-      active--;
+      assert.ok(!active.has(e.canvas_id),'synthetic provider rejects simultaneous writes to one canvas');
+      active.add(e.canvas_id);peak=Math.max(peak,active.size);
+      observe?.(1);
+      try {await new Promise(resolve=>setTimeout(resolve,15));}
+      finally {active.delete(e.canvas_id);observe?.(-1);}
       const id='run-'+e.node_id;
-      runs.set(id,{projectId:'b',run:{id,state:'active',steps:[{key:args.target,state:'submitted',requestId:'request-'+e.node_id,outputIds:[]}]}});
+      runs.set(id,{projectId:e.canvas_id,run:{id,state:'active',steps:[{key:args.target,state:'submitted',requestId:'request-'+e.node_id,outputIds:[]}]}});
       if(e.node_id===loseReply)throw Error('accepted, response lost');
       return {run:{id,state:'active'}};
     }
@@ -70,21 +76,49 @@ function fixture(count=4,{loseReply}={}) {
     assert.fail(name);
   }
   const deps={local,withStudio:async work=>{opens++;return work(studio);}};
-  const quote=()=>batchCommand('canvas.quote_batch',{project_id:'p',targets,concurrency:2},deps);
+  const quote=()=>batchCommand('canvas.quote_batch',{project_id:'p',targets,concurrency},deps);
   const run=approved=>batchCommand('canvas.run_batch',{project_id:'p',operation_id:'batch',confirm:true,approved_batch:approved},deps);
   const status=extra=>batchCommand('canvas.batch_status',{project_id:'p',batch_id:'batch',...extra},deps);
   return {quote,run,status,deps,targets,entries,calls,runs,nodes,get opens(){return opens;},get peak(){return peak;},advance(ms){now+=ms;}};
 }
 
-test('one confirmed batch reuses a connection, overlaps submissions and caps in-flight calls',async()=>{
-  const f=fixture(8);const before=structuredClone(f.nodes);const q=await f.quote();
+test('a confirmed batch orders writes per canvas and overlaps independent canvases without starving them',async()=>{
+  const f=fixture(8,{canvases:['b','b','b','c','d','b','c','d']});
+  const before=structuredClone(f.nodes);const q=await f.quote();
   assert.equal(q.entries.length,8);assert.equal(q.maxCredits,8);assert.equal(f.opens,1);
   const result=await f.run(q);
   assert.equal(f.opens,2);assert.equal(f.peak,2);assert.equal(result.total,8);
   assert.equal(result.counts.active,8);
   assert.deepEqual(f.nodes,before,'references, settings and selections are not edited');
-  assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,8);
+  const writes=f.calls.filter(c=>c.studio==='run_canvas').map(c=>c.args);
+  assert.equal(writes.length,8);
+  assert.deepEqual(writes.slice(0,2).map(args=>args.target),['n0:video','n3:video']);
+  for(const [canvas,expected] of [
+    ['b',['n0:video','n1:video','n2:video','n5:video']],
+    ['c',['n3:video','n6:video']],
+    ['d',['n4:video','n7:video']],
+  ])assert.deepEqual(writes.filter(args=>args.projectId===canvas).map(args=>args.target),expected);
   assert.ok(f.calls.findIndex(c=>c.local==='canvas.batch_prepare')<f.calls.findIndex(c=>c.studio==='run_canvas'));
+});
+test('concurrent resumes keep one paid request at a time on one canvas',async()=>{
+  const f=fixture(4,{concurrency:4});
+  const quote=await f.quote();
+  await Promise.all([f.run(quote),f.run(quote)]);
+  const result=await f.status();
+  assert.equal(f.peak,1);
+  assert.equal(result.counts.active,4,'accepted renders can remain active together');
+  assert.deepEqual(f.calls.filter(c=>c.studio==='run_canvas').map(c=>c.args.target),
+    ['n0:video','n1:video','n2:video','n3:video']);
+});
+test('concurrent batches share the global limit of eight active submissions',async()=>{
+  let active=0, peak=0;
+  const observe=change=>{active+=change;peak=Math.max(peak,active);};
+  const fixtures=['first','second'].map(prefix=>fixture(8,{concurrency:8,observe,
+    canvases:Array.from({length:8},(_,index)=>prefix+'-'+index)}));
+  const quotes=await Promise.all(fixtures.map(f=>f.quote()));
+  const results=await Promise.all(fixtures.map((f,index)=>f.run(quotes[index])));
+  assert.equal(peak,8);
+  assert.deepEqual(results.map(result=>result.counts.active),[8,8]);
 });
 test('replay reads current journal, never rebuys accepted or ambiguous work, and siblings finish',async()=>{
   const f=fixture(4,{loseReply:'n1'});const q=await f.quote();
