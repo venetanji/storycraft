@@ -39,6 +39,7 @@ function fixture(count=4,{loseReply}={}) {
       return {due};
     }
     if(name==='canvas.batch_record') {
+      assert.notEqual(args.status,'pending','native pending is reserved for an unclaimed operation');
       if(args.unavailable)e.run.batch.error='unavailable';
       else {e.run.run_id=args.run_id;e.run.status=args.status;e.run.outputs=args.outputs;e.run.batch.error='';}
       e.run.batch.next_check_ms=now+30_000;
@@ -94,6 +95,27 @@ test('replay reads current journal, never rebuys accepted or ambiguous work, and
   // A known provider "pending" state also stays out of the dispatch pool.
   f.entries[0].run.status='pending';await f.run(q);
   assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,4);
+});
+test('a known pending Studio run retains its identity without re-entering the dispatch pool',async()=>{
+  const f=fixture(1),original=f.deps.withStudio;
+  f.deps.withStudio=(work,tools)=>original(call=>work(async(name,args)=>{
+    const result=await call(name,args);
+    return name==='run_canvas'?{run:{...result.run,state:'pending'}}:result;
+  }),tools);
+  const q=await f.quote(),first=await f.run(q);
+  assert.equal(first.entries[0].run_id,'run-n0');
+  assert.equal(first.entries[0].status,'submitted');
+  assert.equal(first.recovery_required,false);
+  await f.run(q);
+  assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,1);
+  f.runs.get('run-n0').run.state='pending';
+  f.runs.get('run-n0').run.steps[0].state='pending';
+  delete f.runs.get('run-n0').run.steps[0].requestId;
+  f.advance(30_000);
+  const pending=await f.status();
+  assert.equal(pending.entries[0].run_id,'run-n0');
+  assert.equal(pending.entries[0].status,'submitted');
+  assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,1);
 });
 test('batch status uses cache before its deadline and one concurrent refresh for due runs',async()=>{
   const f=fixture();await f.run(await f.quote());const opens=f.opens;

@@ -68,7 +68,7 @@ export function mergeBoardEdits(board,edits,revision,links=[]) {
 }
 
 function editsFor(params,project,board) {
-  const edits=params.edits;bounded(edits,64,'canvas edits');
+  const edits=params.edits;bounded(edits,30,'canvas edits');
   check(nonempty(params.operation_id),'A stable operation_id is required.');
   check(Number.isInteger(params.base_revision)&&board.revision===params.base_revision,'Sync this canvas before editing its new revision.');
   check(Buffer.byteLength(JSON.stringify(params))<240*1024,'Canvas edit request exceeds limit.');
@@ -86,6 +86,7 @@ function editsFor(params,project,board) {
     if(l.concept_id)check(project.nodes.some(n=>n.id===l.concept_id&&n.concept_kind),'Native concept belongs to another project.');
   }
   const proposed=mergeBoardEdits(board,edits,params.base_revision+1,links);
+  check(proposed.cards.length<=100,"Canvas exceeds Studio's 100-card limit. Use another loaded canvas for additional studies.");
   check(Buffer.byteLength(JSON.stringify(proposed))<240*1024,'Updated canvas exceeds native cache limit.');
   return proposed;
 }
@@ -93,11 +94,14 @@ function editsFor(params,project,board) {
 async function cache(local,params,board,result) {
   try {
     await local('canvas.import_board',{project_id:params.project_id,operation_id:params.operation_id+':cache',board,
+      ...(params.concept===true?{concept:true}:{}),
       ...(params.episode?{episode:params.episode}:{})});
     return {...result,cached:true};
   } catch(error) {
     return {...result,cached:false,cache_error:error.message,
-      recovery:'Studio edit is applied. Use canvas.sync to refresh the cache; do not submit the edit again.'};
+      recovery:result.loaded===true
+        ?'Studio was read without changes. Load the same canvas ID again to recover its native cache.'
+        :'Studio edit is applied. Use canvas.sync to refresh the cache; do not submit the edit again.'};
   }
 }
 function editArgs(p) {
@@ -108,6 +112,69 @@ function editArgs(p) {
 export async function workflowCommand(method,p,{local,withStudio}) {
   const {project}=await local('projects.get',{project_id:p.project_id});
   check(project.id===p.project_id,'Native project identity mismatch.');
+  if(method==='studio.inspect') {
+    bounded(p.requests,8,'Studio metadata requests');
+    check(new Set(p.requests.map(r=>r.id)).size===p.requests.length&&p.requests.every(r=>nonempty(r.id)),'Choose distinct metadata request IDs.');
+    const requests=p.requests.map(r=>{
+      const limit=r.limit??20;check(Number.isInteger(limit)&&limit>=1&&limit<=25,'Metadata limit must be 1-25.');
+      check(r.media_kind==null||['image','video','audio'].includes(r.media_kind),'Invalid media kind.');
+      const page={limit,...(r.cursor?{cursor:r.cursor}:{}),...(r.media_kind?{kind:r.media_kind}:{})};
+      if(r.kind==='canvases')return {...r,tool:'list_canvases',args:{limit,...(r.cursor?{before:r.cursor}:{})}};
+      if(r.kind==='models')return {...r,tool:'list_models',args:{}};
+      if(r.kind==='active')return {...r,tool:'list_generations',args:{...page,state:'running'}};
+      if(r.kind==='recent')return {...r,tool:'list_generations',args:page};
+      if(r.kind==='asset'){check(nonempty(r.asset_id),'An exact Library asset ID is required.');return {...r,tool:'get_asset',args:{assetId:r.asset_id}};}
+      if(r.kind==='generation'){check(nonempty(r.request_id),'An exact generation request ID is required.');return {...r,tool:'get_generation',args:{requestId:r.request_id,waitSeconds:0}};}
+      check(r.kind==='search'&&typeof r.query==='string'&&r.query.trim()&&r.query.length<=120,'A focused project-reference search is required.');
+      return {...r,tool:'search_library',args:{...page,query:r.query,...(r.folder_id?{folderId:r.folder_id}:{})}};
+    });
+    return withStudio(async call=>{
+      const results=await concurrent(requests,4,async r=>({id:r.id,kind:r.kind,result:await call(r.tool,r.args)}));
+      return {project_id:p.project_id,results:results.map((r,i)=>r.ok?r.value:{id:requests[i].id,kind:requests[i].kind,error:r.error})};
+    },[...new Set(requests.map(r=>r.tool))]);
+  }
+  if(method==='canvas.inspect_batch') {
+    bounded(p.targets,8,'inspection targets');
+    const groups=new Map(),seen=new Set();
+    for(const t of p.targets) {
+      check(nonempty(t.canvas_id)&&nonempty(t.node_id)&&!seen.has(t.canvas_id+':'+t.node_id),'Choose distinct explicit inspection targets.');
+      seen.add(t.canvas_id+':'+t.node_id);
+      if(!groups.has(t.canvas_id))groups.set(t.canvas_id,[]);groups.get(t.canvas_id).push(t.node_id);
+      check(project.board_library?.boards.some(b=>b.id===t.canvas_id&&b.cards.some(c=>c.id===t.node_id)),'Inspection target is not on a loaded project canvas.');
+    }
+    return withStudio(async call=>{
+      const snapshots=[];
+      for(const [canvas_id,node_ids] of groups) {
+        snapshots.push(await workflowCommand('canvas.inspect',{project_id:p.project_id,canvas_id,node_ids,latest_run:p.latest_run},
+          {local:async name=>{check(name==='projects.get','Batch inspection is read-only.');return {project};},withStudio:work=>work(call)}));
+      }
+      return {project_id:p.project_id,snapshots};
+    },['read_canvas',...(p.latest_run?['get_canvas_run']:[])]);
+  }
+  if(method==='canvas.load') {
+    check(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(p.canvas_id??''),'Choose an exact Studio canvas UUID.');
+    check(nonempty(p.operation_id),'A stable operation_id is required.');
+    const prior=project.board_library?.boards.find(b=>b.id===p.canvas_id);
+    return withStudio(async call=>{
+      const loaded=await loadStudio(call,p.canvas_id,prior);
+      return cache(local,p,loaded,{project_id:p.project_id,canvas_id:p.canvas_id,revision:loaded.revision,cards:loaded.cards.length,loaded:true});
+    },['read_canvas']);
+  }
+  if(method==='canvas.create') {
+    check(typeof p.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.operation_id),'Canvas creation requires a stable UUID operation_id.');
+    check(typeof p.title==='string'&&p.title.trim()&&p.title.length<=120,'Choose a canvas title of 1-120 characters.');
+    return withStudio(async call=>{
+      let created;
+      try {created=await call('create_canvas',{operationId:p.operation_id,title:p.title});}
+      catch(error){throw Error(`Canvas creation reply unavailable for ${p.operation_id}; preserve this identity and inspect before recovery. ${error.message}`);}
+      check(nonempty(created.projectId),'Incomplete creation receipt; preserve the operation identity.');
+      const result={project_id:p.project_id,canvas_id:created.projectId,operation_id:p.operation_id,created};
+      let loaded;
+      try {loaded=await loadStudio(call,created.projectId);}
+      catch(error){return {...result,cached:false,cache_error:error.message,recovery:'Canvas was created. Import or sync its existing ID; do not create a replacement.'};}
+      return cache(local,{...p,canvas_id:created.projectId},loaded,result);
+    },['create_canvas','read_canvas']);
+  }
   const board=project.board_library?.boards.find(b=>b.id===p.canvas_id);
   check(board,'Load this Studio canvas into the native project first.');
   if(method==='canvas.sync') {
@@ -192,10 +259,11 @@ export async function workflowCommand(method,p,{local,withStudio}) {
       const pictures=await parallel([...assets.values()],async item=>{
         const reply=await call('get_asset',{assetId:item.asset_id,preview:true},{raw:true});
         const asset=reply.structuredContent??JSON.parse(reply.content.find(c=>c.type==='text').text);
-        check(asset.id===item.asset_id&&asset.state==='ready','Preview asset identity/readiness mismatch.');
+        const images=(reply.content??[]).filter(c=>c.type==='image');
+        check(asset.id===item.asset_id&&(asset.state==='ready'||(asset.state==null&&images.length>0)),'Preview asset identity/readiness mismatch.');
         const kind=[...nodes,...references].find(n=>n.id===item.node_id).kind;
         if(['image','sheet','video','audio'].includes(kind))check(asset.kind===(kind==='sheet'?'image':kind),'Preview media role does not match its node.');
-        return {item,asset,images:(reply.content??[]).filter(c=>c.type==='image')};
+        return {item,asset,images};
       });
       for(const {item,asset,images} of pictures) {
         previews.push({node_id:item.node_id,asset_id:item.asset_id,asset,inline_images:images.length});

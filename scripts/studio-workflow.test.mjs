@@ -62,6 +62,74 @@ test('one inspection returns several targets and deduplicated exact image/audio 
   assert.equal(result.nodes[0].camera,'Slow push.');assert.equal(result.references.find(r=>r.kind==='audio').selections.audio.assetId,'exact-mp3');
   assert.equal(f.localCalls.filter(c=>c.name!=='projects.get').length,0);
 });
+test('cross-canvas inspection shares one Studio client and one native project snapshot',async()=>{
+  const f=fixture(),other=structuredClone(f.board);other.id='other';f.project.board_library.boards.push(other);
+  const original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args)=>{const result=await call(name,args);return name==='read_canvas'?{...result,projectId:args.projectId}:result;}),allowed);
+  const r=await f.invoke('canvas.inspect_batch',{targets:[{canvas_id:'b',node_id:'v0'},{canvas_id:'other',node_id:'v1'}]});
+  assert.equal(f.opens,1);assert.equal(f.localCalls.filter(c=>c.name==='projects.get').length,1);
+  assert.deepEqual(r.snapshots.map(s=>s.canvas_id),['b','other']);assert.ok(r.snapshots.every(s=>s.references.length===2));
+  const before=f.opens;await assert.rejects(f.invoke('canvas.inspect_batch',{targets:[{canvas_id:'foreign',node_id:'v0'}]}),/not on a loaded/);assert.equal(f.opens,before);
+});
+test('Studio metadata batches permit only focused reads and never forward download or purchase fields',async()=>{
+  const calls=[];let opens=0;
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>{opens++;return work(async(name,args)=>{assert.ok(allowed.includes(name));calls.push({name,args});return {ok:true};});}};
+  const result=await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'cast',kind:'search',query:'Klaus Margaret',media_kind:'image'},{id:'asset',kind:'asset',asset_id:'exact',transferableDownload:true},{id:'active',kind:'active',media_kind:'video'},{id:'request',kind:'generation',request_id:'known'}]},deps);
+  assert.equal(opens,1);assert.equal(result.results.length,4);
+  assert.deepEqual(calls.find(c=>c.name==='get_asset').args,{assetId:'exact'});
+  assert.deepEqual(calls.find(c=>c.name==='get_generation').args,{requestId:'known',waitSeconds:0});
+  assert.equal(calls.find(c=>c.name==='list_generations').args.state,'running');
+  const before=opens;await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'bad',kind:'generate'}]},deps),/focused/);assert.equal(opens,before);
+});
+test('canvas creation uses the saved UUID and caches only the acknowledged new board',async()=>{
+  const calls=[],localCalls=[];
+  const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},
+    withStudio:async(work,allowed)=>work(async(name,args)=>{assert.ok(allowed.includes(name));calls.push({name,args});return name==='create_canvas'?{projectId:'new-board'}:{projectId:'new-board',revision:0,title:'New',nodes:[],scenes:[]};})};
+  const id='1446b475-5276-4b94-bcc3-96ff4607910e';
+  const r=await workflowCommand('canvas.create',{project_id:'p',operation_id:id,title:'Night'},deps);
+  assert.equal(r.cached,true);assert.equal(r.canvas_id,'new-board');
+  assert.deepEqual(calls[0],{name:'create_canvas',args:{operationId:id,title:'Night'}});
+  assert.equal(localCalls[1].name,'canvas.import_board');assert.equal(localCalls[1].args.board.id,'new-board');
+});
+test('canvas discovery forwards only bounded read-only pagination',async()=>{
+  const calls=[];
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>work(async(name,args)=>{assert.deepEqual(allowed,['list_canvases']);calls.push({name,args});return {items:[]};})};
+  await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'boards',kind:'canvases',cursor:'page',limit:25,query:'ignored',download:true}]},deps);
+  assert.deepEqual(calls,[{name:'list_canvases',args:{limit:25,before:'page'}}]);
+  await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'boards',kind:'canvases',limit:26}]},deps),/1-25/);
+});
+test('recent generation inspection reads history without reusing active-only filters or retrying',async()=>{
+  const calls=[];
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>work(async(name,args)=>{assert.deepEqual(allowed,['list_generations']);calls.push({name,args});return {items:[]};})};
+  await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'history',kind:'recent',media_kind:'image',limit:25,cursor:'page',operationId:'ignored'}]},deps);
+  assert.deepEqual(calls,[{name:'list_generations',args:{limit:25,cursor:'page',kind:'image'}}]);
+});
+test('an existing canvas loads through the maintained reader and links as Concepts without a provider write',async()=>{
+  const id='1446b475-5276-4b94-bcc3-96ff4607910e',calls=[],localCalls=[];
+  const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},
+    withStudio:async(work,allowed)=>work(async(name,args)=>{assert.deepEqual(allowed,['read_canvas']);assert.equal(name,'read_canvas');calls.push(args);return {projectId:id,revision:2,title:'Knowledge',nodes:[],scenes:[]};})};
+  const r=await workflowCommand('canvas.load',{project_id:'p',canvas_id:id,operation_id:'load',concept:true},deps);
+  assert.equal(r.cached,true);assert.equal(r.cards,0);assert.ok(calls.every(c=>c.projectId===id));
+  assert.equal(localCalls[1].args.concept,true);assert.equal(localCalls[1].args.board.id,id);
+  const before=calls.length;await assert.rejects(workflowCommand('canvas.load',{project_id:'p',canvas_id:'a title',operation_id:'load'},deps),/exact/);assert.equal(calls.length,before);
+});
+test('loading preserves existing native links and reports cache failure without modifying Studio',async()=>{
+  const id='1446b475-5276-4b94-bcc3-96ff4607910e',f=fixture({cacheFails:true});
+  f.board.id=id;const old=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>old(call=>work(async(name,args)=>({...await call(name,args),projectId:id})),allowed);
+  const r=await f.invoke('canvas.load',{canvas_id:id,operation_id:'load'});
+  assert.equal(r.cached,false);assert.equal(r.canvas_id,id);assert.match(r.cache_error,/cache unavailable/);
+  const cached=f.localCalls.find(c=>c.name==='canvas.import_board').args.board;
+  assert.equal(cached.cards.find(c=>c.id==='v0').local_shot,'native-v0');
+  assert.equal(f.calls.filter(c=>['update_canvas','run_canvas','create_canvas'].includes(c.name)).length,0);
+});
+test('canvas creation refuses invalid identity before connecting and retains an acknowledged ID after read failure',async()=>{
+  let opens=0,creates=0;
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async work=>{opens++;return work(async name=>{if(name==='create_canvas'){creates++;return {projectId:'created-once'};}throw Error('read unavailable');});}};
+  const p={project_id:'p',operation_id:'1446b475-5276-4b94-bcc3-96ff4607910e',title:'Night'};
+  await assert.rejects(workflowCommand('canvas.create',{...p,operation_id:'not-a-uuid'},deps),/stable UUID/);assert.equal(opens,0);
+  const r=await workflowCommand('canvas.create',p,deps);assert.equal(r.cached,false);assert.equal(r.canvas_id,'created-once');assert.equal(creates,1);assert.match(r.recovery,/do not create a replacement/);
+});
 test('inspection rejects duplicate/excess targets without opening Studio',async()=>{
   const f=fixture();await assert.rejects(f.invoke('canvas.inspect',{node_ids:['v0','v0']}),/Duplicate/);
   await assert.rejects(f.invoke('canvas.inspect',{node_ids:Array.from({length:9},(_,i)=>'v'+i)}),/1-8/);assert.equal(f.opens,0);
@@ -71,6 +139,11 @@ test('inspection previews exact bound references inline and refuses unrelated Li
   assert.equal(r.previews[0].asset_id,'exact-sheet');assert.equal(r.preview_content.filter(c=>c.type==='image').length,1);
   await assert.rejects(f.invoke('canvas.inspect',{node_ids:['v0'],previews:[{node_id:'sheet',asset_id:'unrelated'}]}),/must be selected/);
   assert.equal(f.calls.filter(c=>c.name==='get_asset').length,1);
+});
+test('ready Library previews can omit state when the exact typed inline image is supplied',async()=>{
+  const f=fixture(),original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args,options)=>{const reply=await call(name,args,options);if(name==='get_asset')delete reply.structuredContent.state;return reply;}),allowed);
+  const r=await f.invoke('canvas.inspect',{node_ids:['v0'],previews:[{node_id:'sheet',asset_id:'exact-sheet'}]});assert.equal(r.previews[0].inline_images,1);
 });
 test('inspection rejects changed revisions and does not silently return cached prompts',async()=>{
   const f=fixture();const original=f.deps.withStudio;
@@ -99,6 +172,20 @@ test('stale native revisions, missing proposal hash and cleared selections fail 
   await assert.rejects(f.invoke('canvas.apply_edits',{...params,base_revision:1,proposal_hash:''}),/proposal_hash/);
   await assert.rejects(f.invoke('canvas.preview_edits',{...params,base_revision:1,edits:[{type:'select',id:'v0',selection:null}]}),/confirm_removal/);
   assert.equal(f.opens,0);
+});
+test('the live Studio limit permits thirty edits and rejects thirty-one before connecting',async()=>{
+  const f=fixture({count:31}),edits=f.videos.map(v=>({type:'put_card',card:{...v,prompt:'@klaus waits.'}}));
+  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'thirty',edits:edits.slice(0,30)});
+  assert.equal(f.opens,1);
+  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'too-many',edits}),/1-30/);
+  assert.equal(f.opens,1);
+});
+test('a full Studio board fails locally without deleting existing cards or opening a client',async()=>{
+  const f=fixture({count:97}),add=i=>({type:'put_card',card:{id:'new-'+i,kind:'text',name:'Note',text:'Study',position:{x:10,y:20},inputs:[]}});
+  await f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'one-more',edits:[add(0)]});
+  assert.equal(f.opens,1);
+  await assert.rejects(f.invoke('canvas.preview_edits',{base_revision:1,operation_id:'full',edits:[add(0),add(1)]}),/100-card limit/);
+  assert.equal(f.opens,1);assert.equal(f.project.board_library.boards[0].cards.length,99);
 });
 test('lost edit reply preserves uncertainty and does not mutate native cache or retry',async()=>{
   const f=fixture({loseReply:true});await assert.rejects(f.invoke('canvas.apply_edits',{base_revision:1,operation_id:'frozen-edit',edits:f.edits(),proposal_hash:'exact-proposal'}),/frozen-edit.*no retry/i);

@@ -6,7 +6,25 @@ existing authenticated Studio connection internally; the operator does not need
 to alternate between a Storycraft tool and many direct Studio calls per shot.
 OAuth stays with that connection. No browser session or credential copy is used.
 
+Use `studio.inspect` with `kind:"canvases"` to discover existing boards (up to
+25 per page; `cursor` maps to Studio's `before`). Then `canvas.load` reads an
+exact Canvas UUID through the maintained reader and caches it in this project.
+Set `concept:true` only when linking the intended knowledge-base board to the
+project's Concepts view; `episode` can instead link an episode board. Loading
+does not edit Studio or generate, and preserves existing native links/history.
+
+Use `canvas.create` with a stable UUID and title for another experiment board.
+It creates and caches that exact Studio canvas without generation. Preserve the
+creation receipt if caching fails; recover the existing canvas ID instead of
+creating a replacement. The original project and canvases remain intact.
+
 ## Inspect a group once
+
+`canvas.inspect_batch` accepts up to eight `{canvas_id,node_id}` targets across
+loaded boards. It reuses one Studio client and native project snapshot for
+the entire group, avoiding a separate transport startup per canvas. Returned
+snapshots retain their own revisions and exact references. Optional latest runs
+remain unbound recovery evidence. Its node reads retain the four-request bound.
 
 `canvas.inspect` accepts one loaded `canvas_id` and 1-8 explicit `node_ids`.
 It returns full authored prompts, camera, settings, selected media and the
@@ -36,10 +54,15 @@ It never rebinds an uncertain receipt, selects a take or retries generation.
 
 Use `canvas.preview_edits`, then `canvas.apply_edits` with the exact same
 `operation_id`, `base_revision`, edits and returned `proposal_hash`. Each accepts
-up to 64 full `put_card`/`put_scene` records or `select` edits. Use full records
+up to 30 full `put_card`/`put_scene` records or `select` edits. Use full records
 from inspection when editing an existing node, preserving its settings,
 reference order and selection. Node/scene deletion is outside this bulk path.
 Clearing an existing selection requires explicit `confirm_removal:true`.
+
+Studio currently limits an edit proposal to 30 records and a canvas to 100
+cards. Split larger authoring packs into reviewed chunks, using each applied
+revision for the next preview. Use another loaded canvas when the board is
+full; never discard existing nodes to fit a batch.
 
 The preview is free and does not save. Applying the reviewed proposal never
 generates. Once Studio acknowledges the edit, Storycraft updates its native

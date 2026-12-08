@@ -215,7 +215,7 @@ test('bulk authoring tools expose bounded scopes and explicit revision/proposal 
   assert.equal(inspect.properties.node_ids.maxItems,8);assert.ok(!inspect.properties.confirm);
   const apply=tools.find(t=>t.name==='storycraft_canvas_apply_edits').inputSchema;
   assert.ok(apply.required.includes('operation_id'));assert.ok(apply.required.includes('proposal_hash'));
-  assert.equal(apply.properties.edits.maxItems,64);
+  assert.equal(apply.properties.edits.maxItems,30);
   const select=tools.find(t=>t.name==='storycraft_canvas_select_outputs').inputSchema;
   assert.equal(select.properties.selections.maxItems,8);
   assert.ok(tools.some(t=>t.name==='storycraft_canvas_sync'));
