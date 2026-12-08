@@ -3,7 +3,7 @@ import net from 'node:net';
 import {operate as studioNode} from './studio-node.mjs';
 import {batchCommand} from './studio-batch.mjs';
 import {workflowCommand} from './studio-workflow.mjs';
-import {libraryDownload, libraryInspect, libraryUpload, libraryUploadBatch, MAX_UPLOAD_BYTES, uploadMimes} from './studio-library.mjs';
+import {libraryDownload, libraryDownloadBatch, libraryInspect, libraryUpload, libraryUploadBatch, MAX_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES, uploadMimes} from './studio-library.mjs';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
 import { canvasPlan } from './canvas-plan.mjs';
 import { planStoryGraph } from './story-graph-canvas.mjs';
@@ -133,6 +133,10 @@ const reviewedUpload = {
   operation_id:{type:'string',format:'uuid'}, path:text, mime:{enum:uploadMimes},
   bytes:{type:'integer',minimum:1,maximum:MAX_UPLOAD_BYTES}, sha256:{type:'string',pattern:'^[0-9a-f]{64}$'},
 };
+const reviewedDownload = {
+  asset_id:{type:'string',pattern:'^(?:asset:)?[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$'},
+  max_bytes:{type:'integer',minimum:1,maximum:MAX_DOWNLOAD_BYTES},
+};
 const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
@@ -195,7 +199,8 @@ const definitions = [
   ['library.upload', 'Upload exact reviewed local media to the connected Studio Library. Reuse the UUID and identical inputs to retrieve its receipt or finish an acknowledged upload. Uncertain creation or byte transfer is held. No generation or selection changes.', {...project,...reviewedUpload}, ['project_id',...Object.keys(reviewedUpload)]],
   ['library.upload_batch', 'Upload 1-8 independently reviewed files to the Studio Library through one connection. Each item owns a distinct resumable operation UUID. Returns results per item and stops starting uploads when the transport fails. No generation or selection changes.', {...project,items:{type:'array',minItems:1,maxItems:8,items:schema(reviewedUpload,Object.keys(reviewedUpload))},concurrency:{type:'integer',minimum:1,maximum:4,default:2}}, ['project_id','items']],
   ['library.inspect', 'Preview up to eight exact Studio asset IDs as unbound Library candidates. An optional request ID verifies the asset is one of its outputs. Read-only and inline previews only.', {...project,items:{type:'array',minItems:1,maxItems:8,items:schema({asset_id:text,request_id:{type:'string',format:'uuid'}},['asset_id'])}}, ['project_id','items']],
-  ['library.download', 'Download one selected exact Studio Library asset to the standard workspace cache under an explicit byte limit. Return its canonical local path, media kind and SHA-256.', {...project,asset_id:text,max_bytes:{type:'integer',minimum:1,maximum:MAX_UPLOAD_BYTES}}, ['project_id','asset_id','max_bytes']],
+  ['library.download', 'Download one selected exact Studio Library asset to the standard workspace cache under an explicit byte limit. Return its canonical local path, media kind and SHA-256.', {...project,...reviewedDownload}, ['project_id','asset_id','max_bytes']],
+  ['library.download_batch', 'Download 1-8 reviewed exact Studio Library originals through one connection. Each item requires its own byte limit. Returns ordered results and stops starting pending downloads on permission or transport failure. Studio media:download access is required for transfers.', {...project,items:{type:'array',minItems:1,maxItems:8,items:schema(reviewedDownload,['asset_id','max_bytes'])},concurrency:{type:'integer',minimum:1,maximum:4,default:2}}, ['project_id','items']],
   ['variants.select', 'Select one real image variant globally or as an explicit per-shot override.', { ...mutation, node_id: text, concept_id: text, asset_id: text, shot_id: text }, ['operation_id', 'project_id', 'asset_id']],
   ['generation.mcp_pending', 'Read durable Studio requests waiting for the connected MCP agent, including frozen selected-image hashes. Does not generate or connect to a browser.', {project_id:text}, []],
   ['generation.mcp_cancel', 'Cancel an unclaimed local MCP queue entry and release its target. A frozen provider call cannot be cancelled here; preserve and recover its receipt.', {...mutation,preparation_id:text,confirm:{const:true}}, ['operation_id','project_id','preparation_id','confirm']],
@@ -227,7 +232,7 @@ export const tools = [
 const byName = new Map(definitions.map(([method]) => [`storycraft_${method.replaceAll('.', '_')}`, method]));
 const libraryCommands = new Map([
   ['library.upload',libraryUpload],['library.upload_batch',libraryUploadBatch],
-  ['library.inspect',libraryInspect],['library.download',libraryDownload],
+  ['library.inspect',libraryInspect],['library.download',libraryDownload],['library.download_batch',libraryDownloadBatch],
 ]);
 
 // The desktop Agent uses the same tool catalog and dispatch as stdio clients.

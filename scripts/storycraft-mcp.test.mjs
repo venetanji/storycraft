@@ -153,9 +153,15 @@ const lines=createInterface({input:process.stdin});
 lines.on('line',line=>{
  const q=JSON.parse(line);if(q.id==null)return;let result={};
  if(q.method==='thread/start')result={thread:{id:'synthetic'}};
- if(q.method==='mcpServerStatus/list')result={data:[{name:q.params.serverName,tools:Object.fromEntries(['read_canvas','get_asset','preview_canvas_edits','update_canvas'].map(t=>[t,{}]))}]};
+ if(q.method==='mcpServerStatus/list')result={data:[{name:q.params.serverName,tools:Object.fromEntries(['read_canvas','get_asset','confirm_download','preview_canvas_edits','update_canvas'].map(t=>[t,{}]))}]};
  if(q.method==='mcpServer/tool/call') {
   const {tool,arguments:a}=q.params;appendFileSync(process.env.FIXTURE_LOG,JSON.stringify({tool,args:a})+'\n');
+  if(tool==='get_asset' && a.transferableDownload) {
+   const scoped=JSON.parse(process.argv.find(arg=>arg.startsWith('mcp_servers.')).split('=')[1]);
+   if(scoped.join(',')!=='get_asset,confirm_download')throw Error('Unexpected download tools');
+   result={isError:true,structuredContent:{error:{code:'insufficient_scope',status:403,message:'Permission unavailable'}},content:[]};
+   process.stdout.write(JSON.stringify({id:q.id,result})+'\n');return;
+  }
   const d=JSON.parse(readFileSync(process.env.FIXTURE_DATA));let value;
   if(tool==='read_canvas')value=a.nodeId?{projectId:'board',revision:d.revision,node:d.nodes.find(n=>n.id===a.nodeId)}:{projectId:'board',revision:d.revision,title:'Sea',scenes:d.scenes,nodes:d.nodes};
   if(tool==='get_asset')value={id:a.assetId,kind:'image',state:'ready'};
@@ -174,6 +180,11 @@ lines.on('line',line=>{
   await mkdir(upload,{recursive:true});
   await writeFile(join(upload,'creating.json'),JSON.stringify({project_id:'project',...item}));
   await writeFile(join(upload,'completed.json'),JSON.stringify({asset_id:'22222222-2222-4222-8222-222222222222',kind:'audio'}));
+  const cachedId='33333333-3333-4333-8333-333333333333', missingId='44444444-4444-4444-8444-444444444444';
+  const cached=join(workspace,'canvas-media','fixture',cachedId);
+  await mkdir(cached,{recursive:true});
+  await writeFile(join(cached,'output.mp3'),'abc');
+  await writeFile(join(cached,'original.json'),JSON.stringify({assetId:cachedId,kind:'audio',bytes:3,file:'output.mp3'}));
   await fixture(async(socket,requests)=>{
     const client=new Client({name:'packaged-bulk-qa',version:'1'});
     try {
@@ -184,6 +195,13 @@ lines.on('line',line=>{
       assert.equal(reused.isError,undefined,JSON.stringify(reused));
       assert.equal(reused.structuredContent.results[0].status,'completed');
       assert.equal(reused.structuredContent.results[0].asset_id,'22222222-2222-4222-8222-222222222222');
+      assert.ok(tools.tools.some(t=>t.name==='storycraft_library_download_batch'));
+      const downloaded=await client.callTool({name:'storycraft_library_download_batch',arguments:{project_id:'project',
+        items:[{asset_id:cachedId,max_bytes:3},{asset_id:missingId,max_bytes:3},{asset_id:item.operation_id,max_bytes:3}],concurrency:1}});
+      assert.equal(downloaded.isError,undefined,JSON.stringify(downloaded));
+      assert.equal(downloaded.structuredContent.dispatch_stopped,'studio_permission_required');
+      assert.deepEqual(downloaded.structuredContent.results.map(row=>row.status),['completed','error','not_started']);
+      assert.equal(downloaded.structuredContent.results[0].sha256,'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
       const guide=await client.callTool({name:'storycraft_agent_reference',arguments:{topic:'workflows'}});
       assert.equal(guide.isError,undefined,JSON.stringify(guide));
       assert.match(guide.structuredContent.guide,/canvas\.inspect/);
@@ -196,6 +214,7 @@ lines.on('line',line=>{
       const card=project.board_library.boards[0].cards.find(c=>c.id==='shot');assert.equal(card.text,'@cast grips the rail.');assert.equal(card.selected_asset,'prior-take');assert.equal(card.local_shot,'native-shot');assert.equal(card.runs[0].run_id,'prior-run');
       assert.equal(project.shots[0].video_asset,'keep-local');assert.equal(requests.filter(r=>r.method==='canvas.import_board').length,1);
       const calls=(await readFile(log,'utf8')).trim().split('\n').map(JSON.parse);
+      assert.deepEqual(calls.filter(c=>c.args.transferableDownload).map(c=>c.args.assetId),[missingId]);
       assert.equal(calls.filter(c=>c.tool==='read_canvas').length,4);assert.equal(calls.filter(c=>c.tool==='update_canvas').length,1);assert.ok(!calls.some(c=>['generate','run_canvas'].includes(c.tool)));
     } finally {await client.close();}
   },project);
@@ -231,6 +250,23 @@ test('bulk authoring tools expose bounded scopes and explicit revision/proposal 
   const select=tools.find(t=>t.name==='storycraft_canvas_select_outputs').inputSchema;
   assert.equal(select.properties.selections.maxItems,8);
   assert.ok(tools.some(t=>t.name==='storycraft_canvas_sync'));
+});
+
+test('Library download batch advertises strict exact IDs, per-item limits and bounded concurrency',()=>{
+  const {inputSchema}=tools.find(t=>t.name==='storycraft_library_download_batch');
+  assert.deepEqual(inputSchema.required,['project_id','items']);
+  assert.equal(inputSchema.additionalProperties,false);
+  const {items,concurrency}=inputSchema.properties;
+  assert.equal(items.minItems,1);
+  assert.equal(items.maxItems,8);
+  assert.equal(items.items.additionalProperties,false);
+  assert.deepEqual(items.items.required,['asset_id','max_bytes']);
+  const props=items.items.properties;
+  assert.deepEqual(props.max_bytes,{type:'integer',minimum:1,maximum:512*1024*1024});
+  const id=new RegExp(props.asset_id.pattern);
+  assert.match('asset:1234ABCD-1234-1234-1234-1234ABCD1234',id);
+  assert.doesNotMatch('asset:arbitrary-id',id);
+  assert.deepEqual(concurrency,{type:'integer',minimum:1,maximum:4,default:2});
 });
 
 test('Character Sheet preparation exposes one selected source and strict tool options',()=>{

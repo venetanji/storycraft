@@ -4,7 +4,7 @@ import {mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFil
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {libraryDownload, libraryInspect, libraryUpload, libraryUploadBatch, MAX_UPLOAD_BYTES} from './studio-library.mjs';
+import {libraryDownload, libraryDownloadBatch, libraryInspect, libraryUpload, libraryUploadBatch, MAX_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES} from './studio-library.mjs';
 import {tools} from './storycraft-mcp.mjs';
 
 const signed = 'https://fixture.supabase.co/storage/v1/object/upload/sign/folder/guide?token=secret-token';
@@ -499,6 +499,268 @@ test('Library download reports safe scope, auth, permission, temporary and respo
   }
   assert(f.calls.every(([name]) => name === 'get_asset'));
   assert.deepEqual(await readdir(f.cache), ['download-id']);
+});
+
+async function downloadBatchFixture(t, count) {
+  const root = await mkdtemp(join(tmpdir(), 'storycraft-download-batch-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const server = 'studio';
+  const cache = join(root, 'canvas-media', server);
+  const rows = Array.from({length:count}, (_, index) => {
+    const asset_id = randomUUID();
+    const [kind, mime] = [['image','image/png'],['video','video/mp4'],['audio','audio/mpeg']][index % 3];
+    const payload = Buffer.from('fixture-media-' + index);
+    return {index, asset_id, kind, mime, payload, dir:join(cache, asset_id),
+      url:'https://fixture.invalid/' + asset_id + '?token=signed-fixture'};
+  });
+  const params = {project_id:'project', items:rows.map(({asset_id}) => ({asset_id, max_bytes:64}))};
+  const calls = [];
+  const connections = [];
+  const active = new Set();
+  let localReads = 0, peak = 0;
+  const behavior = {
+    get:async (row, args) => ({id:row.asset_id, kind:row.kind, download:{
+      url:row.url, mime:row.mime, bytes:row.payload.length, receipt:'a'.repeat(43), downloadId:args.downloadId,
+    }}),
+    transfer:async row => new Response(row.payload),
+    confirm:async () => ({}),
+  };
+  const deps = {
+    root, server,
+    local:async (name, args) => {
+      localReads++;
+      assert.equal(name, 'projects.get');
+      assert.deepEqual(args, {project_id:params.project_id});
+      return {project:{id:params.project_id}};
+    },
+    withStudio:async (work, scope) => {
+      connections.push(scope);
+      assert.deepEqual(scope, ['get_asset','confirm_download']);
+      return work(async (name, args) => {
+        const row = rows.find(row => row.asset_id === args.assetId);
+        assert(row);
+        calls.push([name,row.index,args]);
+        if (name === 'get_asset') {
+          assert.equal(args.transferableDownload, true);
+          assert.equal(await readFile(join(row.dir,'download-id'),'utf8'), args.downloadId);
+          active.add(row.index);
+          peak = Math.max(peak, active.size);
+          return behavior.get(row,args);
+        }
+        assert.equal(name, 'confirm_download');
+        assert.equal(args.bytesSaved, row.payload.length);
+        try { return await behavior.confirm(row,args); }
+        finally { active.delete(row.index); }
+      });
+    },
+    fetchBytes:async (url, options) => {
+      const row = rows.find(row => row.url === url);
+      assert(row, 'Only the exact transferable original URL may be used.');
+      assert.equal(options.redirect, 'error');
+      calls.push(['GET',row.index]);
+      return behavior.transfer(row);
+    },
+  };
+  return {params, rows, deps, behavior, calls, connections, cache,
+    get peak(){return peak;}, get localReads(){return localReads;}};
+}
+
+for (const [concurrency, expected] of [[undefined,2],[4,4]]) {
+  test('Library download batch shares one connection with ' + expected + ' concurrent exact originals', async t => {
+    const f = await downloadBatchFixture(t, 8);
+    const initialStarted = Promise.withResolvers(), laterStarted = Promise.withResolvers();
+    const confirmed = [];
+    let starts = 0;
+    const get = f.behavior.get;
+    f.behavior.get = async (row, args) => {
+      if (row.index < expected) {
+        if (++starts === expected) initialStarted.resolve();
+        await initialStarted.promise;
+      }
+      if (row.index === expected) laterStarted.resolve();
+      return get(row,args);
+    };
+    f.behavior.confirm = async ({index}) => {
+      if (index === 0) await laterStarted.promise;
+      confirmed.push(index);
+      return {};
+    };
+    const params = {...f.params, concurrency};
+    const downloaded = await libraryDownloadBatch(params, f.deps);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.localReads, 1);
+    assert.equal(f.peak, expected);
+    assert.deepEqual(downloaded.results.map(row => row.asset_id), f.rows.map(row => row.asset_id));
+    for (const [index, result] of downloaded.results.entries()) {
+      const row = f.rows[index];
+      assert.equal(result.status, 'completed');
+      assert.equal(result.kind, row.kind);
+      assert.equal(result.path, await realpath(result.path));
+      assert.equal(result.bytes, row.payload.length);
+      assert.equal(result.sha256, facts(row.payload).sha256);
+      assert.deepEqual(await readFile(result.path), row.payload);
+      const [get, transfer, confirm] = f.calls.filter(([, item]) => item === index);
+      assert.deepEqual([get[0],transfer[0],confirm[0]], ['get_asset','GET','confirm_download']);
+      assert.equal(get[2].downloadId, confirm[2].downloadId);
+    }
+    assert.notEqual(confirmed[0], 0);
+    assert.equal(f.calls.length, 24);
+    assert.deepEqual(await libraryDownloadBatch(params, f.deps), downloaded);
+    assert.equal(f.connections.length, 1);
+    assert.equal(f.calls.length, 24);
+    const first = downloaded.results[0];
+    await writeFile(first.path, Buffer.alloc(first.bytes));
+    const corrupt = await libraryDownloadBatch(params, f.deps);
+    assert.match(corrupt.results[0].error, /SHA-256 differs/);
+    assert.deepEqual(corrupt.results.slice(1), downloaded.results.slice(1));
+    assert.equal(f.connections.length, 1);
+    assert.doesNotMatch(JSON.stringify(downloaded), /signed-fixture/);
+  });
+}
+
+test('Library batch validates every exact ID, distinctness and byte limit before local or Studio work', async t => {
+  const f = await downloadBatchFixture(t, 2);
+  const [first, second] = f.params.items;
+  for (const params of [
+    {...f.params, project_id:''}, {...f.params, items:[]}, {...f.params, items:Array(9).fill(first)},
+    {...f.params, concurrency:0}, {...f.params, concurrency:5}, {...f.params, concurrency:1.5},
+    {...f.params, items:[first, {...second, asset_id:'asset:'+first.asset_id.toUpperCase()}]},
+    {...f.params, items:[first, {...second, asset_id:'not-a-uuid'}]},
+    {...f.params, items:[first, {...second, max_bytes:undefined}]},
+    {...f.params, items:[first, {...second, max_bytes:1.5}]},
+    {...f.params, items:[first, {...second, max_bytes:0}]},
+    {...f.params, items:[first, {...second, max_bytes:MAX_DOWNLOAD_BYTES+1}]},
+    {...f.params, items:[first, {...second, url:signed}]},
+    {...f.params, auto_login:true},
+  ]) await assert.rejects(libraryDownloadBatch(params, f.deps));
+  assert.equal(f.localReads, 0);
+  assert.equal(f.connections.length, 0);
+  assert.deepEqual(await readdir(f.deps.root), []);
+});
+
+test('oversize and mismatched Studio replies fail their own items before fetching bytes', async t => {
+  const f = await downloadBatchFixture(t, 4);
+  f.params.items[0].max_bytes = 2;
+  const get = f.behavior.get;
+  f.behavior.get = async (row,args) => {
+    const reply = await get(row,args);
+    if (row.index === 1) reply.id = f.rows[0].asset_id;
+    if (row.index === 2) reply.download.mime = 'audio-wrong/type';
+    return reply;
+  };
+  const batch = await libraryDownloadBatch(f.params, f.deps);
+  assert.deepEqual(batch.results.map(row => row.status), ['error','error','error','completed']);
+  assert.match(batch.results[0].error, /exceeds the requested byte limit/);
+  assert.match(batch.results[1].error, /different asset identity/);
+  assert.match(batch.results[2].error, /unsupported media metadata/);
+  assert.deepEqual(f.calls.filter(([name]) => name === 'GET').map(([, index]) => index), [3]);
+  assert.equal(batch.dispatch_stopped, undefined);
+});
+
+for (const [stage, providerError, stop] of [
+  ['get_asset', {studioSource:'tool_result',studioCode:'insufficient_scope',studioHttpStatus:403}, 'studio_permission_required'],
+  ['confirm_download', {studioSource:'transport_disconnected'}, 'studio_transport_unavailable'],
+]) {
+  test('batch ' + stage + ' failure stops new attempts and preserves in-flight and cached originals', async t => {
+    const f = await downloadBatchFixture(t, 5);
+    const cached = await libraryDownload({project_id:f.params.project_id,...f.params.items[4]},f.deps);
+    f.calls.length = 0;
+    f.connections.length = 0;
+    const otherStarted = Promise.withResolvers(), releaseOther = Promise.withResolvers();
+    const get = f.behavior.get;
+    const fail = async () => {
+      await otherStarted.promise;
+      setImmediate(() => releaseOther.resolve());
+      throw Object.assign(Error(signed),providerError);
+    };
+    f.behavior.get = async (row,args) => {
+      if (row.index === 0 && stage === 'get_asset') await fail();
+      return get(row,args);
+    };
+    f.behavior.confirm = async ({index}) => {
+      if (index === 1) {
+        otherStarted.resolve();
+        await releaseOther.promise;
+      }
+      if (index === 0 && stage === 'confirm_download') await fail();
+      return {};
+    };
+    const partial = await libraryDownloadBatch(f.params,f.deps);
+    assert.equal(f.connections.length, 1);
+    assert.equal(partial.dispatch_stopped, stop);
+    assert.deepEqual(partial.results.map(row => row.status), ['error','completed','not_started','not_started','completed']);
+    assert.deepEqual(partial.results[4], {...cached,status:'completed'});
+    assert.deepEqual((await readdir(f.cache)).sort(), [0,1,4].map(index => f.rows[index].asset_id).sort());
+    assert.doesNotMatch(JSON.stringify(partial), /secret-token|supabase/);
+    const firstId = f.calls.find(([name,index]) => name === 'get_asset' && index === 0)[2].downloadId;
+    const before = f.calls.length;
+    f.behavior.get = get;
+    f.behavior.confirm = async () => ({});
+    const replay = await libraryDownloadBatch(f.params,f.deps);
+    assert(replay.results.every(row => row.status === 'completed'));
+    const retried = f.calls.slice(before).filter(([, index]) => index === 0);
+    assert.deepEqual(retried.map(([name]) => name), stage === 'get_asset'
+      ? ['get_asset','GET','confirm_download'] : ['confirm_download']);
+    assert.equal(retried[0][2].downloadId, firstId);
+  });
+}
+
+test('signed transfer permission and interrupted bodies both stop pending downloads', async t => {
+  const f = await downloadBatchFixture(t, 3);
+  for (const [transfer, stop] of [
+    [async () => new Response(null,{status:403}), 'studio_permission_required'],
+    [async () => new Response(new ReadableStream({start(controller){controller.error(Error(signed));}})), 'studio_transport_unavailable'],
+  ]) {
+    f.behavior.transfer = transfer;
+    f.calls.length = 0;
+    const batch = await libraryDownloadBatch({...f.params,concurrency:1},f.deps);
+    assert.equal(batch.dispatch_stopped, stop);
+    assert.deepEqual(batch.results.map(row => row.status), ['error','not_started','not_started']);
+    assert.deepEqual(f.calls.map(([name,index]) => [name,index]), [['get_asset',0],['GET',0]]);
+    assert.doesNotMatch(JSON.stringify(batch), /secret-token|supabase/);
+  }
+});
+
+test('an exact metadata reply without a transferable original stops the batch before transfer', async t => {
+  const f = await downloadBatchFixture(t, 2);
+  f.behavior.get = async row => ({id:row.asset_id, kind:row.kind});
+  const batch = await libraryDownloadBatch({...f.params,concurrency:1},f.deps);
+  assert.equal(batch.dispatch_stopped, 'studio_permission_required');
+  assert.deepEqual(batch.results.map(row => row.status), ['error','not_started']);
+  assert.deepEqual(f.calls.map(([name,index]) => [name,index]), [['get_asset',0]]);
+});
+
+test('connection permission failure returns verified cache hits and leaves pending originals unstarted', async t => {
+  const f = await downloadBatchFixture(t, 2);
+  const cached = await libraryDownload({project_id:f.params.project_id,...f.params.items[1]},f.deps);
+  f.deps.withStudio = async () => { throw Object.assign(Error(signed),{studioHttpStatus:401}); };
+  const batch = await libraryDownloadBatch(f.params,f.deps);
+  assert.equal(batch.dispatch_stopped, 'studio_permission_required');
+  assert.match(batch.dispatch_error, /did not authorize/);
+  assert.deepEqual(batch.results,[{asset_id:f.rows[0].asset_id,status:'not_started'}, {...cached,status:'completed'}]);
+  assert.deepEqual(await readdir(f.cache), [cached.asset_id]);
+});
+
+test('overlapping single and batch downloads share a completed cache entry', async t => {
+  const f = await downloadBatchFixture(t, 1);
+  const started = Promise.withResolvers(), proceed = Promise.withResolvers(), batchConnected = Promise.withResolvers();
+  f.behavior.confirm = async () => {
+    started.resolve();
+    await proceed.promise;
+    return {};
+  };
+  const first = libraryDownload({project_id:f.params.project_id,...f.params.items[0]},f.deps);
+  await started.promise;
+  const withStudio = f.deps.withStudio;
+  f.deps.withStudio = (work, scope) => withStudio(call => {
+    batchConnected.resolve();
+    return work(call);
+  }, scope);
+  const batch = libraryDownloadBatch(f.params,f.deps);
+  await batchConnected.promise;
+  proceed.resolve();
+  assert.deepEqual((await batch).results,[{...await first,status:'completed'}]);
+  assert.deepEqual(f.calls.map(([name]) => name), ['get_asset','GET','confirm_download']);
 });
 
 async function uploadBatchFixture(t, count) {
