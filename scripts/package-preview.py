@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 ".agents/skills/storycraft/SKILL.md", ".agents/skills/storycraft/references/production.md",
                 "docs/AGENT_MCP.md", "docs/OPERATIONS.md", "docs/STUDIO-MCP.md",
                 "docs/MCP-WORKFLOW.md", "docs/BATCH-GENERATION.md",
+                "docs/PROMPT-AUTHORING.md", "docs/SEQUENCER.md",
                 "package.json", "package-lock.json", "scripts/storycraft-export.py", "vendor/creative-skills/storyboard/lib/assemble.py","vendor/creative-skills/LICENSE","vendor/creative-skills/PIN.json"):
         dst = root / "resources" / src
         dst.parent.mkdir(parents=True, exist_ok=True)

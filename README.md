@@ -7,7 +7,7 @@ Storycraft is a native Linux workspace for developing a film shot by shot. Autho
 
 [Discuss shots with Codex or an external agent](docs/AGENT_CHAT.md). For the shared Storycraft skill and production workflows, see [Agent and MCP](docs/AGENT_MCP.md).
 
-[Download Storycraft RC2](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc2) for Linux x64, Apple silicon or Windows x64. [Desktop requirements](docs/DESKTOP_PREVIEWS.md)
+[Download Storycraft RC3](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc3) for Linux x64, Apple silicon or Windows x64. [Desktop requirements](docs/DESKTOP_PREVIEWS.md)
 
 ## See a production
 
