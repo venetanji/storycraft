@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy2(source / "target" / target / "release" / name, root / name)
     for src in ("scripts/storycraft-mcp.mjs", "scripts/runtime-paths.mjs", "scripts/canvas-plan.mjs",
                 "scripts/story-graph-canvas.mjs", "scripts/story-graph-sync.mjs",
-                "scripts/desktop-generation.mjs", "scripts/canvas-output-media.mjs", "scripts/studio-node.mjs", "scripts/studio-batch.mjs", "scripts/studio-workflow.mjs", "scripts/load-studio-board.mjs", "scripts/studio-canvas-client.mjs", "scripts/sync-story-canvas.mjs",
+                "scripts/desktop-generation.mjs", "scripts/canvas-output-media.mjs", "scripts/studio-node.mjs", "scripts/studio-batch.mjs", "scripts/studio-workflow.mjs", "scripts/studio-library.mjs", "scripts/load-studio-board.mjs", "scripts/studio-canvas-client.mjs", "scripts/sync-story-canvas.mjs",
                 ".agents/skills/storycraft/SKILL.md", ".agents/skills/storycraft/references/production.md",
                 "docs/AGENT_MCP.md", "docs/OPERATIONS.md", "docs/STUDIO-MCP.md",
                 "docs/MCP-WORKFLOW.md", "docs/BATCH-GENERATION.md",

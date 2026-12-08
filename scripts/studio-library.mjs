@@ -1,0 +1,241 @@
+import {constants} from 'node:fs';
+import {link, mkdir, open, readFile, realpath, stat, unlink} from 'node:fs/promises';
+import {createHash, randomUUID} from 'node:crypto';
+import {isAbsolute, join, relative, sep} from 'node:path';
+
+export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+const mediaKinds = {
+  'audio/mpeg':'audio', 'audio/wav':'audio', 'video/mp4':'video',
+  'image/png':'image', 'image/jpeg':'image', 'image/webp':'image', 'image/gif':'image',
+};
+export const uploadMimes = Object.keys(mediaKinds);
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const uploadPrefix = '/storage/v1/object/upload/sign/';
+const replayMismatch = 'This upload operation ID belongs to different reviewed inputs.';
+
+function check(condition, message) {
+  if (!condition) throw Error(message);
+}
+
+function mediaSignature(bytes, mime) {
+  const label = (from, to) => bytes.toString('latin1', from, to);
+  switch (mime) {
+    case 'image/png': return bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) && label(12, 16) === 'IHDR';
+    case 'image/jpeg': return bytes.length >= 4 && bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'));
+    case 'image/gif': return bytes.length >= 13 && ['GIF87a', 'GIF89a'].includes(label(0, 6));
+    case 'image/webp': return bytes.length >= 20 && label(0, 4) === 'RIFF' && label(8, 12) === 'WEBP' && ['VP8 ', 'VP8L', 'VP8X'].includes(label(12, 16));
+    case 'audio/wav': return bytes.length >= 44 && label(0, 4) === 'RIFF' && label(8, 12) === 'WAVE';
+    case 'audio/mpeg': {
+      let start = 0;
+      if (label(0, 3) === 'ID3') {
+        if (bytes.length < 10 || bytes[3] < 2 || bytes[3] > 4 || bytes.subarray(6, 10).some(value => value & 128)) return false;
+        start = 10 + bytes.subarray(6, 10).reduce((size, value) => size * 128 + value, 0);
+        if (bytes[3] === 4 && (bytes[5] & 16)) start += 10;
+      }
+      if (start + 4 > bytes.length) return false;
+      const [sync, flags, rate] = bytes.subarray(start, start + 3);
+      return sync === 255 && (flags & 224) === 224 && (flags & 24) !== 8 && (flags & 6) === 2 &&
+        (rate & 240) !== 240 && (rate & 12) !== 12;
+    }
+    case 'video/mp4': return bytes.length >= 16 && label(4, 8) === 'ftyp' &&
+      bytes.readUInt32BE(0) >= 16 && bytes.readUInt32BE(0) <= bytes.length &&
+      !['qt  ', 'M4A ', 'M4B ', 'M4P '].includes(label(8, 12));
+    default: return false;
+  }
+}
+
+async function verifiedBytes(input, roots) {
+  const canonical = await realpath(input.path);
+  const allowed = await Promise.all(roots.map(root => realpath(root).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  })));
+  check(allowed.some(root => {
+    if (!root) return false;
+    const subpath = relative(root, canonical);
+    return subpath && subpath !== '..' && !subpath.startsWith('..' + sep) && !isAbsolute(subpath);
+  }), 'Use a canonical local file under this workspace assets directory or STORYCRAFT_PROJECT_MEDIA_DIR.');
+
+  const handle = await open(canonical, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const file = await handle.stat({bigint:true});
+    const canonicalNow = await realpath(canonical);
+    const named = await stat(canonicalNow, {bigint:true});
+    check(canonicalNow === canonical && file.ino === named.ino && file.dev === named.dev && file.isFile() &&
+      file.size === BigInt(input.bytes), 'Local media must be a regular file of the reviewed size.');
+    const bytes = Buffer.allocUnsafe(input.bytes);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const {bytesRead} = await handle.read(bytes, offset, bytes.length - offset, offset);
+      check(bytesRead > 0, 'Local media changed while reading the reviewed bytes.');
+      offset += bytesRead;
+    }
+    const {bytesRead} = await handle.read(Buffer.alloc(1), 0, 1, offset);
+    check(bytesRead === 0 && createHash('sha256').update(bytes).digest('hex') === input.sha256,
+      'Local media SHA-256 or byte count changed.');
+    check(mediaSignature(bytes, input.mime), 'Local media signature does not match the reviewed MIME.');
+    return bytes;
+  } finally { await handle.close(); }
+}
+
+async function saved(dir, name) {
+  try { return JSON.parse(await readFile(join(dir, name + '.json'), 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; return null; }
+}
+
+async function syncDirectory(path) {
+  if (process.platform === 'win32') return;
+  const handle = await open(path, 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+// Install an immutable, flushed step. An exclusive link selects at most one creator.
+async function record(dir, step, data) {
+  const temporary = join(dir, '.' + randomUUID() + '.part');
+  const target = join(dir, step + '.json');
+  try {
+    const file = await open(temporary, 'wx', 0o600);
+    try { await file.writeFile(JSON.stringify(data) + '\n'); await file.sync(); }
+    finally { await file.close(); }
+    try { await link(temporary, target); }
+    catch (error) { if (error.code === 'EEXIST') return false; throw error; }
+    await syncDirectory(dir);
+    return true;
+  } finally { await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+}
+
+function identifier(value, asset = false) {
+  const id = typeof value === 'string' ? (asset ? value.replace(/^asset:/, '') : value) : '';
+  return uuid.test(id) ? id.toLowerCase() : undefined;
+}
+
+function signedPut(data, {mime, bytes}) {
+  const candidates = [];
+  const scan = (record, depth) => {
+    if (!record || typeof record !== 'object' || depth > 6) return;
+    for (const key of ['url', 'uploadUrl', 'upload_url']) {
+      if (typeof record[key] === 'string') candidates.push({
+        url:record[key], method:record.method ?? record.uploadMethod,
+        headers:record.headers ?? record.requiredHeaders ?? {},
+      });
+    }
+    for (const value of Object.values(record)) scan(value, depth + 1);
+  };
+  scan(data, 0);
+  check(candidates.length === 1 && candidates[0].method === 'PUT', 'Expected one structured PUT instruction.');
+  const {url, headers} = candidates[0];
+  const endpoint = new URL(url);
+  check(endpoint.protocol === 'https:' && endpoint.hostname.endsWith('.supabase.co') && !endpoint.port &&
+    !endpoint.username && !endpoint.password && !endpoint.hash && endpoint.pathname.startsWith(uploadPrefix) &&
+    endpoint.pathname.length > uploadPrefix.length, 'Expected a qualified Studio storage URL.');
+  check(headers && typeof headers === 'object' && !Array.isArray(headers) &&
+    Object.values(headers).every(value => typeof value === 'string'), 'Invalid Studio storage headers.');
+  const requestHeaders = new Headers(headers);
+  check(!['host', 'connection', 'transfer-encoding', 'proxy-authorization'].some(key => requestHeaders.has(key)) &&
+    (!requestHeaders.has('content-length') || requestHeaders.get('content-length') === String(bytes)) &&
+    (!requestHeaders.has('content-type') || [mime, 'application/octet-stream'].includes(requestHeaders.get('content-type'))),
+  'Studio storage headers conflict with the reviewed upload.');
+  if (!requestHeaders.has('content-type')) requestHeaders.set('content-type', mime);
+  return {url:endpoint.href, headers:requestHeaders};
+}
+
+function metadata(value, assetId, input) {
+  const asset = value?.asset ?? value;
+  const bytes = asset?.bytes ?? asset?.sizeBytes ?? asset?.byteSize ?? asset?.size;
+  const state = asset?.state ?? asset?.status;
+  // The metadata tool returns ready assets and older replies can omit state.
+  check(identifier(asset?.id ?? asset?.assetId, true) === assetId && asset?.kind === mediaKinds[input.mime] &&
+    (state == null || state === 'ready') && (bytes == null || bytes === input.bytes) &&
+    (asset.mime == null || asset.mime === input.mime), 'Studio Library verification did not match the reviewed media.');
+  return {asset_id:assetId, kind:asset.kind, ...(bytes == null ? {} : {studio_bytes:bytes})};
+}
+
+export async function libraryUpload(params, {local, withStudio, root, projectMedia, fetchBytes = fetch}) {
+  const {project_id, path, mime, bytes, sha256} = params;
+  const operation_id = identifier(params.operation_id);
+  check(typeof project_id === 'string' && project_id.length > 0 && operation_id &&
+    typeof path === 'string' && isAbsolute(path) && uploadMimes.includes(mime) &&
+    Number.isInteger(bytes) && bytes > 0 && bytes <= MAX_UPLOAD_BYTES &&
+    typeof sha256 === 'string' && /^[a-f\d]{64}$/.test(sha256),
+  'Provide a project ID, UUID operation ID, absolute media path, supported MIME, size through 512 MiB and lowercase SHA-256.');
+  const input = {project_id, operation_id, path, mime, bytes, sha256};
+  const receipt = {project_id, operation_id, mime, bytes, sha256};
+  const {project} = await local('projects.get', {project_id});
+  check(project?.id === project_id, 'Select the existing Storycraft project for this upload.');
+  const base = join(root, 'studio-library-uploads');
+  const dir = join(base, operation_id);
+  let creating = await saved(dir, 'creating');
+  let payload;
+  if (!creating) {
+    payload = await verifiedBytes(input, [join(root, 'assets'), ...(projectMedia ? [projectMedia] : [])]);
+    await mkdir(dir, {recursive:true, mode:0o700});
+    await syncDirectory(root);
+    await syncDirectory(base);
+    creating = await saved(dir, 'creating');
+  }
+  const checkReplay = prior => check(JSON.stringify(prior) === JSON.stringify(input), replayMismatch);
+  if (creating) checkReplay(creating);
+  const completed = await saved(dir, 'completed');
+  if (completed) return {...receipt, ...completed, status:'completed'};
+  const uploaded = await saved(dir, 'uploaded');
+  const reconcile = async (call, intentId) => {
+    const known = await saved(dir, 'provider_asset');
+    let assetId = identifier(known?.asset_id, true);
+    if (!assetId) {
+      const result = await call('complete_upload', {intentId});
+      assetId = identifier(result?.assetId ?? result?.asset?.id ?? result?.id, true);
+      check(assetId, 'Studio completion did not return a Library ID.');
+      if (!await record(dir, 'provider_asset', {asset_id:assetId})) {
+        check((await saved(dir, 'provider_asset')).asset_id === assetId, 'Studio returned conflicting Library IDs.');
+      }
+    }
+    const verified = metadata(await call('get_asset', {assetId}), assetId, input);
+    await record(dir, 'completed', verified);
+    return {...receipt, ...verified, status:'completed'};
+  };
+  if (uploaded) {
+    try { return await withStudio(call => reconcile(call, uploaded.intent_id), ['complete_upload', 'get_asset']); }
+    catch { return {...receipt, status:'completion_pending', intent_id:uploaded.intent_id}; }
+  }
+  const held = async () => {
+    const intent = await saved(dir, 'created');
+    if (!intent) return {...receipt, status:'creation_unknown'};
+    const transfer = await saved(dir, 'transferring');
+    return {...receipt, status:transfer ? 'upload_unknown' : 'upload_held', intent_id:intent.intent_id};
+  };
+  if (creating) return held();
+
+  const tools = ['create_upload', 'complete_upload', 'get_asset'];
+  let entered = false;
+  return withStudio(async call => {
+    entered = true;
+    if (!await record(dir, 'creating', input)) {
+      checkReplay(await saved(dir, 'creating'));
+      return held();
+    }
+    let intent_id;
+    try {
+      const instructions = await call('create_upload', {mime, bytes, sha256});
+      intent_id = identifier(instructions?.intentId ?? instructions?.intent?.id);
+      check(intent_id, 'Studio did not return a recognized upload intent ID.');
+      await record(dir, 'created', {intent_id});
+      const maximum = instructions.maxBytes ?? instructions.maxSizeBytes ?? instructions.intent?.maxBytes;
+      check(maximum == null || Number.isInteger(maximum) && bytes <= maximum, 'Media exceeds the Studio type limit.');
+      const storage = signedPut(instructions, input);
+      await record(dir, 'transferring', {intent_id});
+      const response = await fetchBytes(storage.url, {
+        method:'PUT', headers:storage.headers, body:payload, redirect:'error', signal:AbortSignal.timeout(120000),
+      });
+      const accepted = response.ok;
+      await response.body?.cancel().catch(() => {});
+      check(accepted, 'Studio storage did not accept the media bytes.');
+      await record(dir, 'uploaded', {intent_id});
+    } catch { return held(); }
+    try { return await reconcile(call, intent_id); }
+    catch { return {...receipt, status:'completion_pending', intent_id}; }
+  }, tools).catch(error => {
+    if (entered && error.message === replayMismatch) throw error;
+    // Transport failures can contain the provider's transient signed instruction.
+    throw Error('Storycraft could not establish or reconcile this Studio upload. Reuse the operation ID.');
+  });
+}
