@@ -12,4 +12,4 @@ Workspace startup and portable project import preserve blank anchor prompts on
 shots using concept references. The legacy description fallback applies when
 the shot has its anchor enabled and no authored anchor prompt.
 
-The initial source freeze and portability changes are recorded in [SOURCE_FREEZE.json](SOURCE_FREEZE.json). Current provider setup is documented in [Studio MCP](STUDIO-MCP.md).
+The initial source freeze and portability changes are recorded in [SOURCE_FREEZE.json](https://github.com/venetanji/storycraft/blob/main/docs/SOURCE_FREEZE.json). Current provider setup is documented in [Studio MCP](STUDIO-MCP.md).

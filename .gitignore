@@ -29,3 +29,7 @@ __pycache__/
 *.wav
 *.mp3
 *.flac
+
+# Generated GitHub Pages source and output
+/.docs-build/
+/.venv/

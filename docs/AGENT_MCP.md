@@ -2,9 +2,9 @@
 
 ## Choose the connection
 
-The desktop **Agent** uses the provider configured in **Settings > Agent**. Open a shot to get its discussion and scoped context. The desktop Agent receives the same [production techniques](../.agents/skills/storycraft/references/production.md) as external agents. With the private bridge open, Responses API mode can discover and execute Storycraft tools. In **External MCP** mode, your other agent calls the live project tools directly.
+The desktop **Agent** uses the provider configured in **Settings > Agent**. Open a shot to get its discussion and scoped context. The desktop Agent receives the same [production techniques](https://github.com/venetanji/storycraft/blob/main/.agents/skills/storycraft/references/production.md) as external agents. With the private bridge open, Responses API mode can discover and execute Storycraft tools. In **External MCP** mode, your other agent calls the live project tools directly.
 
-External agents can load the [Storycraft skill](../.agents/skills/storycraft/SKILL.md) or read the same techniques with `storycraft_agent_reference`. Pass `topic: "workflows"` to retrieve this longer guide when needed. The private bridge forwards project commands to the open native document. See [connection and workspace selection](OPERATIONS.md#mcp-and-automation). Read the actual tool schema before a write. Examples below use dotted command names. Typed MCP tool names replace periods with underscores and add `storycraft_`.
+External agents can load the [Storycraft skill](https://github.com/venetanji/storycraft/blob/main/.agents/skills/storycraft/SKILL.md) or read the same techniques with `storycraft_agent_reference`. Pass `topic: "workflows"` to retrieve this longer guide when needed. The private bridge forwards project commands to the open native document. See [connection and workspace selection](OPERATIONS.md#mcp-and-automation). Read the actual tool schema before a write. Examples below use dotted command names. Typed MCP tool names replace periods with underscores and add `storycraft_`.
 
 ## Edit and combine concepts
 

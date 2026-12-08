@@ -1,0 +1,21 @@
+/* Keep the handbook within the same quiet, ink-and-blue palette as the app. */
+.wy-nav-side { background: #16232f; }
+.wy-side-nav-search, .wy-nav-top { background: #183f58; }
+.wy-side-nav-search > a, .wy-nav-top a { color: #fff; }
+.wy-menu-vertical header, .wy-menu-vertical p.caption { color: #8fc0db; }
+.wy-nav-content { max-width: 1100px; }
+.rst-content a { color: #18577b; }
+.rst-content .headerlink { color: #18577b; }
+.rst-content h1 { letter-spacing: -.016em; }
+.rst-content :is(h1, h2, h3) { scroll-margin-top: 3.5rem; }
+.rst-content img { border: 1px solid #cbd5df; border-radius: 8px; }
+.rst-content .wy-table-responsive { margin-bottom: 1.5em; }
+.rst-content .wy-table-responsive table td { white-space: normal; }
+a:focus-visible, button:focus-visible, input:focus-visible {
+  outline: 3px solid #11719b;
+  outline-offset: 2px;
+}
+@media (max-width: 768px) {
+  .wy-nav-content { padding: 1.25rem; }
+  .rst-content .wy-table-responsive table { min-width: 26rem; }
+}
