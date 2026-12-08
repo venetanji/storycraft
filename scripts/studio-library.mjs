@@ -152,6 +152,21 @@ function metadata(value, assetId, input) {
   return {asset_id:assetId, kind:asset.kind, ...(bytes == null ? {} : {studio_bytes:bytes})};
 }
 
+function previewMetadata(asset) {
+  const data = {};
+  for (const [field, value, maximum] of [
+    ['width', asset.width, 65535], ['height', asset.height, 65535],
+    ['duration_ms', asset.durationMs, Number.MAX_SAFE_INTEGER],
+    ['bytes', asset.bytes ?? asset.download?.bytes, Number.MAX_SAFE_INTEGER],
+  ]) {
+    if (Number.isSafeInteger(value) && value > 0 && value <= maximum) data[field] = value;
+  }
+  const mime = asset.mime ?? asset.download?.mime;
+  if (typeof mime === 'string' && /^(image|audio|video)\/[a-z0-9.+-]{1,48}$/.test(mime) &&
+      mime.startsWith(asset.kind + '/')) data.mime = mime;
+  return data;
+}
+
 export async function libraryInspect({project_id, items}, {local, withStudio}) {
   check(typeof project_id === 'string' && project_id.length && Array.isArray(items) &&
     items.length > 0 && items.length <= 8, 'Choose an existing project and 1-8 Library assets.');
@@ -191,7 +206,8 @@ export async function libraryInspect({project_id, items}, {local, withStudio}) {
           uploadMimes.includes(block.mimeType) && block.mimeType.startsWith('image/') &&
           typeof block.data === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data))
           .map(({type, mimeType, data}) => ({type, mimeType, data}));
-        return {candidate:{...candidate, kind:asset.kind, state:'ready', inline_images:images.length}, images};
+        return {candidate:{...candidate, kind:asset.kind, state:'ready', inline_images:images.length,
+          ...previewMetadata(asset), ...(asset.kind==='video' && images.length===0 ? {poster:'unavailable'} : {})}, images};
       } catch {
         return {candidate:{...candidate, error:'Studio did not return the requested ready Library preview.'}};
       }
@@ -222,7 +238,7 @@ function downloadDiagnostic(error, method) {
   if ([429,500,502,503,504].includes(status) || /\b(?:429|500|502|503|504)\b|timed? out|temporarily unavailable/i.test(detail) ||
       ['ETIMEDOUT','ECONNRESET','EAI_AGAIN'].includes(code))
     return 'Studio could not serve this download temporarily. Retry the same asset after a pause.';
-  if (error instanceof SyntaxError) return 'Studio returned an unreadable download response.';
+  if (error instanceof SyntaxError || error?.studioSource === 'invalid_reply') return 'Studio returned an unreadable download response.';
   return method === 'confirm_download'
     ? 'Studio could not confirm the saved download. Retry the same asset to reconcile its receipt.'
     : 'Studio could not provide this Library original.';

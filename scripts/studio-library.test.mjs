@@ -316,6 +316,32 @@ test('Library previews share one connection with at most four active reads', asy
   assert.equal(connections, 1);
 });
 
+test('Library inspection preserves bounded media facts when Studio returns no video poster', async () => {
+  const asset_id = randomUUID();
+  const deps = {
+    local:async () => ({project:{id:'project'}}),
+    withStudio:async work => work(async (name, args) => {
+      assert.equal(name, 'get_asset');
+      assert.deepEqual(args, {assetId:asset_id, preview:true});
+      return {structuredContent:{id:asset_id, kind:'video', state:'ready', width:3840, height:2160,
+        durationMs:8000,durationSeconds:999,mediaUrl:signed,
+        download:{bytes:32000,mime:'video/mp4',url:signed}, origin:'private metadata'}, content:[]};
+    }),
+  };
+  const response = await libraryInspect({project_id:'project',items:[{asset_id}]}, deps);
+  assert.deepEqual(response.results[0], {asset_id, provenance:'unbound_library_candidate', kind:'video',
+    state:'ready', inline_images:0, width:3840,height:2160,duration_ms:8000,bytes:32000,mime:'video/mp4',poster:'unavailable'});
+  assert.deepEqual(response.preview_content,[]);
+  assert.doesNotMatch(JSON.stringify(response), /secret|supabase|private metadata/);
+  deps.withStudio = async work => work(async () => ({
+    structuredContent:{id:asset_id,kind:'video',width:999999,height:'2160',durationMs:Infinity,bytes:-1,mime:'image/png'},
+    content:[{type:'image',mimeType:'image/png',data:'YWJj'}],
+  }));
+  const withPoster = await libraryInspect({project_id:'project',items:[{asset_id}]}, deps);
+  assert.deepEqual(withPoster.results[0], {asset_id, provenance:'unbound_library_candidate', kind:'video',
+    state:'ready', inline_images:1});
+});
+
 async function downloadFixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'storycraft-download-'));
   t.after(() => rm(dir, {recursive:true, force:true}));

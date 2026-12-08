@@ -75,9 +75,25 @@ async function record(local,base,entry,result) {
   await local('canvas.batch_record',{...mutation(base,entry),run_id:result.runId,
     status,outputs:result.outputs??[]});
 }
-async function unavailable(local,base,entry) {
+async function unavailable(local,base,entry,diagnostic) {
   // Never retry a paid call, even when Studio may have accepted before timing out.
-  await local('canvas.batch_record',{...mutation(base,entry),unavailable:true});
+  await local('canvas.batch_record',{...mutation(base,entry),unavailable:true,...(diagnostic?{diagnostic}:{})});
+}
+function dispatchDiagnostic(error, replied, result) {
+  if (result) return {kind:'native_receipt_failed',candidate_run_id:result.runId};
+  if (replied) return {kind:'invalid_run_reply'};
+  const rpc = error?.studioSource === 'rpc_error';
+  const code = error?.studioCode;
+  const kind = rpc && [-32700,-32600,-32601,-32602].includes(code) ? 'rpc_rejection' : {
+    rpc_error:'rpc_error', tool_result:'tool_result', invalid_reply:'invalid_run_reply',
+    transport_disconnected:'transport_disconnected', transport_timeout:'transport_timeout',
+  }[error?.studioSource] ?? 'unclassified';
+  const status = error?.studioHttpStatus;
+  return {kind,
+    ...(rpc && Number.isInteger(code) && code >= -32700 && code <= -32000 ? {rpc_code:code} : {}),
+    ...(kind === 'tool_result' && Number.isInteger(code) && code >= 0 && code <= 9999 ? {tool_code:code} : {}),
+    ...(Number.isInteger(status) && status >= 400 && status <= 599 ? {http_status:status} : {}),
+  };
 }
 
 export async function batchCommand(method,params,{local,withStudio}) {
@@ -115,9 +131,13 @@ export async function batchCommand(method,params,{local,withStudio}) {
       for(let wave=0;pending.length&&wave<8;wave++) {
         let claimed=0;
         await dispatchByCanvas(pending,concurrency,async e=>{
-          let dispatching=false;
+          let dispatching=false, replied=false, result;
           try {
-            const result=await operate(call,{projectId:e.canvas_id,nodeId:e.node_id,action:'run',
+            result=await operate(async (name,args)=>{
+              const reply=await call(name,args);
+              if (name==='run_canvas') replied=true;
+              return reply;
+            },{projectId:e.canvas_id,nodeId:e.node_id,action:'run',
               operationId:e.run.operation,approvedQuote:e.run.batch.approved_quote},{beforeSubmit:async()=>{
                 const claim=await local('canvas.batch_claim',mutation(base,e));
                 if(!claim.claimed) throw new NoDispatchSlot();
@@ -125,7 +145,7 @@ export async function batchCommand(method,params,{local,withStudio}) {
               }});
             await record(local,base,e,result);
           } catch(error) {
-            if(dispatching) await unavailable(local,base,e);
+            if(dispatching) await unavailable(local,base,e,dispatchDiagnostic(error,replied,result));
             else if(!(error instanceof NoDispatchSlot)) await local('canvas.batch_reject',mutation(base,e));
           }
         });
