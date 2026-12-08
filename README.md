@@ -1,64 +1,67 @@
 # Storycraft
 
-Prompt authors and compiler contributors must read the
-[prompt authoring guide](docs/PROMPT-AUTHORING.md) before preparing new shots.
+Storycraft is a local-first desktop workspace for planning films, developing shots, comparing takes and editing a cut. Keep characters, locations and reference media with the project; use Studio or ElevenLabs when you want to generate new material.
 
-Storycraft is a native Linux workspace for developing a film shot by shot. Authors connect characters and locations to shots, prepare FLUX requests, compare takes and trim a picture sequence. An external agent runs generation through the authenticated BFL Studio MCP.
+[Download Storycraft RC3](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc3) · [Desktop requirements](docs/DESKTOP_PREVIEWS.md) · [Illustrated workspace guide](docs/WORKSPACE-GUIDE.md)
 
-[Discuss shots with Codex or an external agent](docs/AGENT_CHAT.md). For the shared Storycraft skill and production workflows, see [Agent and MCP](docs/AGENT_MCP.md).
+[![Storycraft’s Production board with numbered scenes and lettered shots in the Harbor Study demo](docs/images/production.webp)](docs/WORKSPACE-GUIDE.md#production)
 
-[Download Storycraft RC3](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc3) for Linux x64, Apple silicon or Windows x64. [Desktop requirements](docs/DESKTOP_PREVIEWS.md)
+## Quick start
+
+1. **Install.** Download the archive for Linux x64, Apple silicon or Windows x64. Extract it, keep `resources` next to the executable, and follow the [requirements for your OS](docs/DESKTOP_PREVIEWS.md). You can plan, import and edit locally without signing in.
+2. **Open a project.** Use the project menu at top left → **New project**, or choose **Settings → General → Import project JSON** to open an existing project. Project JSON describes the edit; keep any linked media available separately.
+3. **Build a scene.** Open **Production → List**, choose **Add scene**, then **Add to scene → Shot**. Bring images, clips or audio in through **Library → Import media**. To turn a Library image or clip into a storyboard entry, open its **… → Add to storyboard** menu.
+4. **Make a cut.** Open **Sequencer** to preview the picture, arrange shots and place **Voice** or **SFX**. Use **FilmCraft export** for an editable handoff with those audio tracks. **Export MP4** includes the audio already embedded in the selected picture takes, not the added tracks.
+
+## Workspace tabs
+
+| Tab | Where to start |
+| --- | --- |
+| [Production](docs/WORKSPACE-GUIDE.md#production) | Use **List** for scenes and shots; use **Graph** for a linked production canvas. Open a shot to inspect prompts and takes. |
+| [Sequencer](docs/WORKSPACE-GUIDE.md#sequencer) | Arrange and trim picture, add black gaps, place audio and export the current cut. |
+| [Concepts](docs/WORKSPACE-GUIDE.md#concepts) | Build the story’s reference library in **List** or explore relationships in **Graph**. Type `@` in a shot prompt to pick a concept. |
+| [Library](docs/WORKSPACE-GUIDE.md#library) | Import and preview assets, find originals and check generation activity. |
+| [Settings](docs/WORKSPACE-GUIDE.md#settings) | Use **General** for the project, generation and UI scale, or **Agent** for your chat controller and Studio connection. |
+
+The two icons at the right of Production switch the same drawer between **Agent** and **Inspector**. **Regenerate…** opens the inspector; **Generate new take** is the distinct submission action. [See the shot workflow and screenshots](docs/WORKSPACE-GUIDE.md#inspect-and-generate-a-take).
 
 ## See a production
 
-*Klaus Störtebeker* used Storycraft for shot development and FilmCraft for the final cut, titles and sound mix. The production repository contains the prompts, reference roles and a way to refresh the Storycraft picture sequence after a FilmCraft edit. [Explore the Klaus project](https://github.com/venetanji/klaus-storycraft)
+[**Klaus**](https://github.com/venetanji/klaus-storycraft) uses Storycraft for shot development and FilmCraft for the final cut, titles and mix. Start with the [selected-cut guide](https://github.com/venetanji/klaus-storycraft/tree/main/selected-cut) if you want to open its project. The project can load offline; playing linked footage requires the media.
 
-## Install and start
+## MCP and automation
 
-Install Rust with Cargo, Node.js 22.13 or newer, Python 3.11 or newer, FFmpeg and ffprobe with libx264, and libmpv with development headers and pkg-config metadata. Run the native app on an X11 or Wayland desktop.
+- [Agent chat](docs/AGENT_CHAT.md): configure embedded Codex chat, a trusted Responses API endpoint, or an external MCP agent. Review the shot context before sending it.
+- [Studio MCP](docs/STUDIO-MCP.md): configure image and video generation through an authenticated Studio connection. The read-only model catalog in **Settings → Agent** does not grant generation access. Windows is a local editor preview without the private Unix MCP bridge.
+- [Production through Storycraft MCP](docs/MCP-WORKFLOW.md) and [batch generation](docs/BATCH-GENERATION.md): inspect exact references, review and submit bounded batches, and recover saved operations instead of resubmitting them.
+- [Prompt authoring](docs/PROMPT-AUTHORING.md): read this before preparing production prompts or changing their compilation.
+
+## Build from source
+
+On Linux, install Rust with Cargo, Node.js 22.13+, Python 3.11+, FFmpeg/ffprobe with libx264, and libmpv with development headers and pkg-config metadata. See [Desktop requirements](docs/DESKTOP_PREVIEWS.md) for other platforms.
 
 ```sh
 git clone https://github.com/venetanji/storycraft.git
 cd storycraft
 npm ci --ignore-scripts
 cargo build --locked
-export PATH="$PWD/target/debug:$PATH"
-storycraft
+./target/debug/storycraft
 ```
 
-In **Settings → Import project JSON**, choose a Storycraft project. To import from a terminal with the workspace closed, run the following commands from the app checkout. Substitute the path to your copy of the Klaus project.
+With the target workspace closed, check or import a project from the terminal:
 
 ```sh
-storycraft --check-project /path/to/klaus-storycraft/selected-cut/Klaus-selected.storycraft.json
-storycraft --import-project /path/to/klaus-storycraft/selected-cut/Klaus-selected.storycraft.json
-storycraft
+./target/debug/storycraft --check-project /path/to/project.storycraft.json
+./target/debug/storycraft --import-project /path/to/project.storycraft.json
 ```
 
-The prompt project opens offline. For linked moving footage or the picture sequence from the latest cut, follow the [selected-cut guide](https://github.com/venetanji/klaus-storycraft/tree/main/selected-cut).
-
-## MCP and automation
-
-[Batch generation through MCP](docs/BATCH-GENERATION.md) quotes and submits up
-to eight independent Canvas shots concurrently, with durable receipts and one
-combined status call that respects backoff.
-
-Storycraft owns the local document. Selecting **Generate** queues a reviewed request for an external agent. The agent checks the frozen references, binds them to Studio Library assets, submits the job through BFL Studio MCP and returns the result to the shot. The provider operation ID identifies the same job across recovery and restart. [Studio MCP setup and lifecycle](docs/STUDIO-MCP.md)
-
-## Documentation
-
-- [Production workspace](docs/PRODUCTION-WORKSPACE.md) for the storyboard, generation gallery and inspector.
-- [Sequencer](docs/SEQUENCER.md) for shot order, trims, dialogue and local MP4 export.
-- [Working in Storycraft](docs/OPERATIONS.md) for take selection, import limits, workspace sockets and local MCP commands.
-- [Feature coverage](docs/FUNCTIONALITY.md) and [portability](docs/PORTABILITY.md) for implementation boundaries.
-- [RC1 review](docs/RC1-REVIEW.md) for the historical release checklist.
-
-## Development
+Use a separate `STORYCRAFT_DATA_DIR` and `STORYCRAFT_OFFLINE_QA=1` for offline verification.
 
 ```sh
 cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-cargo fmt --check
 npm test
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Use a separate workspace with `STORYCRAFT_OFFLINE_QA=1` for offline checks. See [license status](LICENSE.md) and [third-party notices](docs/THIRD_PARTY_NOTICES.md).
+[Operations](docs/OPERATIONS.md) · [Feature coverage](docs/FUNCTIONALITY.md) · [Portability](docs/PORTABILITY.md) · [License](LICENSE.md) · [Third-party notices](docs/THIRD_PARTY_NOTICES.md)

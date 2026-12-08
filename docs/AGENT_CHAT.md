@@ -1,6 +1,13 @@
 # Discuss a shot
 
-Select a shot in **Production**, then open the right-edge handle and choose **Chat**. In the Graph, Chat is available for a selected node with an explicit local shot link. The same dock also has **Regenerate**; switching tabs or selecting another shot keeps the dock open and preserves each shot's own chat and in-session generation draft. A reply already streaming stays tied to the shot that sent it. The **Regenerate…** action only opens the options; it does not submit a request.
+Select a shot in **Production** and click **Agent** on the right rail. **Agent**
+and **Inspector** switch the same drawer. In **Graph**, Agent is available for
+a selected node that links to a local shot. Changing shots preserves each shot’s
+chat history and in-session generation draft. A streaming reply stays tied to
+the shot that sent it. **Regenerate…** opens the Inspector without submitting a
+request.
+
+[See the drawer in the illustrated workspace guide](WORKSPACE-GUIDE.md#inspect-and-generate-a-take).
 
 ## Embedded Codex
 

@@ -14,9 +14,8 @@ Windows is a **local editor preview**. The private Unix agent bridge is not avai
 
 CI exercises an extracted executable against a fresh project file. This checks dependency loading and the document entry point. On Linux it also opens the fixture in the extracted application under Xvfb and waits for a visible window. Neither check is a human graphics, audio or live generation test.
 
-### Try the reviewed workflow offline
+### Try the workspace offline
 
-1. Open **Production**, pick a scene, then a shot. Open **Regenerate**, edit the prompt and use `@` to pick a concept image. Close to discard. **Generate new take** is the only submission button in this drawer. A Studio request waits for an external agent; opening the drawer again does not resubmit it.
-2. Preview a returned take in the shot viewer. If a video already occupies the cut, it and its trim survive new imports. **Use in cut** deliberately changes the selected video; selecting the original restores its own trim. A first-ever video is selected automatically.
-3. On a scene card header, **Drafts** lets you save different scene/shot writing. Preview a version, then **Use this writing**. The previous writing is retained and applying a version never changes cut order, trims, media or jobs. A revision from a different shot lineup can be read but not applied.
-4. In **Concepts**, use **List** for the media records and **Story graph** to navigate relationships, notes and source citations. These relationships don't grant permission to use concept images. Open a shot’s **Agent** drawer to discuss a pinned snapshot with [Codex chat or a separate external agent](AGENT_CHAT.md).
+Start with the [illustrated workspace guide](WORKSPACE-GUIDE.md). You can import
+a project, compare media, use scene writing drafts, and edit a cut without
+connecting a generation provider. Use a separate workspace for experiments.
