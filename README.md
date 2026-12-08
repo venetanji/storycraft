@@ -2,7 +2,7 @@
 
 Storycraft is a local-first desktop workspace for planning films, developing shots, comparing takes and editing a cut. Keep characters, locations and reference media with the project; use Studio or ElevenLabs when you want to generate new material.
 
-[Download Storycraft RC3](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc3) · [Desktop requirements](docs/DESKTOP_PREVIEWS.md) · [Illustrated workspace guide](docs/WORKSPACE-GUIDE.md)
+[Download Storycraft RC3](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc3) · [Desktop requirements](docs/DESKTOP_PREVIEWS.md) · [Illustrated workspace guide](docs/WORKSPACE-GUIDE.md) · [Documentation site](https://venetanji.github.io/storycraft/)
 
 [![Storycraft’s Production board with numbered scenes and lettered shots in the Harbor Study demo](docs/images/production.webp)](docs/WORKSPACE-GUIDE.md#production)
 
@@ -64,4 +64,4 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-[Operations](docs/OPERATIONS.md) · [Feature coverage](docs/FUNCTIONALITY.md) · [Portability](docs/PORTABILITY.md) · [License](LICENSE.md) · [Third-party notices](docs/THIRD_PARTY_NOTICES.md)
+[Maintain the docs site](docs/DOCUMENTATION.md) · [Operations](docs/OPERATIONS.md) · [Feature coverage](docs/FUNCTIONALITY.md) · [Portability](docs/PORTABILITY.md) · [License](LICENSE.md) · [Third-party notices](docs/THIRD_PARTY_NOTICES.md)

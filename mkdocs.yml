@@ -1,0 +1,51 @@
+site_name: Storycraft Handbook
+site_description: Plan scenes, develop shots, and finish a cut in Storycraft.
+site_url: https://venetanji.github.io/storycraft/
+repo_url: https://github.com/venetanji/storycraft
+repo_name: venetanji/storycraft
+edit_uri: ""
+docs_dir: .docs-build/source
+site_dir: .docs-build/site
+strict: true
+theme:
+  name: readthedocs
+  highlightjs: false
+plugins:
+  - search
+markdown_extensions:
+  - toc:
+      permalink: true
+  - tables
+  - fenced_code
+extra_css:
+  - docs/stylesheets/storycraft.css
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    unrecognized_links: warn
+nav:
+  - Start here:
+      - Overview: README.md
+      - Desktop setup: docs/DESKTOP_PREVIEWS.md
+      - Workspace tour: docs/WORKSPACE-GUIDE.md
+  - Work on a film:
+      - Sequencer: docs/SEQUENCER.md
+      - Prompt authoring: docs/PROMPT-AUTHORING.md
+      - Operations: docs/OPERATIONS.md
+  - Agents and Studio:
+      - Agent chat: docs/AGENT_CHAT.md
+      - Agent setup: docs/AGENT_MCP.md
+      - Production workflow: docs/MCP-WORKFLOW.md
+      - Studio connection: docs/STUDIO-MCP.md
+      - Batch generation: docs/BATCH-GENERATION.md
+      - MCP tool reference: reference/mcp-tools.md
+  - Project:
+      - Feature coverage: docs/FUNCTIONALITY.md
+      - Portability: docs/PORTABILITY.md
+      - Maintaining this site: docs/DOCUMENTATION.md
+      - License: LICENSE.md
+      - Third-party notices: docs/THIRD_PARTY_NOTICES.md
