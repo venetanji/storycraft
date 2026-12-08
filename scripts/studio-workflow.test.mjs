@@ -91,6 +91,32 @@ test('canvas creation uses the saved UUID and caches only the acknowledged new b
   assert.deepEqual(calls[0],{name:'create_canvas',args:{operationId:id,title:'Night'}});
   assert.equal(localCalls[1].name,'canvas.import_board');assert.equal(localCalls[1].args.board.id,'new-board');
 });
+test('canvas discovery forwards only bounded read-only pagination',async()=>{
+  const calls=[];
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>work(async(name,args)=>{assert.deepEqual(allowed,['list_canvases']);calls.push({name,args});return {items:[]};})};
+  await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'boards',kind:'canvases',cursor:'page',limit:25,query:'ignored',download:true}]},deps);
+  assert.deepEqual(calls,[{name:'list_canvases',args:{limit:25,before:'page'}}]);
+  await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'boards',kind:'canvases',limit:26}]},deps),/1-25/);
+});
+test('an existing canvas loads through the maintained reader and links as Concepts without a provider write',async()=>{
+  const id='1446b475-5276-4b94-bcc3-96ff4607910e',calls=[],localCalls=[];
+  const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},
+    withStudio:async(work,allowed)=>work(async(name,args)=>{assert.deepEqual(allowed,['read_canvas']);assert.equal(name,'read_canvas');calls.push(args);return {projectId:id,revision:2,title:'Knowledge',nodes:[],scenes:[]};})};
+  const r=await workflowCommand('canvas.load',{project_id:'p',canvas_id:id,operation_id:'load',concept:true},deps);
+  assert.equal(r.cached,true);assert.equal(r.cards,0);assert.ok(calls.every(c=>c.projectId===id));
+  assert.equal(localCalls[1].args.concept,true);assert.equal(localCalls[1].args.board.id,id);
+  const before=calls.length;await assert.rejects(workflowCommand('canvas.load',{project_id:'p',canvas_id:'a title',operation_id:'load'},deps),/exact/);assert.equal(calls.length,before);
+});
+test('loading preserves existing native links and reports cache failure without modifying Studio',async()=>{
+  const id='1446b475-5276-4b94-bcc3-96ff4607910e',f=fixture({cacheFails:true});
+  f.board.id=id;const old=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>old(call=>work(async(name,args)=>({...await call(name,args),projectId:id})),allowed);
+  const r=await f.invoke('canvas.load',{canvas_id:id,operation_id:'load'});
+  assert.equal(r.cached,false);assert.equal(r.canvas_id,id);assert.match(r.cache_error,/cache unavailable/);
+  const cached=f.localCalls.find(c=>c.name==='canvas.import_board').args.board;
+  assert.equal(cached.cards.find(c=>c.id==='v0').local_shot,'native-v0');
+  assert.equal(f.calls.filter(c=>['update_canvas','run_canvas','create_canvas'].includes(c.name)).length,0);
+});
 test('canvas creation refuses invalid identity before connecting and retains an acknowledged ID after read failure',async()=>{
   let opens=0,creates=0;
   const deps={local:async()=>({project:{id:'p'}}),withStudio:async work=>{opens++;return work(async name=>{if(name==='create_canvas'){creates++;return {projectId:'created-once'};}throw Error('read unavailable');});}};

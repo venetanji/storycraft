@@ -94,11 +94,14 @@ function editsFor(params,project,board) {
 async function cache(local,params,board,result) {
   try {
     await local('canvas.import_board',{project_id:params.project_id,operation_id:params.operation_id+':cache',board,
+      ...(params.concept===true?{concept:true}:{}),
       ...(params.episode?{episode:params.episode}:{})});
     return {...result,cached:true};
   } catch(error) {
     return {...result,cached:false,cache_error:error.message,
-      recovery:'Studio edit is applied. Use canvas.sync to refresh the cache; do not submit the edit again.'};
+      recovery:result.loaded===true
+        ?'Studio was read without changes. Load the same canvas ID again to recover its native cache.'
+        :'Studio edit is applied. Use canvas.sync to refresh the cache; do not submit the edit again.'};
   }
 }
 function editArgs(p) {
@@ -116,6 +119,7 @@ export async function workflowCommand(method,p,{local,withStudio}) {
       const limit=r.limit??20;check(Number.isInteger(limit)&&limit>=1&&limit<=25,'Metadata limit must be 1-25.');
       check(r.media_kind==null||['image','video','audio'].includes(r.media_kind),'Invalid media kind.');
       const page={limit,...(r.cursor?{cursor:r.cursor}:{}),...(r.media_kind?{kind:r.media_kind}:{})};
+      if(r.kind==='canvases')return {...r,tool:'list_canvases',args:{limit,...(r.cursor?{before:r.cursor}:{})}};
       if(r.kind==='models')return {...r,tool:'list_models',args:{}};
       if(r.kind==='active')return {...r,tool:'list_generations',args:{...page,state:'running'}};
       if(r.kind==='asset'){check(nonempty(r.asset_id),'An exact Library asset ID is required.');return {...r,tool:'get_asset',args:{assetId:r.asset_id}};}
@@ -145,6 +149,15 @@ export async function workflowCommand(method,p,{local,withStudio}) {
       }
       return {project_id:p.project_id,snapshots};
     },['read_canvas',...(p.latest_run?['get_canvas_run']:[])]);
+  }
+  if(method==='canvas.load') {
+    check(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(p.canvas_id??''),'Choose an exact Studio canvas UUID.');
+    check(nonempty(p.operation_id),'A stable operation_id is required.');
+    const prior=project.board_library?.boards.find(b=>b.id===p.canvas_id);
+    return withStudio(async call=>{
+      const loaded=await loadStudio(call,p.canvas_id,prior);
+      return cache(local,p,loaded,{project_id:p.project_id,canvas_id:p.canvas_id,revision:loaded.revision,cards:loaded.cards.length,loaded:true});
+    },['read_canvas']);
   }
   if(method==='canvas.create') {
     check(typeof p.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.operation_id),'Canvas creation requires a stable UUID operation_id.');

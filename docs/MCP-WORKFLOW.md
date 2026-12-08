@@ -6,6 +6,13 @@ existing authenticated Studio connection internally; the operator does not need
 to alternate between a Storycraft tool and many direct Studio calls per shot.
 OAuth stays with that connection. No browser session or credential copy is used.
 
+Use `studio.inspect` with `kind:"canvases"` to discover existing boards (up to
+25 per page; `cursor` maps to Studio's `before`). Then `canvas.load` reads an
+exact Canvas UUID through the maintained reader and caches it in this project.
+Set `concept:true` only when linking the intended knowledge-base board to the
+project's Concepts view; `episode` can instead link an episode board. Loading
+does not edit Studio or generate, and preserves existing native links/history.
+
 Use `canvas.create` with a stable UUID and title for another experiment board.
 It creates and caches that exact Studio canvas without generation. Preserve the
 creation receipt if caching fails; recover the existing canvas ID instead of
