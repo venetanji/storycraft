@@ -118,6 +118,7 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     const requests=p.requests.map(r=>{
       const limit=r.limit??20;check(Number.isInteger(limit)&&limit>=1&&limit<=25,'Metadata limit must be 1-25.');
       check(r.media_kind==null||['image','video','audio'].includes(r.media_kind),'Invalid media kind.');
+      check(!['active','recent'].includes(r.kind)||r.media_kind!=='audio','Generation history supports image or video; use a Library search for audio.');
       const page={limit,...(r.cursor?{cursor:r.cursor}:{}),...(r.media_kind?{kind:r.media_kind}:{})};
       if(r.kind==='canvases')return {...r,tool:'list_canvases',args:{limit,...(r.cursor?{before:r.cursor}:{})}};
       if(r.kind==='models')return {...r,tool:'list_models',args:{}};
