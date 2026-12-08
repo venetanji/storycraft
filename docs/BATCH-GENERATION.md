@@ -56,14 +56,23 @@ selections resolved. Model, prompt, camera, reference roles/order and settings
 come from the saved Studio node and its approved quote. Batch execution does
 not reconstruct a prompt or remove character sheets to fit a first frame.
 Studio revalidates the quote against the current node revision before spending.
+A video node's saved prompt and camera are checked for exact `@alias` matches
+on its direct image, sheet, video, audio or media tool inputs. Connected text
+can still contribute directions. Storycraft checks the entire batch before
+requesting any quotes and validates each pending node again before its paid
+claim. Each operation shares a fresh outline per canvas for these checks and
+verifies its revision against the full node read.
+
 A failed read or stale quote before the paid boundary fails only that unclaimed
 entry and releases its local reservation. It cannot be mistaken for ambiguous
 provider acceptance. Review a fresh quote for another attempt.
 
 Dependent anchors, unresolved take choices and downstream/all scopes stay with
-the existing scene/Canvas workflows. The batch path rejects waiting or expanded
-quotes; it never animates every alternative. Tool nodes continue using the
-existing single-node controls.
+the existing scene/Canvas workflows. Studio plans downstream and whole-canvas
+scopes, while the local alias check applies to explicit video-node quotes and
+runs. Connected supplied-empty and generated references retain their selection
+checkpoints in Studio. The batch path requires a ready quote with one step.
+Tool nodes continue using the existing single-node controls.
 
 ## Durable submission and recovery
 

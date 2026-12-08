@@ -11,6 +11,7 @@ function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=
     id,cards:nodes.filter((_,i)=>canvases[i]===id),
   }))}};
   const entries=[];const calls=[];const runs=new Map();
+  const sheet={id:'sheet',kind:'image',alias:'cast',supplied:true,selected:'reviewed-cast'};
   const active=new Set();
   let now=1_000_000, opens=0,peak=0,preparedSnapshot;
   function state() {return structuredClone({project_id:'p',batch_id:'batch',entries,now_ms:now});}
@@ -52,7 +53,11 @@ function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=
   }
   async function studio(name,args) {
     calls.push({studio:name,args:structuredClone(args)});
-    if(name==='read_canvas') return {projectId:args.projectId,revision:1,node:structuredClone(nodes.find(n=>n.id===args.nodeId))};
+    if(name==='read_canvas') return args.nodeId
+      ? {projectId:args.projectId,revision:1,node:structuredClone(nodes.find(n=>n.id===args.nodeId))}
+      : {projectId:args.projectId,revision:1,scenes:[],nodes:structuredClone([
+        sheet,...nodes.filter((_,i)=>canvases[i]===args.projectId)
+      ])};
     if(name==='quote_canvas') return {projectId:args.projectId,revision:1,quote:'quote/'+args.target,credits:1,readyCredits:1,waiting:0,
       steps:[{key:args.target,state:'pending'}]};
     if(name==='run_canvas') {
@@ -79,8 +84,45 @@ function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=
   const quote=()=>batchCommand('canvas.quote_batch',{project_id:'p',targets,concurrency},deps);
   const run=approved=>batchCommand('canvas.run_batch',{project_id:'p',operation_id:'batch',confirm:true,approved_batch:approved},deps);
   const status=extra=>batchCommand('canvas.batch_status',{project_id:'p',batch_id:'batch',...extra},deps);
-  return {quote,run,status,deps,targets,entries,calls,runs,nodes,get opens(){return opens;},get peak(){return peak;},advance(ms){now+=ms;}};
+  return {quote,run,status,deps,targets,entries,calls,runs,nodes,sheet,get opens(){return opens;},get peak(){return peak;},advance(ms){now+=ms;}};
 }
+
+test('a mixed batch with a dangling video alias requests no provider quotes',async()=>{
+  const f=fixture(3,{canvases:['b','b','c']});
+  f.nodes[1].inputs=[];
+  await assert.rejects(f.quote(),/Video node n1 needs connected media for @cast/);
+  assert.equal(f.calls.filter(c=>c.studio==='quote_canvas').length,0);
+});
+
+test('targets share one fresh outline per canvas for each quote and run',async()=>{
+  const f=fixture(4,{canvases:['b','b','c','b']});
+  const outlines=()=>f.calls.filter(c=>c.studio==='read_canvas'&&!c.args.nodeId).map(c=>c.args.projectId).sort();
+  const approved=await f.quote();
+  assert.deepEqual(outlines(),['b','c']);
+  assert.equal((await f.run(approved)).counts.active,4);
+  assert.deepEqual(outlines(),['b','b','c','c']);
+});
+
+test('mismatched outline and node revisions stop batch quote preflight',async()=>{
+  const f=fixture(2);
+  const original=f.deps.withStudio;
+  f.deps.withStudio=work=>original(call=>work(async(name,args)=>{
+    const reply=await call(name,args);
+    return name==='read_canvas'&&!args.nodeId?{...reply,revision:2}:reply;
+  }));
+  await assert.rejects(f.quote(),/revision changed during video reference validation/);
+  assert.equal(f.calls.filter(c=>c.studio==='read_canvas'&&!c.args.nodeId).length,1);
+  assert.equal(f.calls.filter(c=>c.studio==='quote_canvas').length,0);
+});
+
+test('run reads current aliases before any paid claim, even when an old quote has the same revision',async()=>{
+  const f=fixture(2);const quote=await f.quote();
+  f.sheet.alias='reviewed-cast';
+  const result=await f.run(quote);
+  assert.equal(result.counts.failed,2);
+  assert.equal(f.calls.filter(c=>c.local==='canvas.batch_claim').length,0);
+  assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,0);
+});
 
 test('a confirmed batch orders writes per canvas and overlaps independent canvases without starving them',async()=>{
   const f=fixture(8,{canvases:['b','b','b','c','d','b','c','d']});
