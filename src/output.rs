@@ -165,7 +165,7 @@ impl Project {
 
     pub fn normalize_shot_outputs(&mut self) {
         for shot in &mut self.shots {
-            if !shot.black_gap && shot.anchor_prompt.is_empty() {
+            if !shot.black_gap && shot.use_anchor && shot.anchor_prompt.is_empty() {
                 shot.anchor_prompt = shot
                     .description
                     .split("\n\n")
@@ -1186,7 +1186,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_selected_video_migrates_without_becoming_an_anchor() {
+    fn legacy_selected_video_migrates_without_inventing_anchor_copy() {
         let mut project = Project::new("Klaus");
         let shot = Shot {
             id: id(),
@@ -1203,6 +1203,162 @@ mod tests {
         project.normalize_shot_outputs();
         assert_eq!(project.shots[0].video_asset.as_deref(), Some("old-video"));
         assert!(project.shots[0].anchor_asset.is_none());
-        assert_eq!(project.shots[0].anchor_prompt, "Opening frame.");
+        assert!(project.shots[0].anchor_prompt.is_empty());
+    }
+
+    #[test]
+    fn reloading_project_preserves_reference_mode_blanks_and_legacy_anchor_behavior() {
+        let mut project = trimmed_project();
+        project.shots[0].description = "The captain speaks.\n\nA longer action paragraph.".into();
+        for (id, use_anchor, black_gap, anchor_prompt) in [
+            ("legacy-anchor", true, false, ""),
+            (
+                "authored-anchor",
+                true,
+                false,
+                "A face in the lantern light.",
+            ),
+            (
+                "stored-anchor-draft",
+                false,
+                false,
+                "The other end of the table.",
+            ),
+            ("gap", false, true, ""),
+        ] {
+            project.shots.push(Shot {
+                id: id.into(),
+                scene: "scene".into(),
+                description: "Legacy still direction.\n\nThe actor answers.".into(),
+                duration: 5.,
+                use_anchor,
+                black_gap,
+                anchor_prompt: anchor_prompt.into(),
+                ..Default::default()
+            });
+        }
+        let saved = crate::project_io::encode(&project).unwrap();
+        let loaded = crate::project_io::decode(&saved).unwrap();
+        let mut expected = serde_json::to_value(project).unwrap();
+        expected["shots"][1]["anchor_prompt"] = serde_json::json!("Legacy still direction.");
+        assert_eq!(serde_json::to_value(&loaded).unwrap(), expected);
+        let reopened =
+            crate::project_io::decode(&crate::project_io::encode(&loaded).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(reopened).unwrap(), expected);
+    }
+
+    #[test]
+    fn workspace_reload_keeps_the_same_reference_mode_video_request_and_receipt() {
+        use serde_json::{json, to_value};
+
+        let directory = tempfile::tempdir().unwrap();
+        let sheet_path = directory.path().join("sheet.png");
+        image::RgbImage::new(2, 2).save(&sheet_path).unwrap();
+        let hash = "a".repeat(64);
+        let library_id = id();
+        let submission_id = id();
+        let mut project = review_project();
+        project.assets.push(Asset {
+            id: "sheet".into(),
+            kind: Kind::Image,
+            path: sheet_path.to_string_lossy().into(),
+            sha256: Some(hash.clone()),
+            remote_asset_id: Some(library_id.clone()),
+            backend: Backend::BflStudio,
+            origin: crate::bfl::BASE.into(),
+            ..Default::default()
+        });
+        let concept_id = project.add_concept(ConceptKind::Character);
+        let concept = project.nodes.last_mut().unwrap();
+        concept.title = "Captain".into();
+        concept.reference_name = "captain".into();
+        concept.asset = Some("sheet".into());
+        project.shots[0]
+            .concept_variants
+            .insert(concept_id, "sheet".into());
+        project.shots[0].description = "@captain whispers, \"Wait here.\"".into();
+        project.shots[0].anchor_asset = Some("anchor".into());
+        assert!(!project.shots[0].use_anchor);
+
+        let request = |project: &Project| {
+            let shot = &project.shots[0];
+            let inputs = crate::inputs::compile(
+                project,
+                Some(&shot.id),
+                None,
+                &Kind::Video,
+                "flux-3-omni",
+                &shot.description,
+            )
+            .unwrap();
+            crate::api::Request {
+                kind: Kind::Video,
+                model: "flux-3-omni".into(),
+                prompt: inputs.effective_prompt,
+                media_refs: inputs.references,
+                first_frame: inputs.first_frame,
+                aspect_ratio: "16:9".into(),
+                resolution: "hd".into(),
+                seconds: 5,
+                submission_id: submission_id.clone(),
+                ..Default::default()
+            }
+        };
+        let bindings = vec![crate::studio_mcp::MediaBinding {
+            asset_id: "sheet".into(),
+            sha256: hash,
+            remote_asset_id: library_id.clone(),
+        }];
+        let prepared = request(&project);
+        let call = crate::studio_mcp::build_request(&prepared, &bindings).unwrap();
+        assert!(call["input"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains(&project.shots[0].description));
+        assert_eq!(
+            call["input"]["references"],
+            json!([
+                {"type": "image", "source": format!("asset:{library_id}"), "name": "captain"}
+            ])
+        );
+        assert!(call["input"].get("start_frame").is_none());
+        project.jobs.last_mut().unwrap().mcp = Some(Box::new(crate::control_mcp::McpJob {
+            request: prepared,
+            bindings: bindings.clone(),
+            call: Some(call.clone()),
+            receipt: Some(crate::studio_mcp::Receipt {
+                request_id: Some(id()),
+                state: "completed".into(),
+                output_ids: vec![id()],
+            }),
+            ..Default::default()
+        }));
+        let expected = to_value(&project).unwrap();
+        let path = directory.path().join("workspace.sqlite");
+        let workspace = Workspace {
+            projects: vec![project],
+            ..Default::default()
+        };
+        crate::store::Store::open(&path)
+            .unwrap()
+            .save(&workspace)
+            .unwrap();
+        let store = crate::store::Store::open(&path).unwrap();
+        let mut loaded = store.load().unwrap();
+        let project = &mut loaded.projects[0];
+        project.normalize_scenes();
+        project.normalize_black_gaps();
+        project.normalize_shot_outputs();
+        project.validate().unwrap();
+        assert_eq!(to_value(&*project).unwrap(), expected);
+        assert_eq!(
+            crate::studio_mcp::build_request(&request(project), &bindings).unwrap(),
+            call
+        );
+        store.save(&loaded).unwrap();
+        assert_eq!(
+            to_value(&store.load().unwrap().projects[0]).unwrap(),
+            expected
+        );
     }
 }
