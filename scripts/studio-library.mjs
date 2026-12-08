@@ -2,6 +2,7 @@ import {constants} from 'node:fs';
 import {link, mkdir, open, readFile, realpath, stat, unlink} from 'node:fs/promises';
 import {createHash, randomUUID} from 'node:crypto';
 import {isAbsolute, join, relative, sep} from 'node:path';
+import {concurrent} from './studio-batch.mjs';
 
 export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 const mediaKinds = {
@@ -148,6 +149,63 @@ function metadata(value, assetId, input) {
     (state == null || state === 'ready') && (bytes == null || bytes === input.bytes) &&
     (asset.mime == null || asset.mime === input.mime), 'Studio Library verification did not match the reviewed media.');
   return {asset_id:assetId, kind:asset.kind, ...(bytes == null ? {} : {studio_bytes:bytes})};
+}
+
+export async function libraryInspect({project_id, items}, {local, withStudio}) {
+  check(typeof project_id === 'string' && project_id.length && Array.isArray(items) &&
+    items.length > 0 && items.length <= 8, 'Choose an existing project and 1-8 Library assets.');
+  const targets = items.map(item => {
+    const asset_id = identifier(item?.asset_id, true);
+    const request_id = identifier(item?.request_id);
+    check(asset_id && (item.request_id == null || request_id), 'Library assets and optional request IDs must be exact UUIDs.');
+    return {asset_id, ...(request_id ? {request_id} : {})};
+  });
+  check(new Set(targets.map(t => t.asset_id)).size === targets.length, 'Choose distinct Library assets.');
+  const {project} = await local('projects.get', {project_id});
+  check(project?.id === project_id, 'Select the existing Storycraft project for this Library inspection.');
+  const scopes = ['get_asset', ...(targets.some(t => t.request_id) ? ['get_generation'] : [])];
+  const provenance = 'unbound_library_candidate';
+  return withStudio(async call => {
+    const requests = new Map();
+    const rows = await concurrent(targets, 4, async target => {
+      const {asset_id, request_id} = target;
+      const candidate = {...target, provenance};
+      if (request_id) {
+        if (!requests.has(request_id)) requests.set(request_id, call('get_generation', {requestId:request_id, waitSeconds:0}));
+        const generation = await requests.get(request_id).catch(() => null);
+        if (identifier(generation?.requestId) !== request_id ||
+          !Array.isArray(generation.outputIds) || !generation.outputIds.some(id => identifier(id, true) === asset_id)) {
+          return {candidate:{...candidate, error:'The exact asset was not verified among this request\'s outputs.'}};
+        }
+        candidate.request_output_verified = true;
+      }
+      try {
+        const reply = await call('get_asset', {assetId:asset_id, preview:true}, {raw:true});
+        const info = reply.structuredContent ?? JSON.parse(reply.content.find(c => c.type === 'text').text);
+        const asset = info?.asset ?? info;
+        const state = asset?.state ?? asset?.status;
+        check(identifier(asset?.id ?? asset?.assetId, true) === asset_id && ['image','video','audio'].includes(asset.kind) &&
+          (state == null || state === 'ready'), 'Preview asset identity or readiness mismatched.');
+        const images = (reply.content ?? []).filter(block => block.type === 'image' &&
+          uploadMimes.includes(block.mimeType) && block.mimeType.startsWith('image/') &&
+          typeof block.data === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(block.data))
+          .map(({type, mimeType, data}) => ({type, mimeType, data}));
+        return {candidate:{...candidate, kind:asset.kind, state:'ready', inline_images:images.length}, images};
+      } catch {
+        return {candidate:{...candidate, error:'Studio did not return the requested ready Library preview.'}};
+      }
+    });
+    const results = [], preview_content = [];
+    for (let index = 0; index < rows.length; index++) {
+      const {candidate, images} = rows[index].ok ? rows[index].value :
+        {candidate:{...targets[index], provenance, error:'Studio Library inspection failed for this candidate.'}};
+      results.push(candidate);
+      if (images?.length) {
+        preview_content.push({type:'text', text:'Unbound Library candidate asset:' + candidate.asset_id}, ...images);
+      }
+    }
+    return {project_id, results, preview_content};
+  }, scopes);
 }
 
 export async function libraryUpload(params, {local, withStudio, root, projectMedia, fetchBytes = fetch}) {

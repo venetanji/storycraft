@@ -3,7 +3,7 @@ import net from 'node:net';
 import {operate as studioNode} from './studio-node.mjs';
 import {batchCommand} from './studio-batch.mjs';
 import {workflowCommand} from './studio-workflow.mjs';
-import {libraryUpload, MAX_UPLOAD_BYTES, uploadMimes} from './studio-library.mjs';
+import {libraryInspect, libraryUpload, MAX_UPLOAD_BYTES, uploadMimes} from './studio-library.mjs';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
 import { canvasPlan } from './canvas-plan.mjs';
 import { planStoryGraph } from './story-graph-canvas.mjs';
@@ -20,8 +20,9 @@ const MAX_RESPONSE = 16 * 1024 * 1024;
 export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
 
 export function command(method, params = {}, socketPath = defaultSocket()) {
-  if (method === 'library.upload') {
-    return libraryUpload(params, {
+  if (method === 'library.upload' || method === 'library.inspect') {
+    const libraryCommand = method === 'library.upload' ? libraryUpload : libraryInspect;
+    return libraryCommand(params, {
       local:(name,args)=>command(name,args,socketPath),
       withStudio:(work,tools)=>withStudioCanvas(process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio',work,{tools}),
       root:dataRoot(), projectMedia:process.env.STORYCRAFT_PROJECT_MEDIA_DIR,
@@ -187,6 +188,7 @@ const definitions = [
   ['shots.boundary_status', 'Read a saved outgoing-frame capture status and provenance.', { operation_id: operation }, ['operation_id']],
   ['assets.import', 'Copy a canonical local project-media file into workspace assets, at most 32 MiB. No remote download.', { ...mutation, path: text, name: text, session: text }, ['operation_id', 'project_id', 'path']],
   ['library.upload', 'Upload exact reviewed local media to the connected Studio Library. Reuse the UUID and identical inputs to retrieve its receipt or finish an acknowledged upload. Uncertain creation or byte transfer is held. No generation or selection changes.', { ...project, operation_id:{type:'string',format:'uuid'}, path:text, mime:{enum:uploadMimes}, bytes:{type:'integer',minimum:1,maximum:MAX_UPLOAD_BYTES}, sha256:{type:'string',pattern:'^[0-9a-f]{64}$'} }, ['project_id','operation_id','path','mime','bytes','sha256']],
+  ['library.inspect', 'Preview up to eight exact Studio asset IDs as unbound Library candidates. An optional request ID verifies the asset is one of its outputs. Read-only and inline previews only.', {...project,items:{type:'array',minItems:1,maxItems:8,items:schema({asset_id:text,request_id:{type:'string',format:'uuid'}},['asset_id'])}}, ['project_id','items']],
   ['variants.select', 'Select one real image variant globally or as an explicit per-shot override.', { ...mutation, node_id: text, concept_id: text, asset_id: text, shot_id: text }, ['operation_id', 'project_id', 'asset_id']],
   ['generation.mcp_pending', 'Read durable Studio requests waiting for the connected MCP agent, including frozen selected-image hashes. Does not generate or connect to a browser.', {project_id:text}, []],
   ['generation.mcp_cancel', 'Cancel an unclaimed local MCP queue entry and release its target. A frozen provider call cannot be cancelled here; preserve and recover its receipt.', {...mutation,preparation_id:text,confirm:{const:true}}, ['operation_id','project_id','preparation_id','confirm']],
@@ -266,7 +268,7 @@ export async function startMcp(socketPath = defaultSocket()) {
       if (typeof method !== 'string') throw new Error('Unknown Storycraft tool');
       const params = request.params.name === 'storycraft_command' ? args.params : args;
       const result = await command(method, params || {}, socketPath);
-      if(method==='canvas.inspect') {
+      if(method==='canvas.inspect'||method==='library.inspect') {
         const {preview_content,...data}=result;
         return {content:[{type:'text',text:JSON.stringify(data)},...(preview_content??[])],structuredContent:data};
       }

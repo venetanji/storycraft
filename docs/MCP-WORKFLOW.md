@@ -43,6 +43,13 @@ same intent. Private receipts live under `studio-library-uploads/` in the data
 root and store only operation state, reviewed inputs and opaque IDs. The signed
 storage instruction stays in memory during the single PUT.
 
+Use `library.inspect` (`storycraft_library_inspect`) to review 1-8 exact
+project-relevant Studio assets as unbound Library candidates. Pass the
+existing `project_id` and `items: [{asset_id, request_id?}]`. When supplied, the
+request ID must list that asset among its outputs before its preview is read.
+The response includes inline images or video posters where Studio supplies
+them. It leaves Canvas selections, generation receipts, and links untouched.
+
 ## Inspect a group once
 
 `canvas.inspect_batch` accepts up to eight `{canvas_id,node_id}` targets across
