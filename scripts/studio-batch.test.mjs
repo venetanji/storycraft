@@ -205,3 +205,42 @@ test('confirmation, project and aggregate budget guards precede durable reservat
   }
   assert.equal(f.entries.length,0);assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,0);
 });
+
+test('post-claim diagnostics preserve structured source and codes without releasing a held operation',async()=>{
+  const secret='Do not record https://private.invalid/?token=fixture';
+  for(const [error,expected] of [
+    [{studioSource:'rpc_error',studioCode:-32602},{kind:'rpc_rejection',rpc_code:-32602}],
+    [{studioSource:'rpc_error',studioCode:-32603},{kind:'rpc_error',rpc_code:-32603}],
+    [{studioSource:'tool_result',studioCode:71,studioHttpStatus:403},{kind:'tool_result',tool_code:71,http_status:403}],
+    [{studioSource:'transport_timeout'},{kind:'transport_timeout'}],
+    [{studioSource:'transport_disconnected'},{kind:'transport_disconnected'}],
+  ]) {
+    const f=fixture(1),original=f.deps.withStudio;
+    f.deps.withStudio=(work,tools)=>original(call=>work(async(name,args)=>{
+      const result=await call(name,args);
+      if(name==='run_canvas') throw Object.assign(Error(secret),error);
+      return result;
+    }),tools);
+    const quote=await f.quote();
+    const result=await f.run(quote);
+    assert.equal(result.counts.submission_unknown,1);
+    const mutation=f.calls.find(c=>c.local==='canvas.batch_record').args;
+    assert.deepEqual(mutation.diagnostic,expected);
+    assert.doesNotMatch(JSON.stringify(mutation),/private|fixture/);
+    await f.run(quote);
+    assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,1);
+  }
+});
+
+test('a returned run ID stays a candidate when its native receipt write fails',async()=>{
+  const f=fixture(1),original=f.deps.local;
+  f.deps.local=async(name,args)=>{
+    if(name==='canvas.batch_record'&&!args.unavailable) throw Error('native receipt rejected');
+    return original(name,args);
+  };
+  const result=await f.run(await f.quote());
+  assert.equal(result.entries[0].status,'submission_unknown');
+  assert.equal(result.entries[0].run_id,null);
+  assert.deepEqual(f.calls.find(c=>c.local==='canvas.batch_record').args.diagnostic,
+    {kind:'native_receipt_failed',candidate_run_id:'run-n0'});
+});

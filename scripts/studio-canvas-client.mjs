@@ -10,6 +10,22 @@ export function studioConfigOverride(server, allowed) {
 
 export const studioClientCwd=(env=process.env,cwd=process.cwd())=>env.STORYCRAFT_STUDIO_CWD || cwd;
 
+function studioError(message, source, details) {
+  const {code,status,statusCode} = details ?? {};
+  return Object.assign(Error(message), {studioSource:source, studioCode:code, studioHttpStatus:statusCode??status});
+}
+
+export function decodeStudioReply(reply, raw = false) {
+  if (reply?.isError) {
+    const detail = reply.structuredContent?.error ?? reply.structuredContent;
+    throw studioError(detail?.message || reply.structuredContent?.message || reply.content?.[0]?.text || 'Studio returned a tool error.',
+      'tool_result', detail);
+  }
+  if (raw) return reply;
+  try { return reply.structuredContent ?? JSON.parse(reply.content[0].text); }
+  catch { throw studioError('Studio returned an unreadable tool result.', 'invalid_reply'); }
+}
+
 const origin='https://bfl-studio.preview.bfl.ai';
 const studioScopes=[
   'models:read','library:read','media:preview','media:download','generations:read',
@@ -45,9 +61,10 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     for(const [,p] of pending) p.reject(error);
     pending.clear();
   }
-  proc.once('error',rejectAll);
-  proc.once('exit',()=>rejectAll(Error('Studio MCP client closed')));
-  proc.stdin.on('error',rejectAll);
+  const disconnected=()=>rejectAll(studioError('Studio MCP client closed', 'transport_disconnected'));
+  proc.once('error',disconnected);
+  proc.once('exit',disconnected);
+  proc.stdin.on('error',disconnected);
   lines.on('line',line=>{
     let msg;
     try {msg=JSON.parse(line);} catch {return;}
@@ -59,13 +76,16 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     const p=pending.get(msg.id);
     if(!p) return;
     pending.delete(msg.id);
-    if(msg.error) p.reject(Error(msg.error.message));
+    if(msg.error) p.reject(studioError(msg.error.message, 'rpc_error', {
+      code:msg.error.code,status:msg.error.data?.status,statusCode:msg.error.data?.statusCode,
+    }));
     else p.resolve(msg.result);
   });
   function rpc(method,params) {
     const id=++seq;
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{pending.delete(id);reject(Error('Studio timed out; reconcile the current canvas revision before repeating.'));},90000);
+      const timer=setTimeout(()=>{pending.delete(id);reject(studioError(
+        'Studio timed out; reconcile the current canvas revision before repeating.', 'transport_timeout'));},90000);
       pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v);},reject:e=>{clearTimeout(timer);reject(e);}});
       proc.stdin.write(JSON.stringify({id,method,params})+'\n');
     });
@@ -95,9 +115,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     return await work(async (name,args,{raw=false}={})=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);
       const reply=await rpc('mcpServer/tool/call',{threadId,server,tool:name,arguments:args});
-      if(reply.isError) throw Error(reply.structuredContent?.message || reply.content?.[0]?.text || 'Studio refused the canvas edit');
-      if(raw && name==='get_asset' && args.preview===true) return reply;
-      return reply.structuredContent ?? JSON.parse(reply.content[0].text);
+      return decodeStudioReply(reply, raw && name==='get_asset' && args.preview===true);
     });
   } finally {
     lines.close();proc.stdin.end();proc.kill();

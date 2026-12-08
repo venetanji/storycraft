@@ -31,6 +31,38 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+fn unavailable_message(diagnostic: &Value) -> String {
+    let label = match diagnostic["kind"].as_str() {
+        Some("rpc_rejection") => "Studio RPC reported a protocol rejection",
+        Some("rpc_error") => "Studio RPC reported an error",
+        Some("tool_result") => "Studio returned a tool error",
+        Some("invalid_run_reply") => "Studio returned an incomplete run reply",
+        Some("transport_timeout") => "Studio transport timed out",
+        Some("transport_disconnected") => "Studio transport disconnected",
+        Some("native_receipt_failed") => "Storycraft could not record the Studio run receipt",
+        _ => "Studio response unavailable",
+    };
+    let mut message = label.to_string();
+    for (field, description, bounds) in [
+        ("rpc_code", "RPC", -32700..=-32000),
+        ("tool_code", "tool code", 0..=9999),
+        ("http_status", "HTTP", 400..=599),
+    ] {
+        if let Some(value) = diagnostic[field].as_i64().filter(|n| bounds.contains(n)) {
+            message.push_str(&format!(" ({description} {value})"));
+        }
+    }
+    if diagnostic["kind"] == "native_receipt_failed" {
+        if let Some(id) = diagnostic["candidate_run_id"]
+            .as_str()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        {
+            message.push_str(&format!(" (reported run {id})"));
+        }
+    }
+    message.push_str(". Inspect this saved run or operation before further action.");
+    message
+}
 pub fn terminal(status: &str) -> bool {
     matches!(
         status,
@@ -276,7 +308,7 @@ fn mutate_at(w: &mut Workspace, method: &str, params: &Value, now: u64) -> Resul
             }
             let batch = run.batch.as_mut().unwrap();
             if params["unavailable"] == true {
-                batch.error="Studio response unavailable; inspect this saved run or operation before further action.".into();
+                batch.error = unavailable_message(&params["diagnostic"]);
                 batch.unchanged_checks = batch.unchanged_checks.saturating_add(1);
             } else {
                 let id = text(params, "run_id")?;
@@ -603,10 +635,20 @@ mod tests {
         mutate_at(&mut w, "canvas.batch_claim", &base, 0).unwrap();
         let mut unavailable = base.clone();
         unavailable["unavailable"] = json!(true);
+        unavailable["diagnostic"] = json!({
+            "kind":"rpc_rejection","rpc_code":-32602,"http_status":422,
+            "message":"secret-bearing provider data","tool_code":10000
+        });
         mutate_at(&mut w, "canvas.batch_record", &unavailable, 0).unwrap();
+        let saved = get(&w, &base).unwrap();
+        assert_eq!(saved["entries"][0]["run"]["status"], "submission_unknown");
         assert_eq!(
-            get(&w, &base).unwrap()["entries"][0]["run"]["status"],
-            "submission_unknown"
+            saved["entries"][0]["run"]["batch"]["error"],
+            "Studio RPC reported a protocol rejection (RPC -32602) (HTTP 422). Inspect this saved run or operation before further action."
+        );
+        assert_eq!(
+            mutate_at(&mut w, "canvas.batch_claim", &base, 1).unwrap()["claimed"],
+            false
         );
         let id = uuid::Uuid::new_v4().to_string();
         mutate_at(

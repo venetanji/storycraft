@@ -222,7 +222,7 @@ function downloadDiagnostic(error, method) {
   if ([429,500,502,503,504].includes(status) || /\b(?:429|500|502|503|504)\b|timed? out|temporarily unavailable/i.test(detail) ||
       ['ETIMEDOUT','ECONNRESET','EAI_AGAIN'].includes(code))
     return 'Studio could not serve this download temporarily. Retry the same asset after a pause.';
-  if (error instanceof SyntaxError) return 'Studio returned an unreadable download response.';
+  if (error instanceof SyntaxError || error?.studioSource === 'invalid_reply') return 'Studio returned an unreadable download response.';
   return method === 'confirm_download'
     ? 'Studio could not confirm the saved download. Retry the same asset to reconcile its receipt.'
     : 'Studio could not provide this Library original.';

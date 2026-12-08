@@ -74,6 +74,13 @@ and outputs are then saved on that same record. A crash or lost reply preserves
 uncertainty and the exact operation identity. Neither replay nor status recovery
 buys another take. Selected takes and original references remain unchanged.
 
+Post-claim diagnostics distinguish the MCP tool error result, RPC errors,
+transport loss, incomplete replies and local receipt failures. The native
+journal stores fixed descriptions, bounded numeric codes/status and an optional
+reported run UUID from a failed receipt write. Provider messages and metadata
+stay out of the journal. A protocol rejection is diagnostic evidence, and
+the entry stays held until its acceptance is reconciled.
+
 Replaying `canvas.run_batch` with the same operation and approved payload reads
 the current journal after its idempotent prepare. It can dispatch remaining
 unclaimed entries; it never resubmits known or unknown provider work. A provider
