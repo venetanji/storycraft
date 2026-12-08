@@ -45,6 +45,22 @@ export function studioAuthorizationUrl(raw) {
   return url.href;
 }
 
+export async function studioToolsReady(rpc,threadId,server,allowed,
+    {pause=ms=>new Promise(resolve=>setTimeout(resolve,ms)),delays=[100,250,500,1000,2000]}={}) {
+  // Server initialization can outlive thread/start; wait only on catalog reads.
+  for(let attempt=0;;attempt++) {
+    const status=await rpc('mcpServerStatus/list',{threadId,serverName:server,detail:'toolsAndAuthOnly',limit:100});
+    if(!Array.isArray(status?.data)) throw studioError('Studio returned an unreadable tool catalog.', 'invalid_reply');
+    const info=status.data.find(item=>item.name===server);
+    if(info?.authStatus==='notLoggedIn' || info?.runtimeStatus==='authenticationRequired') throw Error('Studio sign-in required.');
+    if(info?.toolsError) throw Error('Studio could not discover the configured tool catalog.');
+    if(info && allowed.every(name=>info.tools?.[name])) return info;
+    if(attempt>=delays.length) break;
+    await pause(delays[attempt]);
+  }
+  throw Error('The configured BFL Studio MCP connection must expose '+allowed.join(', ')+'.');
+}
+
 export async function withStudioCanvas(server, work, {readOnly=false,tools,authorize}={}) {
   if (!/^[a-zA-Z0-9_-]+$/.test(server)) throw Error('Invalid Studio connection name');
   const allowed=tools ?? (readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas']);
@@ -57,11 +73,15 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
   const lines=createInterface({input:proc.stdout});
   let seq=0;
   let notifyLogin;
+  let disconnectFailure;
   function rejectAll(error) {
     for(const [,p] of pending) p.reject(error);
     pending.clear();
   }
-  const disconnected=()=>rejectAll(studioError('Studio MCP client closed', 'transport_disconnected'));
+  const disconnected=()=>{
+    disconnectFailure??=studioError('Studio MCP client closed', 'transport_disconnected');
+    rejectAll(disconnectFailure);
+  };
   proc.once('error',disconnected);
   proc.once('exit',disconnected);
   proc.stdin.on('error',disconnected);
@@ -82,6 +102,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     else p.resolve(msg.result);
   });
   function rpc(method,params) {
+    if(disconnectFailure) return Promise.reject(disconnectFailure);
     const id=++seq;
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{pending.delete(id);reject(studioError(
@@ -108,10 +129,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     }
     const session=await rpc('thread/start',{cwd,sandbox:'read-only',ephemeral:true,approvalPolicy:'on-request',environments:[],runtimeWorkspaceRoots:[]});
     const threadId=session.thread.id;
-    const status=await rpc('mcpServerStatus/list',{threadId,serverName:server,detail:'toolsAndAuthOnly',limit:100});
-    const info=status.data.find(s=>s.name===server);
-    if(info?.authStatus==='notLoggedIn') throw Error('Studio sign-in required.');
-    if(!info || !allowed.every(n=>info.tools?.[n])) throw Error('The configured BFL Studio MCP connection must expose '+allowed.join(', ')+'.');
+    await studioToolsReady(rpc,threadId,server,allowed);
     return await work(async (name,args,{raw=false}={})=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);
       const reply=await rpc('mcpServer/tool/call',{threadId,server,tool:name,arguments:args});

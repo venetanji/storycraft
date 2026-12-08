@@ -6,6 +6,11 @@ the connection URL/command. Set `STORYCRAFT_STUDIO_CWD` to the trusted project
 directory when its Studio registration is project-local; both client startup
 and the ephemeral read-only thread resolve that same project configuration.
 
+At startup, an incomplete tool catalog permits up to six scoped metadata reads
+with backoff in the same client. Each read keeps the existing RPC timeout.
+Tool calls keep their existing operation identities. Authentication, discovery
+and transport failures stop further metadata reads.
+
 For independent shots already wired on loaded Studio boards, use the
 [batch generation tools](BATCH-GENERATION.md): `canvas.quote_batch`,
 `canvas.run_batch` and `canvas.batch_status`. They share a client per operation,
