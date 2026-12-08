@@ -4,7 +4,7 @@ import {mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFil
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {libraryDownload, libraryInspect, libraryUpload, MAX_UPLOAD_BYTES} from './studio-library.mjs';
+import {libraryDownload, libraryInspect, libraryUpload, libraryUploadBatch, MAX_UPLOAD_BYTES} from './studio-library.mjs';
 import {tools} from './storycraft-mcp.mjs';
 
 const signed = 'https://fixture.supabase.co/storage/v1/object/upload/sign/folder/guide?token=secret-token';
@@ -499,4 +499,173 @@ test('Library download reports safe scope, auth, permission, temporary and respo
   }
   assert(f.calls.every(([name]) => name === 'get_asset'));
   assert.deepEqual(await readdir(f.cache), ['download-id']);
+});
+
+async function uploadBatchFixture(t, count) {
+  const root = await mkdtemp(join(tmpdir(), 'storycraft-upload-batch-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const assets = join(root, 'assets');
+  await mkdir(assets);
+  const rows = await Promise.all(Array.from({length:count}, async (_,index) => {
+    const path = join(assets, `guide-${index}.mp3`);
+    const payload = mp3();
+    payload[payload.length-1] = index;
+    await writeFile(path, payload);
+    return {index,payload,intent:randomUUID(),assetId:randomUUID(),
+      input:{path,operation_id:randomUUID(),mime:'audio/mpeg',...facts(payload)}};
+  }));
+  const params = {project_id:'project',items:rows.map(row=>row.input)};
+  const calls = [];
+  let connections = 0, active = 0, peak = 0;
+  const behavior = {
+    create:async () => {await new Promise(resolve=>setTimeout(resolve,5));},
+    complete:async () => {},
+  };
+  const deps = {
+    root,
+    local:async (method,args) => {
+      assert.equal(method,'projects.get');
+      return {project:{id:args.project_id}};
+    },
+    withStudio:async (work,scope) => {
+      connections++;
+      assert.deepEqual(scope,['create_upload','complete_upload','get_asset']);
+      return work(async (name,args) => {
+        const row = rows.find(row=>args.sha256===row.input.sha256 || args.intentId===row.intent || args.assetId===row.assetId);
+        assert(row);
+        calls.push([name,row.index]);
+        if (name==='create_upload') {
+          const dir=join(root,'studio-library-uploads',row.input.operation_id);
+          assert.equal((await stat(join(dir,'creating.json'))).isFile(),true);
+          active++;
+          peak=Math.max(peak,active);
+          try {await behavior.create(row);}
+          finally {active--;}
+          return {intentId:row.intent, upload:{url:signed,method:'PUT'}};
+        }
+        if (name==='complete_upload') {
+          await behavior.complete(row);
+          return {assetId:row.assetId};
+        }
+        assert.equal(name,'get_asset');
+        return {id:row.assetId,kind:'audio',bytes:row.input.bytes,state:'ready'};
+      });
+    },
+    fetchBytes:async (url, options) => {
+      assert.equal(url,signed);
+      const row=rows.find(row=>row.payload.equals(options.body));
+      assert(row);
+      calls.push(['PUT',row.index]);
+      return new Response(null,{status:200});
+    },
+  };
+  return {params,rows,deps,calls,behavior,get connections(){return connections;},get peak(){return peak;}};
+}
+
+test('one typed Library upload batch shares a Studio connection and replays saved receipts locally', async t => {
+  const tool=tools.find(item=>item.name==='storycraft_library_upload_batch');
+  assert.equal(tool.inputSchema.properties.items.maxItems,8);
+  assert.equal(tool.inputSchema.properties.concurrency.default,2);
+  assert.equal(tool.inputSchema.properties.concurrency.maximum,4);
+  assert.equal(tool.inputSchema.properties.items.items.additionalProperties,false);
+  const f=await uploadBatchFixture(t,5);
+  const first=await libraryUploadBatch(f.params,f.deps);
+  assert.equal(f.connections,1);
+  assert.equal(f.peak,2);
+  assert.deepEqual(first.results.map(row=>row.asset_id),f.rows.map(row=>row.assetId));
+  assert(first.results.every(row=>row.status==='completed'&&row.kind==='audio'));
+  for (const item of f.params.items) await rm(item.path);
+  assert.deepEqual(await libraryUploadBatch(f.params,f.deps),first);
+  assert.equal(f.connections,1);
+  assert.equal(f.calls.filter(([name])=>name==='PUT').length,5);
+  assert.doesNotMatch(JSON.stringify(first),/supabase|secret-token/);
+});
+
+test('validation rejects foreign or duplicate operations and file drift before starting any transfer', async t => {
+  const f=await uploadBatchFixture(t,2);
+  const [first,second]=f.params.items;
+  for(const params of [
+    {...f.params,concurrency:5},
+    {...f.params,items:Array(9).fill(first)},
+    {...f.params,items:[first,{...second,project_id:'foreign'}]},
+    {...f.params,items:[first,{...second,operation_id:first.operation_id.toUpperCase()}]},
+    {...f.params,items:[first,{...second,bytes:MAX_UPLOAD_BYTES+1}]},
+  ]) await assert.rejects(libraryUploadBatch(params,f.deps));
+  for(const bad of [{bytes:second.bytes+1},{sha256:'0'.repeat(64)}]) {
+    const result=await libraryUploadBatch({...f.params,items:[first,{...second,...bad}]},f.deps);
+    assert.deepEqual(result.results.map(row=>row.status),['not_started','error']);
+    assert.match(result.results[1].error,/reviewed size|SHA-256/);
+  }
+  assert.equal(f.connections,0);
+  assert.equal(f.calls.length,0);
+  assert.deepEqual(await readdir(f.deps.root),['assets']);
+  await libraryUploadBatch(f.params,f.deps);
+  await assert.rejects(libraryUploadBatch({...f.params,project_id:'foreign'},f.deps),/different reviewed inputs/);
+  assert.equal(f.connections,1);
+});
+
+test('a transport failure holds its intent, lets in-flight operations finish and leaves pending items untouched', async t => {
+  const f=await uploadBatchFixture(t,4);
+  let started;
+  const otherStarted=new Promise(resolve=>{started=resolve;});
+  f.behavior.create=async ({index})=>{
+    if (index===0) {
+      await otherStarted;
+      throw Object.assign(Error(signed),{studioSource:'transport_disconnected'});
+    }
+    if (index===1) started();
+  };
+  const result=await libraryUploadBatch(f.params,f.deps);
+  assert.equal(f.connections,1);
+  assert.equal(result.dispatch_stopped,'studio_transport_unavailable');
+  assert.deepEqual(result.results.map(row=>row.status),['held','completed','not_started','not_started']);
+  assert.equal(result.results[0].upload_stage,'creation_unknown');
+  assert.equal(result.results[0].transport_failure_at,'create_upload');
+  assert.deepEqual(result.results[0].studio_failure,{phase:'create_upload',source:'transport_disconnected'});
+  assert.doesNotMatch(JSON.stringify(result),/supabase|secret-token/);
+  const receipts=await readdir(join(f.deps.root,'studio-library-uploads'));
+  assert.deepEqual(receipts.sort(),f.params.items.slice(0,2).map(row=>row.operation_id).sort());
+  const replay=await libraryUploadBatch(f.params,f.deps);
+  assert.deepEqual(replay.results.map(row=>row.status),['held','completed','completed','completed']);
+  assert.deepEqual(f.calls.filter(([name])=>name==='create_upload').map(([,index])=>index).sort(),[0,1,2,3]);
+});
+
+test('a batch whose Studio transport never connects leaves all new intents unstarted', async t => {
+  const f=await uploadBatchFixture(t,2);
+  f.deps.withStudio=async ()=>{throw Error(signed);};
+  const result=await libraryUploadBatch(f.params,f.deps);
+  assert.equal(result.dispatch_stopped,'studio_transport_unavailable');
+  assert(result.results.every(row=>row.status==='not_started'));
+  assert.deepEqual(await readdir(f.deps.root),['assets']);
+  assert.doesNotMatch(JSON.stringify(result),/supabase|secret-token/);
+});
+
+test('an item changed after preflight fails its own freeze while another item can complete', async t => {
+  const f=await uploadBatchFixture(t,2);
+  const connect=f.deps.withStudio;
+  f.deps.withStudio=async (work,scope)=>{
+    const updated=Buffer.from(f.rows[0].payload);
+    updated[updated.length-1]=9;
+    await writeFile(f.params.items[0].path, updated);
+    return connect(work,scope);
+  };
+  const result=await libraryUploadBatch(f.params,f.deps);
+  assert.deepEqual(result.results.map(row=>row.status),['error','completed']);
+  assert.match(result.results[0].error,/SHA-256/);
+  assert(f.calls.every(([,index])=>index===1));
+  assert.deepEqual(await readdir(join(f.deps.root,'studio-library-uploads')),[f.params.items[1].operation_id]);
+});
+
+test('completion recovery shares one connection and uses the original upload receipt', async t => {
+  const f=await uploadBatchFixture(t,2);
+  f.behavior.complete=async ({index})=>{if(index===0)throw Error('completion reply unavailable');};
+  const result=await libraryUploadBatch(f.params,f.deps);
+  assert.deepEqual(result.results.map(row=>row.status),['held','completed']);
+  assert.equal(result.results[0].upload_stage,'completion_pending');
+  f.behavior.complete=async ()=>{};
+  const replay=await libraryUploadBatch(f.params,f.deps);
+  assert.deepEqual(replay.results.map(row=>row.status),['completed','completed']);
+  assert.equal(f.connections,2);
+  assert.deepEqual(f.calls.filter(([name])=>name==='PUT').map(([,index])=>index).sort(),[0,1]);
+  assert.equal(f.calls.filter(([name,index])=>name==='complete_upload'&&index===0).length,2);
 });
