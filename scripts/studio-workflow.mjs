@@ -122,6 +122,7 @@ export async function workflowCommand(method,p,{local,withStudio}) {
       if(r.kind==='canvases')return {...r,tool:'list_canvases',args:{limit,...(r.cursor?{before:r.cursor}:{})}};
       if(r.kind==='models')return {...r,tool:'list_models',args:{}};
       if(r.kind==='active')return {...r,tool:'list_generations',args:{...page,state:'running'}};
+      if(r.kind==='recent')return {...r,tool:'list_generations',args:page};
       if(r.kind==='asset'){check(nonempty(r.asset_id),'An exact Library asset ID is required.');return {...r,tool:'get_asset',args:{assetId:r.asset_id}};}
       if(r.kind==='generation'){check(nonempty(r.request_id),'An exact generation request ID is required.');return {...r,tool:'get_generation',args:{requestId:r.request_id,waitSeconds:0}};}
       check(r.kind==='search'&&typeof r.query==='string'&&r.query.trim()&&r.query.length<=120,'A focused project-reference search is required.');

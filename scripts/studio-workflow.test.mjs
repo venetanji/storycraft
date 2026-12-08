@@ -98,6 +98,12 @@ test('canvas discovery forwards only bounded read-only pagination',async()=>{
   assert.deepEqual(calls,[{name:'list_canvases',args:{limit:25,before:'page'}}]);
   await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'boards',kind:'canvases',limit:26}]},deps),/1-25/);
 });
+test('recent generation inspection reads history without reusing active-only filters or retrying',async()=>{
+  const calls=[];
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>work(async(name,args)=>{assert.deepEqual(allowed,['list_generations']);calls.push({name,args});return {items:[]};})};
+  await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'history',kind:'recent',media_kind:'image',limit:25,cursor:'page',operationId:'ignored'}]},deps);
+  assert.deepEqual(calls,[{name:'list_generations',args:{limit:25,cursor:'page',kind:'image'}}]);
+});
 test('an existing canvas loads through the maintained reader and links as Concepts without a provider write',async()=>{
   const id='1446b475-5276-4b94-bcc3-96ff4607910e',calls=[],localCalls=[];
   const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},
