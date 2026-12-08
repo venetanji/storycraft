@@ -27,6 +27,8 @@ export function decodeStudioReply(reply, raw = false) {
 }
 
 const origin='https://bfl-studio.preview.bfl.ai';
+const studioRpcTimeoutMs=90_000;
+const defaultRunCanvasTimeoutMs=330_000;
 const studioScopes=[
   'models:read','library:read','media:preview','media:download','generations:read',
   'generations:prepare','generations:submit','generations:run','canvas:read','canvas:write','canvas:run'
@@ -66,6 +68,12 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
   const allowed=tools ?? (readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas']);
   const supported=['list_canvases','list_models','list_generations','search_library','create_canvas','read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','get_canvas_run','generate','recover_generation','get_generation','get_asset','confirm_download','create_upload','complete_upload'];
   if (!allowed.length || allowed.some(name=>!supported.includes(name))) throw Error('Unsupported canvas tool scope');
+  const runCanvasTimeoutMs=allowed.includes('run_canvas')
+    ? Number(process.env.STORYCRAFT_STUDIO_RUN_CANVAS_TIMEOUT_MS ?? defaultRunCanvasTimeoutMs)
+    : defaultRunCanvasTimeoutMs;
+  if (!Number.isSafeInteger(runCanvasTimeoutMs) || runCanvasTimeoutMs<1 || runCanvasTimeoutMs>2_147_483_647) {
+    throw Error('STORYCRAFT_STUDIO_RUN_CANVAS_TIMEOUT_MS must be a positive integer within the Node timer range.');
+  }
   const cwd=studioClientCwd();
   const cfg=studioConfigOverride(server,allowed);
   const proc=spawn('codex',['-c',cfg,'app-server','--listen','stdio://'],{cwd,stdio:['pipe','pipe','ignore']});
@@ -101,12 +109,12 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     }));
     else p.resolve(msg.result);
   });
-  function rpc(method,params) {
+  function rpc(method,params,timeoutMs=studioRpcTimeoutMs) {
     if(disconnectFailure) return Promise.reject(disconnectFailure);
     const id=++seq;
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{pending.delete(id);reject(studioError(
-        'Studio timed out; reconcile the current canvas revision before repeating.', 'transport_timeout'));},90000);
+        'Studio timed out; reconcile the current canvas revision before repeating.', 'transport_timeout'));},timeoutMs);
       pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v);},reject:e=>{clearTimeout(timer);reject(e);}});
       proc.stdin.write(JSON.stringify({id,method,params})+'\n');
     });
@@ -134,7 +142,9 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
     await studioToolsReady(rpc,threadId,server,allowed);
     return await work(async (name,args,{raw=false}={})=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);
-      const reply=await rpc('mcpServer/tool/call',{threadId,server,tool:name,arguments:args});
+      // Leave time for the receipt after Studio accepts a generation.
+      const reply=await rpc('mcpServer/tool/call',{threadId,server,tool:name,arguments:args},
+        name==='run_canvas' ? runCanvasTimeoutMs : studioRpcTimeoutMs);
       return decodeStudioReply(reply, raw && name==='get_asset' && args.preview===true);
     });
   } finally {

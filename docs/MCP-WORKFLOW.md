@@ -186,6 +186,12 @@ verified run identities for recovery; a timeout or empty operation lookup is
 not proof that no job was accepted. None of the bulk inspect/edit/selection
 methods can call `generate` or `run_canvas`.
 
+The Studio adapter waits up to 330 seconds for each `run_canvas` receipt.
+Set `STORYCRAFT_STUDIO_RUN_CANVAS_TIMEOUT_MS` on the adapter process to adjust
+that wait. Other adapter RPCs have a 90-second deadline. The configured Codex
+MCP tool timeout and the caller's overall batch timeout also apply. A single
+canvas dispatches its nodes in sequence, so allow time for each receipt.
+
 Dependent work still has review boundaries: inspect/select a completed new
 reference, then quote its downstream video. Independent video jobs can run
 while another reference is being made. There is no unattended paid worker or
