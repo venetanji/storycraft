@@ -104,6 +104,14 @@ test('recent generation inspection reads history without reusing active-only fil
   await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'history',kind:'recent',media_kind:'image',limit:25,cursor:'page',operationId:'ignored'}]},deps);
   assert.deepEqual(calls,[{name:'list_generations',args:{limit:25,cursor:'page',kind:'image'}}]);
 });
+test('audio remains searchable in Library but is rejected before unsupported generation-history calls',async()=>{
+  const calls=[];let opens=0;
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>{opens++;return work(async(name,args)=>{assert.ok(allowed.includes(name));calls.push({name,args});return {items:[]};});}};
+  for(const kind of ['active','recent'])await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'audio',kind,media_kind:'audio'}]},deps),/use a Library search for audio/);
+  assert.equal(opens,0);
+  await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'audio',kind:'search',query:'Klaus dialogue',media_kind:'audio'}]},deps);
+  assert.deepEqual(calls,[{name:'search_library',args:{limit:20,query:'Klaus dialogue',kind:'audio'}}]);
+});
 test('an existing canvas loads through the maintained reader and links as Concepts without a provider write',async()=>{
   const id='1446b475-5276-4b94-bcc3-96ff4607910e',calls=[],localCalls=[];
   const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},

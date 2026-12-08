@@ -1,6 +1,6 @@
 # Run a Storycraft desktop build
 
-For RC2, download the archive for your platform from [GitHub Releases](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc2). Extract it and keep the resources beside the executable. On Linux or macOS, the optional local MCP adapter ships in `resources/scripts`. With Node.js 22.13 or newer, run `npm ci --ignore-scripts` inside `resources` and point your MCP client at `node /absolute/path/to/resources/scripts/storycraft-mcp.mjs` while the editor is open.
+For RC3, download the archive for your platform from [GitHub Releases](https://github.com/venetanji/storycraft/releases/tag/0.0.1-rc3). Extract it and keep the resources beside the executable. On Linux or macOS, the optional local MCP adapter ships in `resources/scripts`. With Node.js 22.13 or newer, run `npm ci --ignore-scripts` inside `resources` and point your MCP client at `node /absolute/path/to/resources/scripts/storycraft-mcp.mjs` while the editor is open.
 
 For a CI preview, in **Actions → Desktop previews**, open the run for your commit and download its artifact. Unzip the GitHub download, extract the archive inside it, and keep the resources beside the executable. These are unsigned development builds, not releases, installers or self-contained distributions.
 
