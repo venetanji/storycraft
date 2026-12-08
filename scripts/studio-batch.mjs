@@ -47,8 +47,10 @@ function mutation(base,entry) {
   return {...base,provider_operation_id:entry.run.operation,operation_id:randomUUID()};
 }
 async function record(local,base,entry,result) {
+  // A durable Studio run may still await dispatch; native pending means unclaimed.
+  const status=result.runId&&result.status==='pending'?'submitted':result.status??'submitted';
   await local('canvas.batch_record',{...mutation(base,entry),run_id:result.runId,
-    status:result.status??'submitted',outputs:result.outputs??[]});
+    status,outputs:result.outputs??[]});
 }
 async function unavailable(local,base,entry) {
   // Never retry a paid call, even when Studio may have accepted before timing out.
