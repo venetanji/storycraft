@@ -175,6 +175,12 @@ already-wired nodes. Keep the complete quote and stable operation ID. Then use
 Early checks use the cache; due checks share a connection and back off to
 30/60/120 seconds. Do not spin through one model turn for each job.
 
+For an explicit video node, each `@alias` in the saved prompt or camera needs
+a direct connection to the matching media card. Open the reported video node,
+wire the intended card and quote the updated revision. A connected card with a
+missing selection can still reach Studio's selection checkpoints. Batch quotes
+require all selections to be ready.
+
 An uncertain paid submission stays held. Inspect existing evidence and use only
 verified run identities for recovery; a timeout or empty operation lookup is
 not proof that no job was accepted. None of the bulk inspect/edit/selection

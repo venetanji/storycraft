@@ -7,10 +7,12 @@ function fixture(supplied=false) {
   let revision=7;
   let node={id:'node',name:'Rain',kind:'video',position:{x:40,y:30},inputs:['ref'],supplied,
     videoSettings:{duration:4,model:'flux-3-omni'},selections:{video:{assetId:'take1',requestId:'prior'}}};
-  const calls=[];
+  const calls=[], references=[{id:'ref',kind:'sheet',alias:'storm-rig',selected:'rig'}], scenes=[];
   async function call(name,args) {
     calls.push([name,args]);
-    if (name==='read_canvas') return {projectId:'board',revision,node:structuredClone(node)};
+    if (name==='read_canvas') return args.nodeId
+      ? {projectId:'board',revision,node:structuredClone(node)}
+      : {projectId:'board',revision,nodes:structuredClone([node,...references]),scenes:structuredClone(scenes)};
     if (name==='get_canvas_run') return {projectId:'board',run:{id:'run',state:'ready',steps:[
       {key:'other:video',state:'ready',outputIds:['wrong']},{key:'node:video',state:'ready',requestId:'req',outputIds:['take1','take2']}
     ]}};
@@ -27,7 +29,7 @@ function fixture(supplied=false) {
     if (name==='run_canvas') return {run:{id:'run',state:'running'}};
     assert.fail(name);
   }
-  return {call,calls};
+  return {call,calls,references,scenes,get node(){return node;}};
 }
 test('read exposes optional provider settings and exact run alternatives',async()=>{
   const {call}=fixture();
@@ -82,7 +84,8 @@ test('ambiguous writes never replay',async()=>{
 
 test('all and downstream replay only the approved mode, target, fresh flag and credit ceiling',async()=>{
   for (const mode of ['all','downstream']) {
-    const {call,calls}=fixture();
+    const {call,calls,node}=fixture();
+    node.prompt='Hold on @unconnected.';
     const approvedQuote=await operate(call,{...base,action:'quote',mode,fresh:true});
     assert.equal(approvedQuote.mode,mode);
     const args={...base,action:'run',mode,approvedQuote,operationId:'stable-op'};
@@ -122,4 +125,55 @@ test('requested compatibility hydration reads aliases by stable ID from the boar
     projectId:'board',nodes:[{id:'ref',name:'Different from alias',alias:'storm-rig'}, {id:'note',kind:'text'}]});
   const result=await operate(call,{...base,action:'read',includeAliases:true});
   assert.deepEqual(result.aliases,{ref:'storm-rig'});
+});
+
+test('video quotes reject aliases with no direct media edge, including aliases on notes or elsewhere',async()=>{
+  const f=fixture();
+  Object.assign(f.node,{inputs:['note'],scene:'scene',prompt:'(@storm-rig) follows @cast.',camera:'Pan past @storm-rig, then settle.'});
+  f.scenes.push({id:'scene',inputs:['ref']});
+  f.references.push({id:'note',kind:'text',alias:'cast',text:'Character notes'});
+  await assert.rejects(operate(f.call,{...base,action:'quote'}),/node needs connected media for @storm-rig, @cast/);
+  assert.equal(f.calls.filter(([tool])=>tool==='quote_canvas').length,0);
+});
+
+test('punctuated exact video aliases resolve and ordinary email addresses remain prose',async()=>{
+  const f=fixture();
+  f.references.push({id:'audio',kind:'audio',alias:'room_tone',selected:'recording'},
+    {id:'style',kind:'text',text:'Use diffuse natural light. Credits: the @ editorial team.'});
+  Object.assign(f.node,{inputs:['ref','audio','style'],prompt:'Film (@storm-rig), with @room_tone. Show crew+7@example.test.',
+    camera:'Hold on @storm-rig\u2019s hands. Sign: <\u00e9quipe@example.test>.'});
+  const q=await operate(f.call,{...base,action:'quote'});
+  assert.equal(q.quote,'quote-token');
+  f.node.camera='Hold on @Storm-rig.';
+  await assert.rejects(operate(f.call,{...base,action:'quote'}),/connected media for @Storm-rig/);
+  assert.equal(f.calls.filter(([tool])=>tool==='quote_canvas').length,1);
+});
+
+test('connected supplied-empty and generated media reach Studio for selection checkpoints',async()=>{
+  const f=fixture();
+  f.node.prompt='Wait for @storm-rig and @opening-frame.';
+  f.node.inputs.push('anchor');
+  f.references[0]={id:'ref',kind:'sheet',alias:'storm-rig',supplied:false};
+  f.references.push({id:'anchor',kind:'image',alias:'opening-frame',supplied:true});
+  const quote=await operate(async(name,args)=>{
+    const result=await f.call(name,args);
+    if(name==='quote_canvas') return {...result,waiting:2,
+      steps:[{key:'ref:sheet',state:'pending'},{key:'node:video',state:'waiting'}]};
+    return result;
+  },{...base,action:'quote'});
+  assert.equal(quote.waiting,2);
+  assert.deepEqual(quote.steps.map(s=>s.state),['pending','waiting']);
+  assert.deepEqual(f.calls.map(([tool])=>tool),['read_canvas','read_canvas','quote_canvas']);
+});
+
+test('run repeats reference validation before invoking the paid-submission claim',async()=>{
+  const f=fixture();
+  f.node.prompt='Hold on @storm-rig.';
+  const approvedQuote=await operate(f.call,{...base,action:'quote'});
+  f.node.inputs=[];
+  await assert.rejects(operate(f.call,{...base,action:'run',approvedQuote,operationId:'op'},
+    {beforeSubmit:()=>assert.fail('claim called without a wired reference')}),/connected media for @storm-rig/);
+  assert.deepEqual(f.calls.map(([tool])=>tool),[
+    'read_canvas','read_canvas','quote_canvas','read_canvas','read_canvas'
+  ]);
 });

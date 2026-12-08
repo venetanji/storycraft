@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {operate} from './studio-node.mjs';
+import {operate,prepareGeneration} from './studio-node.mjs';
 
 const check=(ok,message)=>{if(!ok) throw Error(message);};
 const terminal=status=>['ready','completed','failed','cancelled','canceled','rejected'].includes(status);
@@ -102,9 +102,15 @@ export async function batchCommand(method,params,{local,withStudio}) {
     validateTargets(project,params.targets);
     const concurrency=limit(params.concurrency);
     return withStudio(async call=>{
-      const results=await concurrent(params.targets,concurrency,async t=>({
-        ...t,provider_operation_id:randomUUID(),approved_quote:await operate(call,{
-          projectId:t.canvas_id,nodeId:t.node_id,action:'quote',mode:'node',fresh:true})
+      const outlines=new Map();
+      const prepared=await concurrent(params.targets,concurrency,async t=>({
+        target:t,quote:await prepareGeneration(call,{
+          projectId:t.canvas_id,nodeId:t.node_id,action:'quote',mode:'node',fresh:true},{outlines})
+      }));
+      const invalid=prepared.filter(r=>!r.ok);
+      check(!invalid.length,'Batch quote incomplete: '+invalid.map(r=>r.error).join('; '));
+      const results=await concurrent(prepared.map(r=>r.value),concurrency,async ({target,quote})=>({
+        ...target,provider_operation_id:randomUUID(),approved_quote:await quote()
       }));
       const failures=results.filter(r=>!r.ok);
       check(!failures.length,'Batch quote incomplete: '+failures.map(r=>r.error).join('; '));
@@ -128,6 +134,7 @@ export async function batchCommand(method,params,{local,withStudio}) {
     let state=await local('canvas.batch_get',base);
     let pending=state.entries.filter(e=>e.run.status==='pending'&&!e.run.run_id);
     if(pending.length) await withStudio(async call=>{
+      const outlines=new Map();
       for(let wave=0;pending.length&&wave<8;wave++) {
         let claimed=0;
         await dispatchByCanvas(pending,concurrency,async e=>{
@@ -138,7 +145,7 @@ export async function batchCommand(method,params,{local,withStudio}) {
               if (name==='run_canvas') replied=true;
               return reply;
             },{projectId:e.canvas_id,nodeId:e.node_id,action:'run',
-              operationId:e.run.operation,approvedQuote:e.run.batch.approved_quote},{beforeSubmit:async()=>{
+              operationId:e.run.operation,approvedQuote:e.run.batch.approved_quote},{outlines,beforeSubmit:async()=>{
                 const claim=await local('canvas.batch_claim',mutation(base,e));
                 if(!claim.claimed) throw new NoDispatchSlot();
                 claimed++;dispatching=true;
