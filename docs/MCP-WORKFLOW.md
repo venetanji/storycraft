@@ -48,7 +48,9 @@ project-relevant Studio assets as unbound Library candidates. Pass the
 existing `project_id` and `items: [{asset_id, request_id?}]`. When supplied, the
 request ID must list that asset among its outputs before its preview is read.
 The response includes inline images or video posters where Studio supplies
-them. It leaves Canvas selections, generation receipts, and links untouched.
+them, and available size, format, dimensions and duration metadata. Video
+results indicate when a poster is unavailable. Canvas selections, generation
+receipts and links stay untouched.
 
 Use `library.download` (`storycraft_library_download`) with `project_id`, an
 exact `asset_id`, and an explicit positive `max_bytes` through 512 MiB. It
