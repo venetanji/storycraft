@@ -114,10 +114,13 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
   try {
     await rpc('initialize',{clientInfo:{name:'storycraft_canvas_sync',version:'1'},capabilities:{experimentalApi:true}});
     proc.stdin.write(JSON.stringify({method:'initialized'})+'\n');
+    const session=await rpc('thread/start',{cwd,sandbox:'read-only',ephemeral:true,approvalPolicy:'on-request',environments:[],runtimeWorkspaceRoots:[]});
+    const threadId=session.thread.id;
     if(authorize) {
       const completions=new Map();
       notifyLogin=(p)=>{if(p?.name===server && p.loginId) completions.set(p.loginId,p.success===true);};
-      const login=await rpc('mcpServer/oauth/login',{name:server,scopes:studioScopes,timeoutSecs:150});
+      // Thread-scoped login includes the project's MCP registration.
+      const login=await rpc('mcpServer/oauth/login',{name:server,threadId,scopes:studioScopes,timeoutSecs:150});
       if(!login.loginId) throw Error('Studio did not return a sign-in attempt.');
       authorize(studioAuthorizationUrl(login.authorizationUrl));
       const deadline=Date.now()+155000;
@@ -127,8 +130,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
       if(!completions.get(login.loginId)) throw Error('Studio sign-in did not complete.');
       notifyLogin=undefined;
     }
-    const session=await rpc('thread/start',{cwd,sandbox:'read-only',ephemeral:true,approvalPolicy:'on-request',environments:[],runtimeWorkspaceRoots:[]});
-    const threadId=session.thread.id;
+    // Codex invalidates MCP runtimes before login success and refreshes them on this status read.
     await studioToolsReady(rpc,threadId,server,allowed);
     return await work(async (name,args,{raw=false}={})=>{
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);

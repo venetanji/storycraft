@@ -116,6 +116,80 @@ createInterface({input:process.stdin}).on('line',line=>{
   assert.deepEqual(calls.at(-1).params.arguments,{projectId:'fixture-board'});
 });
 
+test('Studio sign-in uses the project thread and waits for its refreshed tool catalog',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'storycraft-project-oauth-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const server='bfl-studio-canvas',threadId='project-thread',tools=['get_asset'];
+  const scopes='models:read library:read media:preview media:download generations:read generations:prepare generations:submit generations:run canvas:read canvas:write canvas:run';
+  const url=new URL('https://bfl-studio.preview.bfl.ai/oauth/authorize');
+  url.searchParams.set('redirect_uri','http://127.0.0.1:8420/callback');
+  url.searchParams.set('code_challenge_method','S256');
+  url.searchParams.set('scope',scopes);
+  const binary=join(dir,'codex');
+  await writeFile(binary,`#!${process.execPath}
+import assert from 'node:assert/strict';
+import {createInterface} from 'node:readline';
+const server=${JSON.stringify(server)},threadId=${JSON.stringify(threadId)};
+const tools=${JSON.stringify(tools)},project=${JSON.stringify(dir)};
+assert.equal(process.cwd(),project);
+assert.deepEqual(process.argv.slice(2),['-c','mcp_servers.'+server+'.enabled_tools='+JSON.stringify(tools),
+ 'app-server','--listen','stdio://']);
+const send=message=>process.stdout.write(JSON.stringify(message)+'\\n');
+let initialized=false,hasProjectThread=false,runtimeDirty=false,credentialsReloaded=false;
+createInterface({input:process.stdin}).on('line',line=>{
+ const q=JSON.parse(line);
+ const reply=result=>send({id:q.id,result});
+ if(q.method==='initialize')return reply({});
+ if(q.method==='initialized'){initialized=true;return;}
+ if(q.method==='thread/start'){
+  assert(initialized && !hasProjectThread);
+  assert.equal(q.params.cwd,project);
+  hasProjectThread=true;
+  return reply({thread:{id:threadId}});
+ }
+ if(q.method==='mcpServer/oauth/login'){
+  if(!hasProjectThread || !q.params.threadId){
+   return send({id:q.id,error:{code:-32603,message:'failed to reload config: invalid transport'}});
+  }
+  assert.deepEqual(q.params,{name:server,threadId,scopes:${JSON.stringify(scopes.split(" "))},timeoutSecs:150});
+  reply({loginId:'fixture-login',authorizationUrl:${JSON.stringify(url.href)}});
+  // Codex invalidates thread MCP runtimes before publishing login success.
+  runtimeDirty=true;
+  send({method:'mcpServer/oauthLogin/completed',params:{name:server,threadId,loginId:'fixture-login',success:true}});
+  return;
+ }
+ if(q.method==='mcpServerStatus/list'){
+  assert.equal(q.params.threadId,threadId);
+  assert.equal(q.params.serverName,server);
+  assert.equal(q.params.detail,'toolsAndAuthOnly');
+  if(runtimeDirty){
+   credentialsReloaded=true;
+   runtimeDirty=false;
+  }
+  return reply({data:[credentialsReloaded
+   ? {name:server,authStatus:'oAuth',tools:{get_asset:{}}}
+   : {name:server,authStatus:'notLoggedIn',tools:{}}]});
+ }
+ assert.equal(q.method,'mcpServer/tool/call');
+ assert.deepEqual(q.params,{threadId,server,tool:'get_asset',arguments:{assetId:'fixture-asset'}});
+ assert(credentialsReloaded);
+ reply({structuredContent:{id:'fixture-asset'}});
+});
+`);
+  await chmod(binary,0o700);
+  const before={PATH:process.env.PATH,STORYCRAFT_STUDIO_CWD:process.env.STORYCRAFT_STUDIO_CWD};
+  t.after(()=>{for(const [key,value] of Object.entries(before))if(value===undefined)delete process.env[key];else process.env[key]=value;});
+  process.env.PATH=dir+':'+process.env.PATH;
+  process.env.STORYCRAFT_STUDIO_CWD=dir;
+  const authorizationLinks=[];
+  const result=await withStudioCanvas(server,async call=>{
+    await assert.rejects(call('generate',{}),/Unsupported canvas tool/);
+    return call('get_asset',{assetId:'fixture-asset'});
+  },{tools,authorize:link=>authorizationLinks.push(link)});
+  assert.deepEqual(authorizationLinks,[url.href]);
+  assert.deepEqual(result,{id:'fixture-asset'});
+});
+
 test('a client exit between catalog reads rejects without waiting on a new RPC timeout',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'storycraft-catalog-exit-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
