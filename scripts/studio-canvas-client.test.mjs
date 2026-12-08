@@ -217,3 +217,71 @@ createInterface({input:process.stdin}).on('line',line=>{
     error=>error.studioSource==='transport_disconnected');
   assert(Date.now()-start<5000,'Disconnect waited for the 90-second RPC timeout.');
 });
+
+test('only run_canvas waits past the general RPC deadline without dispatching again',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'storycraft-run-receipt-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const binary=join(dir,'codex'),log=join(dir,'tools.jsonl');
+  await writeFile(binary,`#!${process.execPath}
+import {appendFileSync} from 'node:fs';
+import {createInterface} from 'node:readline';
+createInterface({input:process.stdin}).on('line',line=>{
+ const q=JSON.parse(line);if(q.id==null)return;
+ const reply=result=>process.stdout.write(JSON.stringify({id:q.id,result})+'\\n');
+ if(q.method==='initialize')return reply({});
+ if(q.method==='thread/start')return reply({thread:{id:'fixture-thread'}});
+ if(q.method==='mcpServerStatus/list')return reply({data:[{
+  name:'fixture',authStatus:'oAuth',tools:{run_canvas:{},read_canvas:{}}
+ }]});
+ if(q.method!=='mcpServer/tool/call')throw Error('Unexpected RPC method');
+ const {tool,arguments:{receipt}}=q.params;
+ appendFileSync(${JSON.stringify(log)},JSON.stringify({tool,receipt})+'\\n');
+ if(receipt==='delayed')setTimeout(()=>reply({structuredContent:{runId:'fixture-run'}}),25);
+ if(receipt==='barrier')reply({structuredContent:{read:true}});
+});
+`);
+  await chmod(binary,0o700);
+  const override='STORYCRAFT_STUDIO_RUN_CANVAS_TIMEOUT_MS';
+  const names=['PATH','STORYCRAFT_STUDIO_CWD',override];
+  const before=Object.fromEntries(names.map(name=>[name,process.env[name]]));
+  t.after(()=>{for(const name of names)if(before[name]===undefined)delete process.env[name];else process.env[name]=before[name];});
+  process.env.PATH=dir+':'+process.env.PATH;
+  process.env.STORYCRAFT_STUDIO_CWD=dir;
+  t.mock.timers.enable({apis:['setTimeout']});
+  const tools=['run_canvas','read_canvas'];
+  const timedOut={studioSource:'transport_timeout'};
+  for(const timeout of [330_000,360_000]) {
+    if(timeout===330_000)delete process.env[override];else process.env[override]=String(timeout);
+    await withStudioCanvas('fixture',async call=>{
+      const delayed=call('run_canvas',{receipt:'delayed'});
+      t.mock.timers.tick(90_000);
+      assert.deepEqual(await delayed,{runId:'fixture-run'});
+
+      const read=assert.rejects(call('read_canvas',{receipt:'never'}),timedOut);
+      t.mock.timers.tick(90_000);
+      await read;
+
+      const run=assert.rejects(call('run_canvas',{receipt:'never'}),timedOut);
+      let settled=false;
+      run.then(()=>{settled=true;});
+      t.mock.timers.tick(timeout-1);
+      await Promise.resolve();
+      assert.equal(settled,false);
+      t.mock.timers.tick(1);
+      await run;
+
+      // The barrier proves that the child received all requests on this stream.
+      assert.deepEqual(await call('read_canvas',{receipt:'barrier'}),{read:true});
+    },{tools});
+  }
+  const calls=(await readFile(log,'utf8')).trim().split('\n').map(JSON.parse);
+  const once=[
+    {tool:'run_canvas',receipt:'delayed'},{tool:'read_canvas',receipt:'never'},
+    {tool:'run_canvas',receipt:'never'},{tool:'read_canvas',receipt:'barrier'},
+  ];
+  assert.deepEqual(calls,[...once,...once]);
+
+  process.env[override]='0';
+  await assert.rejects(withStudioCanvas('fixture',()=>assert.fail('invalid timeout started work'),{tools}),
+    /STORYCRAFT_STUDIO_RUN_CANVAS_TIMEOUT_MS/);
+});
