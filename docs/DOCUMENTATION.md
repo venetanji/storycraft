@@ -13,14 +13,14 @@ duplicate instructions, or create an app release.
   copies the captures; deployment does not launch or re-capture the app.
 - **MCP reference:** The build reads the exported descriptions and input schemas
   in `scripts/storycraft-mcp.mjs` to generate the searchable tool reference and
-  a JSON catalog. Update the tool’s own definition; no separate reference table
+  a JSON catalog tied to the checked-out Git revision. Update the tool’s own definition; no separate reference table
   is kept by hand. No Studio, ElevenLabs, or local MCP session is required.
 - **Links:** Keep links to other guides and images relative. Use a GitHub URL for
   a repository-only file. The build fails when a local link or heading is missing.
 
 ## Preview locally
 
-Use Node.js 22.13+ and Python 3.11+.
+From a Git checkout, use Node.js 22.13+ and Python 3.11+.
 
 ```sh
 python -m venv .venv

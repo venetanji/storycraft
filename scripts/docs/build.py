@@ -48,13 +48,19 @@ def write_reference() -> None:
     if not tools or len({t["name"] for t in tools}) != len(tools):
         raise ValueError("The MCP catalog is empty or contains duplicate names.")
 
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+    ).strip()
     path = STAGE / GENERATED
     path.parent.mkdir(parents=True, exist_ok=True)
     path.with_suffix(".json").write_text(json.dumps(tools, indent=2) + "\n", encoding="utf-8")
     lines = [
         "# MCP tool reference",
         "",
-        "Generated from the tool definitions in this revision of Storycraft.",
+        f"Source: [`{revision[:12]}`](https://github.com/venetanji/storycraft/blob/{revision}/scripts/storycraft-mcp.mjs).",
+        "This catalog describes that source revision. The workspace screenshots show Linux RC3;",
+        "some tools listed here may require a newer build. For your installed version, check its MCP `tools/list`.",
+        "",
         "The build does not run any of these tools, connect to a workspace, or call a provider.",
         "",
         "[Download the machine-readable catalog](mcp-tools.json) · [Set up an agent](../docs/AGENT_MCP.md)",

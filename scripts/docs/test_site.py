@@ -27,6 +27,11 @@ def main() -> None:
         "node", "--input-type=module", "-e",
         "import {tools} from './scripts/storycraft-mcp.mjs'; console.log(JSON.stringify(tools))",
     ], cwd=ROOT, text=True)
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+    ).strip()
+    assert f'/blob/{revision}/scripts/storycraft-mcp.mjs' in reference
+    assert "The workspace screenshots show Linux RC3" in reference
     expected = sorted(json.loads(current), key=lambda tool: tool["name"])
     actual = json.loads((SITE / "reference/mcp-tools.json").read_text())
     assert actual == expected
