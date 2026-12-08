@@ -71,6 +71,16 @@ test('cross-canvas inspection shares one Studio client and one native project sn
   assert.deepEqual(r.snapshots.map(s=>s.canvas_id),['b','other']);assert.ok(r.snapshots.every(s=>s.references.length===2));
   const before=f.opens;await assert.rejects(f.invoke('canvas.inspect_batch',{targets:[{canvas_id:'foreign',node_id:'v0'}]}),/not on a loaded/);assert.equal(f.opens,before);
 });
+test('Studio metadata batches permit only focused reads and never forward download or purchase fields',async()=>{
+  const calls=[];let opens=0;
+  const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>{opens++;return work(async(name,args)=>{assert.ok(allowed.includes(name));calls.push({name,args});return {ok:true};});}};
+  const result=await workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'cast',kind:'search',query:'Klaus Margaret',media_kind:'image'},{id:'asset',kind:'asset',asset_id:'exact',transferableDownload:true},{id:'active',kind:'active',media_kind:'video'},{id:'request',kind:'generation',request_id:'known'}]},deps);
+  assert.equal(opens,1);assert.equal(result.results.length,4);
+  assert.deepEqual(calls.find(c=>c.name==='get_asset').args,{assetId:'exact'});
+  assert.deepEqual(calls.find(c=>c.name==='get_generation').args,{requestId:'known',waitSeconds:0});
+  assert.equal(calls.find(c=>c.name==='list_generations').args.state,'running');
+  const before=opens;await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'bad',kind:'generate'}]},deps),/focused/);assert.equal(opens,before);
+});
 test('canvas creation uses the saved UUID and caches only the acknowledged new board',async()=>{
   const calls=[],localCalls=[];
   const deps={local:async(name,args)=>{localCalls.push({name,args});return name==='projects.get'?{project:{id:'p',board_library:{boards:[]}}}:{imported:true};},

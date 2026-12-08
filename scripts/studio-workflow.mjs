@@ -109,6 +109,25 @@ function editArgs(p) {
 export async function workflowCommand(method,p,{local,withStudio}) {
   const {project}=await local('projects.get',{project_id:p.project_id});
   check(project.id===p.project_id,'Native project identity mismatch.');
+  if(method==='studio.inspect') {
+    bounded(p.requests,8,'Studio metadata requests');
+    check(new Set(p.requests.map(r=>r.id)).size===p.requests.length&&p.requests.every(r=>nonempty(r.id)),'Choose distinct metadata request IDs.');
+    const requests=p.requests.map(r=>{
+      const limit=r.limit??20;check(Number.isInteger(limit)&&limit>=1&&limit<=50,'Metadata limit must be 1-50.');
+      check(r.media_kind==null||['image','video','audio'].includes(r.media_kind),'Invalid media kind.');
+      const page={limit,...(r.cursor?{cursor:r.cursor}:{}),...(r.media_kind?{kind:r.media_kind}:{})};
+      if(r.kind==='models')return {...r,tool:'list_models',args:{}};
+      if(r.kind==='active')return {...r,tool:'list_generations',args:{...page,state:'running'}};
+      if(r.kind==='asset'){check(nonempty(r.asset_id),'An exact Library asset ID is required.');return {...r,tool:'get_asset',args:{assetId:r.asset_id}};}
+      if(r.kind==='generation'){check(nonempty(r.request_id),'An exact generation request ID is required.');return {...r,tool:'get_generation',args:{requestId:r.request_id,waitSeconds:0}};}
+      check(r.kind==='search'&&typeof r.query==='string'&&r.query.trim()&&r.query.length<=120,'A focused project-reference search is required.');
+      return {...r,tool:'search_library',args:{...page,query:r.query,...(r.folder_id?{folderId:r.folder_id}:{})}};
+    });
+    return withStudio(async call=>{
+      const results=await concurrent(requests,4,async r=>({id:r.id,kind:r.kind,result:await call(r.tool,r.args)}));
+      return {project_id:p.project_id,results:results.map((r,i)=>r.ok?r.value:{id:requests[i].id,kind:requests[i].kind,error:r.error})};
+    },[...new Set(requests.map(r=>r.tool))]);
+  }
   if(method==='canvas.inspect_batch') {
     bounded(p.targets,8,'inspection targets');
     const groups=new Map(),seen=new Set();
