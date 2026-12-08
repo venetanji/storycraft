@@ -18,6 +18,47 @@ It creates and caches that exact Studio canvas without generation. Preserve the
 creation receipt if caching fails; recover the existing canvas ID instead of
 creating a replacement. The original project and canvases remain intact.
 
+## Upload reviewed reference media
+
+Use `library.upload` (`storycraft_library_upload`) with the existing
+`project_id`, a stable UUID `operation_id`, and the reviewed absolute `path`,
+`mime`, `bytes` and lowercase `sha256`. Set `STORYCRAFT_DATA_DIR` to the data
+root of the connected native document owner. The file must resolve inside that
+workspace's `assets/` or the configured `STORYCRAFT_PROJECT_MEDIA_DIR`.
+The adapter validates the complete local payload and its media signature.
+It accepts MP3, WAV, PNG, JPEG, WebP, GIF and MP4 through the lower of the
+512 MiB local cap and Studio's media-type limit.
+
+On completion the receipt identifies the ready Library asset, its verified
+media kind and the reviewed local hash and byte count. Save that exact
+`asset_id` with the source reference and use its verified kind in the frozen
+provider call. Use `assets.import` to manage the local project asset.
+
+After a lost reply, use the same operation ID and exact arguments. The adapter
+returns a saved completion or resumes the same Studio intent when successful
+byte transfer was recorded. `creation_unknown`, `upload_held` and
+`upload_unknown` require inspection of the original attempt. A new operation
+ID could create a duplicate. `completion_pending` can safely reconcile the
+same intent. Private receipts live under `studio-library-uploads/` in the data
+root and store only operation state, reviewed inputs and opaque IDs. The signed
+storage instruction stays in memory during the single PUT.
+
+Use `library.inspect` (`storycraft_library_inspect`) to review 1-8 exact
+project-relevant Studio assets as unbound Library candidates. Pass the
+existing `project_id` and `items: [{asset_id, request_id?}]`. When supplied, the
+request ID must list that asset among its outputs before its preview is read.
+The response includes inline images or video posters where Studio supplies
+them. It leaves Canvas selections, generation receipts, and links untouched.
+
+Use `library.download` (`storycraft_library_download`) with `project_id`, an
+exact `asset_id`, and an explicit positive `max_bytes` through 512 MiB. It
+downloads that selected original to the standard workspace cache and returns
+its canonical path, media kind, byte count and SHA-256. An oversized or
+mismatched Studio response fails before transfer. A completed replay verifies
+the cached bytes against the saved hash. Older cache records gain a hash from
+the bytes already stored. An interrupted download confirmation resumes from
+its existing receipt after cache verification.
+
 ## Inspect a group once
 
 `canvas.inspect_batch` accepts up to eight `{canvas_id,node_id}` targets across
@@ -120,7 +161,8 @@ cache-only recovery. A packaged adapter is exercised through official SDK
 1.32.2 using a synthetic provider and a native-control fixture; it performs no
 real provider generation. The native binary/control methods are unchanged.
 
-Install the matching adapter resources, including `studio-workflow.mjs`.
+Install the matching adapter resources, including `studio-workflow.mjs` and
+`studio-library.mjs`.
 Point the Storycraft connector at the intended document owner's socket and
 set `STORYCRAFT_CANVAS_SERVER` plus `STORYCRAFT_STUDIO_CWD` to the existing
 approved Studio registration/project. A source fetch does not upgrade an old
