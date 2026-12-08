@@ -108,6 +108,11 @@ test('inspection previews exact bound references inline and refuses unrelated Li
   await assert.rejects(f.invoke('canvas.inspect',{node_ids:['v0'],previews:[{node_id:'sheet',asset_id:'unrelated'}]}),/must be selected/);
   assert.equal(f.calls.filter(c=>c.name==='get_asset').length,1);
 });
+test('ready Library previews can omit state when the exact typed inline image is supplied',async()=>{
+  const f=fixture(),original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args)=>{const reply=await call(name,args);if(name==='get_asset')delete reply.structuredContent.state;return reply;}),allowed);
+  const r=await f.invoke('canvas.inspect',{node_ids:['v0'],previews:[{node_id:'sheet',asset_id:'exact-sheet'}]});assert.equal(r.previews[0].inline_images,1);
+});
 test('inspection rejects changed revisions and does not silently return cached prompts',async()=>{
   const f=fixture();const original=f.deps.withStudio;
   f.deps.withStudio=(work,allowed)=>original(async call=>work(async(name,args)=>{const r=await call(name,args);if(args.nodeId)r.revision++;return r;}),allowed);

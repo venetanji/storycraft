@@ -113,7 +113,7 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     bounded(p.requests,8,'Studio metadata requests');
     check(new Set(p.requests.map(r=>r.id)).size===p.requests.length&&p.requests.every(r=>nonempty(r.id)),'Choose distinct metadata request IDs.');
     const requests=p.requests.map(r=>{
-      const limit=r.limit??20;check(Number.isInteger(limit)&&limit>=1&&limit<=50,'Metadata limit must be 1-50.');
+      const limit=r.limit??20;check(Number.isInteger(limit)&&limit>=1&&limit<=25,'Metadata limit must be 1-25.');
       check(r.media_kind==null||['image','video','audio'].includes(r.media_kind),'Invalid media kind.');
       const page={limit,...(r.cursor?{cursor:r.cursor}:{}),...(r.media_kind?{kind:r.media_kind}:{})};
       if(r.kind==='models')return {...r,tool:'list_models',args:{}};
@@ -245,10 +245,11 @@ export async function workflowCommand(method,p,{local,withStudio}) {
       const pictures=await parallel([...assets.values()],async item=>{
         const reply=await call('get_asset',{assetId:item.asset_id,preview:true},{raw:true});
         const asset=reply.structuredContent??JSON.parse(reply.content.find(c=>c.type==='text').text);
-        check(asset.id===item.asset_id&&asset.state==='ready','Preview asset identity/readiness mismatch.');
+        const images=(reply.content??[]).filter(c=>c.type==='image');
+        check(asset.id===item.asset_id&&(asset.state==='ready'||(asset.state==null&&images.length>0)),'Preview asset identity/readiness mismatch.');
         const kind=[...nodes,...references].find(n=>n.id===item.node_id).kind;
         if(['image','sheet','video','audio'].includes(kind))check(asset.kind===(kind==='sheet'?'image':kind),'Preview media role does not match its node.');
-        return {item,asset,images:(reply.content??[]).filter(c=>c.type==='image')};
+        return {item,asset,images};
       });
       for(const {item,asset,images} of pictures) {
         previews.push({node_id:item.node_id,asset_id:item.asset_id,asset,inline_images:images.length});
