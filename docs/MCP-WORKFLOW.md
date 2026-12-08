@@ -75,6 +75,22 @@ the cached bytes against the saved hash. Older cache records gain a hash from
 the bytes already stored. An interrupted download confirmation resumes from
 its existing receipt after cache verification.
 
+Use `library.download_batch` (`storycraft_library_download_batch`) for up to
+eight reviewed originals in one project. Pass `project_id` and
+`items: [{asset_id, max_bytes}]` with distinct exact IDs and an explicit byte
+limit per asset, through 512 MiB each. The default concurrency is two and can
+be set from one to four. The batch shares a Studio connection restricted to
+`get_asset` and `confirm_download`. The connected account must already have
+`media:download` for transfers. Storycraft uses the transferable original
+supplied by Studio and its existing workspace cache.
+
+Results are ordered by input and report `completed`, `error` or `not_started`.
+Completed results include the canonical path, kind, bytes and SHA-256. After
+a permission or transport failure, the batch reports `dispatch_stopped` and
+lets active attempts finish. Replay the same exact asset IDs and byte limits
+once the connection is ready. Cache hits verify their saved hashes locally
+and pending confirmations reuse their recorded download IDs and receipts.
+
 ## Inspect a group once
 
 `canvas.inspect_batch` accepts up to eight `{canvas_id,node_id}` targets across

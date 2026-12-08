@@ -6,6 +6,7 @@ import {concurrent} from './studio-batch.mjs';
 import {savedOriginal, saveOriginal} from './canvas-output-media.mjs';
 
 export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+export const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 const mediaKinds = {
   'audio/mpeg':'audio', 'audio/wav':'audio', 'video/mp4':'video',
   'image/png':'image', 'image/jpeg':'image', 'image/webp':'image', 'image/gif':'image',
@@ -15,6 +16,10 @@ const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const uploadPrefix = '/storage/v1/object/upload/sign/';
 const replayMismatch = 'This upload operation ID belongs to different reviewed inputs.';
 const uploadTools = ['create_upload', 'complete_upload', 'get_asset'];
+const downloadTools = ['get_asset', 'confirm_download'];
+const downloadPermission = 'studio_permission_required';
+const downloadUnavailable = 'studio_transport_unavailable';
+const activeDownloads = new Map();
 
 function check(condition, message) {
   if (!condition) throw Error(message);
@@ -226,61 +231,178 @@ export async function libraryInspect({project_id, items}, {local, withStudio}) {
   }, scopes);
 }
 
-function downloadDiagnostic(error, method) {
+function downloadFailure(error, method) {
   const detail = error?.message ?? '';
-  const code = error?.code;
-  const status = Number(error?.status ?? error?.statusCode ?? code);
-  if (code === 'insufficient_scope' || /\binsufficient[ _-]+scope\b/i.test(detail))
-    return 'The configured Studio connection lacks the media:download scope for Library originals.';
-  if (status === 401 || /\b401\b|unauthori[sz]ed|sign-in required/i.test(detail))
-    return 'Studio did not authorize this download for the configured connection.';
-  if (status === 403 || /\b403\b|forbidden|permission denied/i.test(detail))
-    return 'Studio denied access to this Library original.';
-  if ([429,500,502,503,504].includes(status) || /\b(?:429|500|502|503|504)\b|timed? out|temporarily unavailable/i.test(detail) ||
-      ['ETIMEDOUT','ECONNRESET','EAI_AGAIN'].includes(code))
-    return 'Studio could not serve this download temporarily. Retry the same asset after a pause.';
-  if (error instanceof SyntaxError || error?.studioSource === 'invalid_reply') return 'Studio returned an unreadable download response.';
-  return method === 'confirm_download'
+  const code = error?.studioCode ?? error?.code;
+  const status = Number(error?.studioHttpStatus ?? error?.status ?? error?.statusCode ?? code);
+  if (code === 'insufficient_scope' || /\binsufficient[ _-]+scope\b|\bmedia:download\b.*\bscope\b/i.test(detail))
+    return downloadError('The configured Studio connection lacks the media:download scope for Library originals.', downloadPermission);
+  if (status === 401 || ['unauthorized','unauthenticated'].includes(code) || /\b401\b|unauthori[sz]ed|sign-in required/i.test(detail))
+    return downloadError('Studio did not authorize this download for the configured connection.', downloadPermission);
+  if (status === 403 || ['forbidden','permission_denied','access_denied'].includes(code) ||
+      /\b403\b|forbidden|permission denied|downloads? (?:are )?not enabled/i.test(detail))
+    return downloadError('Studio denied access to this Library original.', downloadPermission);
+  if (status === 429 || (status >= 500 && status < 600) || /\b(?:429|500|502|503|504)\b|timed? out|temporarily unavailable/i.test(detail) ||
+      ['ETIMEDOUT','ECONNRESET','EAI_AGAIN','ECONNREFUSED','ENOTFOUND'].includes(code) ||
+      ['transport_disconnected','transport_timeout'].includes(error?.studioSource))
+    return downloadError('Studio could not serve this download temporarily. Retry the same asset after a pause.', downloadUnavailable);
+  if (error instanceof SyntaxError || error?.studioSource === 'invalid_reply') return Error('Studio returned an unreadable download response.');
+  return Error(method === 'confirm_download'
     ? 'Studio could not confirm the saved download. Retry the same asset to reconcile its receipt.'
-    : 'Studio could not provide this Library original.';
+    : 'Studio could not provide this Library original.');
 }
 
-export async function libraryDownload({project_id, asset_id, max_bytes},
-    {local, withStudio, root, server, fetchBytes = fetch}) {
+function downloadError(message, stopReason) {
+  return Object.assign(Error(message), {stopReason});
+}
+
+function downloadInput({project_id, asset_id, max_bytes}) {
   const assetId = identifier(asset_id, true);
   check(typeof project_id === 'string' && project_id.length && assetId &&
-    Number.isSafeInteger(max_bytes) && max_bytes > 0 && max_bytes <= MAX_UPLOAD_BYTES,
+    Number.isSafeInteger(max_bytes) && max_bytes > 0 && max_bytes <= MAX_DOWNLOAD_BYTES,
   'Choose a project, one exact Studio asset UUID and a byte limit through 512 MiB.');
+  return {project_id, asset_id:assetId, max_bytes};
+}
+
+async function downloadProject(project_id, {local, root, server}) {
   check(typeof server === 'string' && /^[a-zA-Z0-9_-]+$/.test(server), 'Invalid Studio connection name.');
   const {project} = await local('projects.get', {project_id});
   check(project?.id === project_id, 'Select the existing Storycraft project for this Library download.');
-  let dir = await realpath(root);
+  return {root:await realpath(root), server};
+}
+
+async function downloadDir({root, server}, assetId, create = false) {
+  let dir = root;
   for (const part of ['canvas-media', server, assetId]) {
     dir = join(dir, part);
-    await mkdir(dir, {mode:0o700}).catch(error => { if (error.code !== 'EEXIST') throw error; });
-    check(await realpath(dir) === dir, 'The Studio download cache must resolve inside this workspace.');
+    if (create) await mkdir(dir, {mode:0o700}).catch(error => { if (error.code !== 'EEXIST') throw error; });
+    const canonical = await realpath(dir).catch(error => {
+      if (error.code !== 'ENOENT' || create) throw error;
+      return null;
+    });
+    if (canonical === null) return null;
+    check(canonical === dir, 'The Studio download cache must resolve inside this workspace.');
   }
-  const options = {maxBytes:max_bytes};
-  const cached = await savedOriginal(dir, assetId, options);
-  const saved = cached ?? await withStudio(call => saveOriginal(async (name, args) => {
+  return dir;
+}
+
+async function downloadResult({project_id, asset_id}, dir, saved) {
+  const path = join(dir,saved.file);
+  check(await realpath(path) === path, 'The downloaded file must resolve inside the Studio cache.');
+  return {project_id, asset_id, path, kind:saved.kind, bytes:saved.bytes, sha256:saved.sha256};
+}
+
+async function cachedDownload(input, workspace) {
+  const dir = await downloadDir(workspace, input.asset_id);
+  if (!dir) return;
+  const cached = await savedOriginal(dir, input.asset_id, {maxBytes:input.max_bytes});
+  if (cached) return downloadResult(input, dir, cached);
+}
+
+async function* downloadBody(body) {
+  try { yield* body; }
+  catch { throw downloadError('Could not fetch the Studio file.', downloadUnavailable); }
+}
+
+async function downloadResponse(fetchBytes, url, init) {
+  let response;
+  try { response = await fetchBytes(url, {...init, redirect:'error'}); }
+  catch { throw downloadError('Could not fetch the Studio file.', downloadUnavailable); }
+  if (!response?.ok) {
+    const error = downloadFailure({status:response?.status});
+    throw error.stopReason ? error : Error('Could not fetch the Studio file.');
+  }
+  if (!response.body) throw downloadError('Could not fetch the Studio file.', downloadUnavailable);
+  return {ok:true, body:ReadableStream.from(downloadBody(response.body))};
+}
+
+async function transferDownload(input, workspace, call, fetchBytes) {
+  const {asset_id:assetId, max_bytes} = input;
+  const dir = await downloadDir(workspace, assetId, true);
+  const saved = await saveOriginal(async (name, args) => {
     let reply;
     try { reply = await call(name, args); }
-    catch (error) { throw Error(downloadDiagnostic(error, name)); }
+    catch (error) { throw downloadFailure(error, name); }
     if (name === 'get_asset') {
       check(reply?.id === assetId && ['audio','image','video'].includes(reply.kind),
         'Studio returned a different asset identity or unsupported media kind.');
-      const bytes = reply.download?.bytes;
+      if (reply.download == null) {
+        throw downloadError('Studio downloads are unavailable for this connection.', downloadPermission);
+      }
+      const bytes = reply.download.bytes;
       check(Number.isSafeInteger(bytes) && bytes > 0, 'Studio did not declare the downloadable byte count.');
       check(bytes <= max_bytes, 'Studio download exceeds the requested byte limit.');
     }
     return reply;
-  }, assetId, dir, async (url, init) => {
-    try { return await fetchBytes(url, init); }
-    catch { throw Error('Could not fetch the Studio file.'); }
-  }, options), ['get_asset','confirm_download']);
-  const path = join(dir,saved.file);
-  check(await realpath(path) === path, 'The downloaded file must resolve inside the Studio cache.');
-  return {project_id, asset_id:assetId, path, kind:saved.kind, bytes:saved.bytes, sha256:saved.sha256};
+  }, assetId, dir, (url, init) => downloadResponse(fetchBytes, url, init), {maxBytes:max_bytes});
+  return downloadResult(input, dir, saved);
+}
+
+async function downloadAsset(input, workspace, withStudio, fetchBytes) {
+  const key = join(workspace.root, 'canvas-media', workspace.server, input.asset_id);
+  const previous = activeDownloads.get(key);
+  const attempt = Promise.resolve(previous).catch(() => {}).then(async () =>
+    await cachedDownload(input, workspace) ??
+      await withStudio(call => transferDownload(input, workspace, call, fetchBytes), downloadTools));
+  // A concurrent call on the same cache entry rechecks it after this attempt.
+  activeDownloads.set(key, attempt);
+  try { return await attempt; }
+  finally { if (activeDownloads.get(key) === attempt) activeDownloads.delete(key); }
+}
+
+export async function libraryDownload(params, {local, withStudio, root, server, fetchBytes = fetch}) {
+  const input = downloadInput(params);
+  const workspace = await downloadProject(input.project_id, {local, root, server});
+  return downloadAsset(input, workspace, withStudio, fetchBytes);
+}
+
+export async function libraryDownloadBatch(params, {local, withStudio, root, server, fetchBytes = fetch}) {
+  const {project_id, items, concurrency = 2} = params;
+  check(Object.keys(params).every(key => ['project_id','items','concurrency'].includes(key)) &&
+    Array.isArray(items) && items.length > 0 && items.length <= 8 &&
+    Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 4,
+  'Choose 1-8 Library downloads and a concurrency limit from 1 through 4.');
+  const inputs = Array.from(items, item => {
+    check(item && typeof item === 'object' && !Array.isArray(item) &&
+      Object.keys(item).every(key => ['asset_id','max_bytes'].includes(key)),
+    'Each download item must use the batch project, exact asset UUID and byte limit.');
+    return downloadInput({...item, project_id});
+  });
+  check(new Set(inputs.map(item => item.asset_id)).size === inputs.length, 'Choose distinct Library assets.');
+  const workspace = await downloadProject(project_id, {local, root, server});
+  const cache = await concurrent(inputs, concurrency, input => cachedDownload(input, workspace));
+  const results = cache.map((row, index) => {
+    const {asset_id} = inputs[index];
+    if (!row.ok) return {asset_id, status:'error', error:row.error};
+    if (row.value) return {...row.value, status:'completed'};
+    return {asset_id, status:'not_started'};
+  });
+  const pending = inputs.map((_, index) => index).filter(index => results[index].status === 'not_started');
+  if (!pending.length) return {project_id, results};
+
+  let stopped;
+  let dispatch_error;
+  try {
+    await withStudio(async call => {
+      await concurrent(pending, concurrency, async index => {
+        if (stopped) return;
+        try {
+          const result = await downloadAsset(inputs[index], workspace, work => {
+            if (!stopped) return work(call);
+          }, fetchBytes);
+          if (result) results[index] = {...result, status:'completed'};
+        } catch (error) {
+          stopped ??= error.stopReason;
+          results[index] = {...results[index], status:'error', error:error.message};
+        }
+      });
+    }, downloadTools);
+  } catch (error) {
+    const failure = downloadFailure(error);
+    stopped ??= failure.stopReason ?? downloadUnavailable;
+    dispatch_error = failure.stopReason ? failure.message : 'Could not establish the configured Studio connection.';
+  }
+  return {project_id, results, ...(stopped ? {dispatch_stopped:stopped} : {}), ...(dispatch_error ? {dispatch_error} : {})};
 }
 
 function uploadInput(params) {
