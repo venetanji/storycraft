@@ -50,6 +50,15 @@ request ID must list that asset among its outputs before its preview is read.
 The response includes inline images or video posters where Studio supplies
 them. It leaves Canvas selections, generation receipts, and links untouched.
 
+Use `library.download` (`storycraft_library_download`) with `project_id`, an
+exact `asset_id`, and an explicit positive `max_bytes` through 512 MiB. It
+downloads that selected original to the standard workspace cache and returns
+its canonical path, media kind, byte count and SHA-256. An oversized or
+mismatched Studio response fails before transfer. A completed replay verifies
+the cached bytes against the saved hash. Older cache records gain a hash from
+the bytes already stored. An interrupted download confirmation resumes from
+its existing receipt after cache verification.
+
 ## Inspect a group once
 
 `canvas.inspect_batch` accepts up to eight `{canvas_id,node_id}` targets across

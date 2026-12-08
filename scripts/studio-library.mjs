@@ -3,6 +3,7 @@ import {link, mkdir, open, readFile, realpath, stat, unlink} from 'node:fs/promi
 import {createHash, randomUUID} from 'node:crypto';
 import {isAbsolute, join, relative, sep} from 'node:path';
 import {concurrent} from './studio-batch.mjs';
+import {savedOriginal, saveOriginal} from './canvas-output-media.mjs';
 
 export const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 const mediaKinds = {
@@ -206,6 +207,44 @@ export async function libraryInspect({project_id, items}, {local, withStudio}) {
     }
     return {project_id, results, preview_content};
   }, scopes);
+}
+
+export async function libraryDownload({project_id, asset_id, max_bytes},
+    {local, withStudio, root, server, fetchBytes = fetch}) {
+  const assetId = identifier(asset_id, true);
+  check(typeof project_id === 'string' && project_id.length && assetId &&
+    Number.isSafeInteger(max_bytes) && max_bytes > 0 && max_bytes <= MAX_UPLOAD_BYTES,
+  'Choose a project, one exact Studio asset UUID and a byte limit through 512 MiB.');
+  check(typeof server === 'string' && /^[a-zA-Z0-9_-]+$/.test(server), 'Invalid Studio connection name.');
+  const {project} = await local('projects.get', {project_id});
+  check(project?.id === project_id, 'Select the existing Storycraft project for this Library download.');
+  let dir = await realpath(root);
+  for (const part of ['canvas-media', server, assetId]) {
+    dir = join(dir, part);
+    await mkdir(dir, {mode:0o700}).catch(error => { if (error.code !== 'EEXIST') throw error; });
+    check(await realpath(dir) === dir, 'The Studio download cache must resolve inside this workspace.');
+  }
+  const options = {maxBytes:max_bytes};
+  const cached = await savedOriginal(dir, assetId, options);
+  const saved = cached ?? await withStudio(call => saveOriginal(async (name, args) => {
+    let reply;
+    try { reply = await call(name, args); }
+    catch { throw Error('Studio could not provide or confirm this asset download.'); }
+    if (name === 'get_asset') {
+      check(reply?.id === assetId && ['audio','image','video'].includes(reply.kind),
+        'Studio returned a different asset identity or unsupported media kind.');
+      const bytes = reply.download?.bytes;
+      check(Number.isSafeInteger(bytes) && bytes > 0, 'Studio did not declare the downloadable byte count.');
+      check(bytes <= max_bytes, 'Studio download exceeds the requested byte limit.');
+    }
+    return reply;
+  }, assetId, dir, async (url, init) => {
+    try { return await fetchBytes(url, init); }
+    catch { throw Error('Could not fetch the Studio file.'); }
+  }, options), ['get_asset','confirm_download']);
+  const path = join(dir,saved.file);
+  check(await realpath(path) === path, 'The downloaded file must resolve inside the Studio cache.');
+  return {project_id, asset_id:assetId, path, kind:saved.kind, bytes:saved.bytes, sha256:saved.sha256};
 }
 
 export async function libraryUpload(params, {local, withStudio, root, projectMedia, fetchBytes = fetch}) {

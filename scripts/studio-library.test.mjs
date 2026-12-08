@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
-import {mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import {libraryInspect, libraryUpload, MAX_UPLOAD_BYTES} from './studio-library.mjs';
+import {libraryDownload, libraryInspect, libraryUpload, MAX_UPLOAD_BYTES} from './studio-library.mjs';
 import {tools} from './storycraft-mcp.mjs';
 
 const signed = 'https://fixture.supabase.co/storage/v1/object/upload/sign/folder/guide?token=secret-token';
@@ -314,4 +314,144 @@ test('Library previews share one connection with at most four active reads', asy
   await assert.rejects(libraryInspect({project_id:'wrong', items}, deps), /existing Storycraft project/);
   await assert.rejects(libraryInspect({project_id:'project', items:[...items, {asset_id:randomUUID()}]}, deps), /1-8/);
   assert.equal(connections, 1);
+});
+
+async function downloadFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'storycraft-download-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const root = await realpath(dir);
+  const assetId = randomUUID();
+  const params = {project_id:'project', asset_id:assetId, max_bytes:20};
+  const cache = join(root, 'canvas-media', 'studio', assetId);
+  const calls = [];
+  const payload = 'abc';
+  const behavior = {
+    get:async args => ({id:assetId, kind:'audio', download:{
+      url:signed, mime:'audio/mpeg', bytes:payload.length, receipt:'a'.repeat(43), downloadId:args.downloadId,
+    }}),
+    transfer:async () => new Response(payload),
+    confirm:async () => ({}),
+  };
+  const deps = {
+    root, server:'studio',
+    local:async (name, args) => {
+      assert.equal(name, 'projects.get');
+      assert.deepEqual(args, {project_id:'project'});
+      return {project:{id:'project'}};
+    },
+    withStudio:async (work, scopes) => {
+      assert.deepEqual(scopes, ['get_asset','confirm_download']);
+      return work(async (name,args) => {
+        calls.push([name,args]);
+        if (name === 'get_asset') {
+          assert.equal(args.assetId, assetId);
+          assert.equal(args.transferableDownload, true);
+          return behavior.get(args);
+        }
+        assert.equal(name, 'confirm_download');
+        assert.equal(args.assetId, assetId);
+        assert.equal(args.bytesSaved, payload.length);
+        return behavior.confirm();
+      });
+    },
+    fetchBytes:async url => {
+      assert.equal(url, signed);
+      calls.push(['GET']);
+      return behavior.transfer();
+    },
+  };
+  return {params, cache, calls, behavior, deps, payload};
+}
+
+test('Library download authenticates only the selected original and verifies a repeated cache read', async t => {
+  const f = await downloadFixture(t);
+  const result = await libraryDownload(f.params, f.deps);
+  assert.deepEqual(result, {
+    project_id:f.params.project_id, asset_id:f.params.asset_id,
+    path:join(f.cache,'output.mp3'), kind:'audio', ...facts(Buffer.from(f.payload)),
+  });
+  assert.equal(await readFile(result.path, 'utf8'), f.payload);
+  assert.deepEqual(await libraryDownload({...f.params, asset_id:'asset:'+f.params.asset_id}, f.deps), result);
+  await assert.rejects(libraryDownload({...f.params, max_bytes:2}, f.deps), /requested byte limit/);
+  assert.deepEqual(f.calls.map(([name]) => name), ['get_asset','GET','confirm_download']);
+  for (const name of await readdir(f.cache)) {
+    assert.doesNotMatch(await readFile(join(f.cache,name),'utf8'), /supabase|secret-token/);
+  }
+});
+
+test('Library download checks explicit limits, provider identity and MIME before transfer', async t => {
+  const f = await downloadFixture(t);
+  await assert.rejects(libraryDownload({...f.params, max_bytes:undefined}, f.deps), /byte limit/);
+  await assert.rejects(libraryDownload({...f.params, max_bytes:MAX_UPLOAD_BYTES+1}, f.deps), /byte limit/);
+  const get = f.behavior.get;
+  await assert.rejects(libraryDownload({...f.params,max_bytes:2}, f.deps), /exceeds the requested byte limit/);
+  f.behavior.get = async args => ({...await get(args), id:randomUUID()});
+  await assert.rejects(libraryDownload(f.params, f.deps), /different asset identity/);
+  f.behavior.get = async args => ({...await get(args), kind:'text'});
+  await assert.rejects(libraryDownload(f.params, f.deps), /unsupported media kind/);
+  f.behavior.get = async args => ({...await get(args), kind:'video'});
+  await assert.rejects(libraryDownload(f.params, f.deps), /unsupported media metadata/);
+  assert.deepEqual(f.calls.map(([name]) => name), ['get_asset','get_asset','get_asset','get_asset']);
+});
+
+test('a truncated transfer keeps the download ID and never confirms incomplete bytes', async t => {
+  const f = await downloadFixture(t);
+  const transfer = f.behavior.transfer;
+  f.behavior.transfer = async () => new Response('ab');
+  await assert.rejects(libraryDownload(f.params, f.deps), /size differs/);
+  f.behavior.transfer = transfer;
+  await libraryDownload(f.params, f.deps);
+  assert.deepEqual(f.calls.map(([name]) => name), ['get_asset','GET','get_asset','GET','confirm_download']);
+  assert.equal(f.calls[0][1].downloadId, f.calls[2][1].downloadId);
+});
+
+test('Library download refuses same-size corruption and truncation in a completed cache', async t => {
+  const f = await downloadFixture(t);
+  const {path} = await libraryDownload(f.params,f.deps);
+  await writeFile(path, 'def');
+  await assert.rejects(libraryDownload(f.params,f.deps), /SHA-256 differs/);
+  await writeFile(path, 'ab');
+  await assert.rejects(libraryDownload(f.params,f.deps), /size differs/);
+  assert.deepEqual(f.calls.map(([name]) => name), ['get_asset','GET','confirm_download']);
+});
+
+test('Library download verifies pending bytes before reconciling confirmation', async t => {
+  const f = await downloadFixture(t);
+  const confirm = f.behavior.confirm;
+  f.behavior.confirm = async () => { throw Error('Interrupted confirmation at '+signed); };
+  await assert.rejects(libraryDownload(f.params,f.deps), {message:'Studio could not provide or confirm this asset download.'});
+  const pending = join(f.cache,'pending.json');
+  const original = join(f.cache,'output.mp3');
+  const held = JSON.parse(await readFile(pending,'utf8'));
+  assert.equal(held.sha256,facts(Buffer.from(f.payload)).sha256);
+  assert.doesNotMatch(JSON.stringify(held), /secret-token|supabase/);
+  await writeFile(original, 'def');
+  await assert.rejects(libraryDownload(f.params,f.deps), /SHA-256 differs/);
+  await writeFile(original, f.payload);
+  f.behavior.confirm = confirm;
+  const result = await libraryDownload(f.params,f.deps);
+  assert.equal(result.sha256, held.sha256);
+  assert.deepEqual(f.calls.map(([name]) => name), ['get_asset','GET','confirm_download','confirm_download']);
+});
+
+test('Library download verifies and upgrades the existing desktop cache without transfer', async t => {
+  const f = await downloadFixture(t);
+  await mkdir(f.cache,{recursive:true});
+  await writeFile(join(f.cache,'output.mp3'),f.payload);
+  const original = join(f.cache,'original.json');
+  await writeFile(original, JSON.stringify({assetId:f.params.asset_id, file:'output.mp3', bytes:3, kind:'audio'}));
+  const result = await libraryDownload(f.params,f.deps);
+  assert.equal(result.sha256, facts(Buffer.from(f.payload)).sha256);
+  assert.equal(JSON.parse(await readFile(original,'utf8')).sha256,result.sha256);
+  assert.equal(f.calls.length, 0);
+});
+
+test('Library download refuses a symlink out of the standard cache', async t => {
+  const f = await downloadFixture(t);
+  const outside = join(f.deps.root,'elsewhere');
+  await mkdir(outside);
+  await symlink(outside,join(f.deps.root,'canvas-media'),'dir');
+  await assert.rejects(libraryDownload(f.params,f.deps), /cache must resolve inside/);
+  assert.deepEqual(await readdir(outside), []);
+  assert.equal(f.calls.length, 0);
 });

@@ -1,8 +1,8 @@
-import {createWriteStream} from 'node:fs';
-import {readFile,writeFile,mkdir,rename,stat,rm} from 'node:fs/promises';
+import {constants,createWriteStream} from 'node:fs';
+import {readFile,writeFile,mkdir,rename,stat,rm,open} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {pipeline} from 'node:stream/promises';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
 
@@ -26,9 +26,38 @@ async function readOptional(file) {
   catch(error){if(error.code!=='ENOENT') throw error;}
 }
 
-export async function savedOriginal(dir, assetId) {
+async function verifyCached(dir, saved, maxBytes) {
+  const ext = saved.file.slice('output.'.length);
+  if (![...extensions].some(([mime, suffix]) => suffix === ext && mime.startsWith(saved.kind+'/')) ||
+      !Number.isSafeInteger(saved.bytes) || saved.bytes < 1)
+    throw Error('Cached file has invalid media metadata.');
+  if (saved.bytes > maxBytes) throw Error('Cached file exceeds the requested byte limit.');
+  const file = await open(join(dir,saved.file),constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+  try {
+    const before = await file.stat({bigint:true});
+    if (!before.isFile() || before.size !== BigInt(saved.bytes)) throw Error('Cached file size differs from the Studio record.');
+    const digest = createHash('sha256');
+    for await (const chunk of file.createReadStream({autoClose:false,end:saved.bytes-1})) digest.update(chunk);
+    const sha256 = digest.digest('hex'), after = await file.stat({bigint:true});
+    if (after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs ||
+        (saved.sha256 != null && saved.sha256 !== sha256))
+      throw Error('Cached file SHA-256 differs from the Studio record.');
+    return {...saved,sha256};
+  } finally {await file.close();}
+}
+
+export async function savedOriginal(dir, assetId, {maxBytes} = {}) {
   const saved = await readOptional(join(dir,'original.json'));
-  if (saved?.assetId !== assetId || !/^output\.[a-z0-9]+$/.test(saved.file)) return null;
+  if (!saved) return null;
+  if (saved.assetId !== assetId || !/^output\.[a-z0-9]+$/.test(saved.file)) {
+    if (maxBytes != null) throw Error('Cached file has an invalid asset identity or filename.');
+    return null;
+  }
+  if (maxBytes != null) {
+    const checked = await verifyCached(dir,saved,maxBytes);
+    if (!saved.sha256) await atomicWrite(join(dir,'original.json'),JSON.stringify(checked));
+    return checked;
+  }
   const info = await stat(join(dir,saved.file)).catch(error => {
     if (error.code !== 'ENOENT') throw error;
     return null;
@@ -77,8 +106,8 @@ export async function savePreview(call,assetId,dir) {
 
 // When Studio includes a confirmation receipt, keep it until acknowledgement
 // so a retry can confirm the saved bytes without downloading them again.
-export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
-  const saved = await savedOriginal(dir, assetId);
+export async function saveOriginal(call,assetId,dir,fetchBytes=fetch,{maxBytes}={}) {
+  const saved = await savedOriginal(dir, assetId, {maxBytes});
   if (saved) return saved;
   const idPath=join(dir,'download-id');
   try {await writeFile(idPath,randomUUID(),{mode:0o600,flag:'wx'});}
@@ -87,6 +116,7 @@ export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
   if(!uuid.test(downloadId))throw Error('The saved download ID is invalid.');
   const pendingPath=join(dir,'pending.json');
   let pending=await readOptional(pendingPath);
+  const resume=!!pending;
   if(!pending) {
     const record=await call('get_asset',{assetId,transferableDownload:true,downloadId});
     const d=record.download;
@@ -96,28 +126,35 @@ export async function saveOriginal(call,assetId,dir,fetchBytes=fetch) {
     if((d.downloadId != null && d.downloadId!==downloadId) || (receipt != null && (typeof receipt!=='string' || !/^[\w-]{43}$/.test(receipt))))throw Error('Studio returned an invalid download receipt.');
     const mime=(d.mime ?? '').split(';')[0].toLowerCase(), ext=extensions.get(mime);
     if(!ext || mime.split('/')[0]!==record.kind || !Number.isSafeInteger(d.bytes) || d.bytes<1)throw Error('Studio returned unsupported media metadata.');
+    if(maxBytes!=null && d.bytes>maxBytes)throw Error('Studio download exceeds the requested byte limit.');
     if(new URL(d.url).protocol!=='https:')throw Error('Studio returned an invalid download link.');
     const file='output.'+ext, temp=join(dir,randomUUID()+'.part');
+    const digest=maxBytes!=null?createHash('sha256'):null;
     try {
       const response=await fetchBytes(d.url,{signal:AbortSignal.timeout(180000)});
       if(!response.ok || !response.body)throw Error('Could not fetch the Studio file.');
       await pipeline(response.body,async function*(chunks) {
         let bytes=0;
-        for await(const chunk of chunks){bytes+=chunk.length;if(bytes>d.bytes)throw Error('Downloaded file exceeds its declared size.');yield chunk;}
+        for await(const chunk of chunks){bytes+=chunk.length;if(bytes>d.bytes)throw Error('Downloaded file exceeds its declared size.');digest?.update(chunk);yield chunk;}
       },createWriteStream(temp,{flags:'wx',mode:0o600}));
       if((await stat(temp)).size!==d.bytes)throw Error('Downloaded file size differs from the Studio record.');
-      pending={assetId,downloadId,receipt,file,bytes:d.bytes,kind:record.kind};
+      pending={assetId,downloadId,receipt,file,bytes:d.bytes,kind:record.kind,...(digest?{sha256:digest.digest('hex')}:{})};
       await rename(temp,join(dir,file));
       await atomicWrite(pendingPath,JSON.stringify(pending));
     } finally {await rm(temp,{force:true});}
   }
   if(pending.assetId!==assetId || pending.downloadId!==downloadId || !/^output\.[a-z0-9]+$/.test(pending.file))throw Error('The saved media receipt is invalid.');
+  if(resume && maxBytes!=null) {
+    const prior=pending;
+    pending=await verifyCached(dir,pending,maxBytes);
+    if(!prior.sha256)await atomicWrite(pendingPath,JSON.stringify(pending));
+  }
   const bytesSaved=(await stat(join(dir,pending.file))).size;
   if(bytesSaved!==pending.bytes)throw Error('Cached file size differs from the Studio record.');
   if(pending.receipt != null) {
     await call('confirm_download',{assetId,downloadId,bytesSaved,receipt:pending.receipt});
   }
-  const recordFile={assetId,file:pending.file,kind:pending.kind,bytes:bytesSaved};
+  const recordFile={assetId,file:pending.file,kind:pending.kind,bytes:bytesSaved,...(pending.sha256?{sha256:pending.sha256}:{})};
   await atomicWrite(join(dir,'original.json'),JSON.stringify(recordFile));
   await rm(pendingPath,{force:true});
   return recordFile;
