@@ -8,4 +8,8 @@ Storycraft keeps one native owner per workspace. The application and the local M
 - The external agent authenticates to BFL Studio MCP. A new host needs its own authorized connection for generation.
 - Timeline assembly uses the vendored helper and its retained license. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
+Workspace startup and portable project import preserve blank anchor prompts on
+shots using concept references. The legacy description fallback applies when
+the shot has its anchor enabled and no authored anchor prompt.
+
 The initial source freeze and portability changes are recorded in [SOURCE_FREEZE.json](SOURCE_FREEZE.json). Current provider setup is documented in [Studio MCP](STUDIO-MCP.md).
