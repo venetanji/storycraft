@@ -43,6 +43,20 @@ same intent. Private receipts live under `studio-library-uploads/` in the data
 root and store only operation state, reviewed inputs and opaque IDs. The signed
 storage instruction stays in memory during the single PUT.
 
+Use `library.upload_batch` (`storycraft_library_upload_batch`) for up to eight
+reviewed files in one project. Provide `project_id` and an `items` array with each
+file's distinct `operation_id`, `path`, `mime`, `bytes` and `sha256`. The
+default permits two active uploads and `concurrency` may be set from one to four.
+The batch verifies local inputs and original operation ownership before opening
+one Studio connection. Each new upload validates and freezes its own bytes
+again at dispatch.
+
+Results stay in input order and report `completed`, `held`, `error` or
+`not_started` independently. Held entries include their exact upload stage.
+After a transport failure the batch stops starting pending items and retains
+receipts for calls already in flight. Resume with the same item UUIDs and
+exact inputs. Earlier completed uploads are already committed in Studio.
+
 Use `library.inspect` (`storycraft_library_inspect`) to review 1-8 exact
 project-relevant Studio assets as unbound Library candidates. Pass the
 existing `project_id` and `items: [{asset_id, request_id?}]`. When supplied, the

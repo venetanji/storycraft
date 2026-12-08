@@ -14,6 +14,7 @@ export const uploadMimes = Object.keys(mediaKinds);
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 const uploadPrefix = '/storage/v1/object/upload/sign/';
 const replayMismatch = 'This upload operation ID belongs to different reviewed inputs.';
+const uploadTools = ['create_upload', 'complete_upload', 'get_asset'];
 
 function check(condition, message) {
   if (!condition) throw Error(message);
@@ -282,7 +283,7 @@ export async function libraryDownload({project_id, asset_id, max_bytes},
   return {project_id, asset_id:assetId, path, kind:saved.kind, bytes:saved.bytes, sha256:saved.sha256};
 }
 
-export async function libraryUpload(params, {local, withStudio, root, projectMedia, fetchBytes = fetch}) {
+function uploadInput(params) {
   const {project_id, path, mime, bytes, sha256} = params;
   const operation_id = identifier(params.operation_id);
   check(typeof project_id === 'string' && project_id.length > 0 && operation_id &&
@@ -290,8 +291,28 @@ export async function libraryUpload(params, {local, withStudio, root, projectMed
     Number.isInteger(bytes) && bytes > 0 && bytes <= MAX_UPLOAD_BYTES &&
     typeof sha256 === 'string' && /^[a-f\d]{64}$/.test(sha256),
   'Provide a project ID, UUID operation ID, absolute media path, supported MIME, size through 512 MiB and lowercase SHA-256.');
-  const input = {project_id, operation_id, path, mime, bytes, sha256};
-  const receipt = {project_id, operation_id, mime, bytes, sha256};
+  return {project_id, operation_id, path, mime, bytes, sha256};
+}
+
+function uploadReceipt({project_id, operation_id, mime, bytes, sha256}) {
+  return {project_id, operation_id, mime, bytes, sha256};
+}
+
+function checkUploadReplay(previous, input) {
+  check(JSON.stringify(previous) === JSON.stringify(input), replayMismatch);
+}
+
+async function heldUpload(dir, receipt) {
+  const intent = await saved(dir, 'created');
+  if (!intent) return {...receipt, status:'creation_unknown'};
+  const transfer = await saved(dir, 'transferring');
+  return {...receipt, status:transfer ? 'upload_unknown' : 'upload_held', intent_id:intent.intent_id};
+}
+
+export async function libraryUpload(params, {local, withStudio, root, projectMedia, fetchBytes = fetch}) {
+  const input = uploadInput(params);
+  const {project_id, operation_id, mime, bytes, sha256} = input;
+  const receipt = uploadReceipt(input);
   const {project} = await local('projects.get', {project_id});
   check(project?.id === project_id, 'Select the existing Storycraft project for this upload.');
   const base = join(root, 'studio-library-uploads');
@@ -305,8 +326,7 @@ export async function libraryUpload(params, {local, withStudio, root, projectMed
     await syncDirectory(base);
     creating = await saved(dir, 'creating');
   }
-  const checkReplay = prior => check(JSON.stringify(prior) === JSON.stringify(input), replayMismatch);
-  if (creating) checkReplay(creating);
+  if (creating) checkUploadReplay(creating, input);
   const completed = await saved(dir, 'completed');
   if (completed) return {...receipt, ...completed, status:'completed'};
   const uploaded = await saved(dir, 'uploaded');
@@ -329,20 +349,14 @@ export async function libraryUpload(params, {local, withStudio, root, projectMed
     try { return await withStudio(call => reconcile(call, uploaded.intent_id), ['complete_upload', 'get_asset']); }
     catch { return {...receipt, status:'completion_pending', intent_id:uploaded.intent_id}; }
   }
-  const held = async () => {
-    const intent = await saved(dir, 'created');
-    if (!intent) return {...receipt, status:'creation_unknown'};
-    const transfer = await saved(dir, 'transferring');
-    return {...receipt, status:transfer ? 'upload_unknown' : 'upload_held', intent_id:intent.intent_id};
-  };
+  const held = () => heldUpload(dir, receipt);
   if (creating) return held();
 
-  const tools = ['create_upload', 'complete_upload', 'get_asset'];
   let entered = false;
   return withStudio(async call => {
     entered = true;
     if (!await record(dir, 'creating', input)) {
-      checkReplay(await saved(dir, 'creating'));
+      checkUploadReplay(await saved(dir, 'creating'), input);
       return held();
     }
     let intent_id;
@@ -365,9 +379,114 @@ export async function libraryUpload(params, {local, withStudio, root, projectMed
     } catch { return held(); }
     try { return await reconcile(call, intent_id); }
     catch { return {...receipt, status:'completion_pending', intent_id}; }
-  }, tools).catch(error => {
+  }, uploadTools).catch(error => {
     if (entered && error.message === replayMismatch) throw error;
     // Transport failures can contain the provider's transient signed instruction.
     throw Error('Storycraft could not establish or reconcile this Studio upload. Reuse the operation ID.');
   });
+}
+
+function batchUploadResult(result) {
+  if (result.status === 'completed') return result;
+  return {...result, status:'held', upload_stage:result.status};
+}
+
+export async function libraryUploadBatch({project_id, items, concurrency = 2},
+    {local, withStudio, root, projectMedia, fetchBytes = fetch}) {
+  check(Array.isArray(items) && items.length > 0 && items.length <= 8 &&
+    Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 4,
+  'Choose 1-8 Library uploads and a concurrency limit from 1 through 4.');
+  const allowed = ['operation_id','path','mime','bytes','sha256'];
+  const inputs = items.map(item => {
+    check(item && typeof item === 'object' && !Array.isArray(item) &&
+      Object.keys(item).every(key => allowed.includes(key)), 'Each upload item must use the batch project and reviewed media fields.');
+    return uploadInput({...item, project_id});
+  });
+  check(new Set(inputs.map(item => item.operation_id)).size === inputs.length,
+    'Choose distinct upload operation IDs.');
+  const {project} = await local('projects.get', {project_id});
+  check(project?.id === project_id, 'Select the existing Storycraft project for this upload batch.');
+
+  const results = inputs.map(input => ({...uploadReceipt(input), status:'not_started'}));
+  const queue = [];
+  const roots = [join(root, 'assets'), ...(projectMedia ? [projectMedia] : [])];
+  for (const [index, input] of inputs.entries()) {
+    const dir = join(root,'studio-library-uploads',input.operation_id);
+    const prior = await saved(dir,'creating');
+    if (prior) {
+      checkUploadReplay(prior, input);
+      const completed = await saved(dir,'completed');
+      if (completed) {
+        results[index] = {...results[index], ...completed, status:'completed'};
+        continue;
+      }
+      const uploaded = await saved(dir,'uploaded');
+      if (!uploaded) {
+        results[index] = batchUploadResult(await heldUpload(dir, uploadReceipt(input)));
+        continue;
+      }
+      results[index] = {...results[index], status:'held', upload_stage:'completion_pending', intent_id:uploaded.intent_id};
+    } else {
+      try { await verifiedBytes(input, roots); }
+      catch (error) {
+        results[index] = {...results[index], status:'error', error:error.message};
+        continue;
+      }
+    }
+    queue.push(index);
+  }
+  if (results.some(item => item.status === 'error') || !queue.length) return {project_id, results};
+
+  let stopped = false;
+  let next = 0;
+  try {
+    await withStudio(async call => {
+      const worker = async () => {
+        while (!stopped && next < queue.length) {
+          const index = queue[next++];
+          let transportFailure, studioFailure;
+          const watch = async (phase, work) => {
+            try {return await work();}
+            catch (error) {
+              const source = error?.studioSource;
+              const status = error?.studioHttpStatus;
+              if (['tool_result','rpc_error','invalid_reply','transport_disconnected','transport_timeout'].includes(source)) {
+                studioFailure = {phase, source, ...(Number.isInteger(status) && status >= 400 && status <= 599
+                  ? {http_status:status} : {})};
+              }
+              if (phase === 'transfer' || ['transport_disconnected','transport_timeout'].includes(source) ||
+                  (source === 'rpc_error' && [502,503,504].includes(status))) {
+                stopped = true;
+                transportFailure = phase;
+              }
+              throw error;
+            }
+          };
+          let deferred = false;
+          try {
+            const result = await libraryUpload(inputs[index], {
+              local:async () => ({project}), root, projectMedia,
+              withStudio:async work => {
+                if (stopped) {
+                  deferred = true;
+                  throw Error('This upload did not start.');
+                }
+                return work((name,args) => watch(name, () => call(name,args)));
+              },
+              fetchBytes:(url, init) => watch('transfer', () => fetchBytes(url,init)),
+            });
+            if (!deferred) results[index] = batchUploadResult(result);
+          } catch (error) {
+            if (!deferred) results[index] = {...results[index], status:'error', error:error.message};
+          }
+          if (transportFailure) results[index].transport_failure_at = transportFailure;
+          if (studioFailure) results[index].studio_failure = studioFailure;
+        }
+      };
+      await Promise.all(Array.from({length:Math.min(concurrency,queue.length)}, worker));
+    }, uploadTools);
+  } catch {
+    stopped = true;
+  }
+  return {project_id, results, ...(stopped ? {dispatch_stopped:'studio_transport_unavailable'} : {})};
 }

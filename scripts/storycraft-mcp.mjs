@@ -3,7 +3,7 @@ import net from 'node:net';
 import {operate as studioNode} from './studio-node.mjs';
 import {batchCommand} from './studio-batch.mjs';
 import {workflowCommand} from './studio-workflow.mjs';
-import {libraryDownload, libraryInspect, libraryUpload, MAX_UPLOAD_BYTES, uploadMimes} from './studio-library.mjs';
+import {libraryDownload, libraryInspect, libraryUpload, libraryUploadBatch, MAX_UPLOAD_BYTES, uploadMimes} from './studio-library.mjs';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
 import { canvasPlan } from './canvas-plan.mjs';
 import { planStoryGraph } from './story-graph-canvas.mjs';
@@ -129,6 +129,10 @@ const project = { project_id: text };
 const mutation = { ...project, operation_id: operation };
 const generation = { type: 'object', properties: { model: text, aspect_ratio: text, resolution: text, seconds: { type: 'integer', minimum: 1 } }, required: ['model', 'aspect_ratio', 'resolution', 'seconds'], additionalProperties: false };
 const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
+const reviewedUpload = {
+  operation_id:{type:'string',format:'uuid'}, path:text, mime:{enum:uploadMimes},
+  bytes:{type:'integer',minimum:1,maximum:MAX_UPLOAD_BYTES}, sha256:{type:'string',pattern:'^[0-9a-f]{64}$'},
+};
 const generatorTask={enum:['Image','CharacterSheet']};
 const characterSheet=schema({preset:{enum:['front-back','ref4','turnaround5','face-sheet','expressions','hero','video-pack','two-row']},mode:{enum:['fast','quality']},faceBox:{type:'array',minItems:4,maxItems:4,items:{type:'number',minimum:0,maximum:1}},instruction:{type:'string',maxLength:500},headless:flag});
 const definitions = [
@@ -188,7 +192,8 @@ const definitions = [
   ['shots.capture_boundary', 'Capture the last retained frame of the previous same-scene shot in the background and bind it as the exact start frame. Reuse operation_id to reconcile replay.', { ...mutation, shot_id: text }, ['operation_id', 'project_id', 'shot_id']],
   ['shots.boundary_status', 'Read a saved outgoing-frame capture status and provenance.', { operation_id: operation }, ['operation_id']],
   ['assets.import', 'Copy a canonical local project-media file into workspace assets, at most 32 MiB. No remote download.', { ...mutation, path: text, name: text, session: text }, ['operation_id', 'project_id', 'path']],
-  ['library.upload', 'Upload exact reviewed local media to the connected Studio Library. Reuse the UUID and identical inputs to retrieve its receipt or finish an acknowledged upload. Uncertain creation or byte transfer is held. No generation or selection changes.', { ...project, operation_id:{type:'string',format:'uuid'}, path:text, mime:{enum:uploadMimes}, bytes:{type:'integer',minimum:1,maximum:MAX_UPLOAD_BYTES}, sha256:{type:'string',pattern:'^[0-9a-f]{64}$'} }, ['project_id','operation_id','path','mime','bytes','sha256']],
+  ['library.upload', 'Upload exact reviewed local media to the connected Studio Library. Reuse the UUID and identical inputs to retrieve its receipt or finish an acknowledged upload. Uncertain creation or byte transfer is held. No generation or selection changes.', {...project,...reviewedUpload}, ['project_id',...Object.keys(reviewedUpload)]],
+  ['library.upload_batch', 'Upload 1-8 independently reviewed files to the Studio Library through one connection. Each item owns a distinct resumable operation UUID. Returns results per item and stops starting uploads when the transport fails. No generation or selection changes.', {...project,items:{type:'array',minItems:1,maxItems:8,items:schema(reviewedUpload,Object.keys(reviewedUpload))},concurrency:{type:'integer',minimum:1,maximum:4,default:2}}, ['project_id','items']],
   ['library.inspect', 'Preview up to eight exact Studio asset IDs as unbound Library candidates. An optional request ID verifies the asset is one of its outputs. Read-only and inline previews only.', {...project,items:{type:'array',minItems:1,maxItems:8,items:schema({asset_id:text,request_id:{type:'string',format:'uuid'}},['asset_id'])}}, ['project_id','items']],
   ['library.download', 'Download one selected exact Studio Library asset to the standard workspace cache under an explicit byte limit. Return its canonical local path, media kind and SHA-256.', {...project,asset_id:text,max_bytes:{type:'integer',minimum:1,maximum:MAX_UPLOAD_BYTES}}, ['project_id','asset_id','max_bytes']],
   ['variants.select', 'Select one real image variant globally or as an explicit per-shot override.', { ...mutation, node_id: text, concept_id: text, asset_id: text, shot_id: text }, ['operation_id', 'project_id', 'asset_id']],
@@ -221,7 +226,8 @@ export const tools = [
 ];
 const byName = new Map(definitions.map(([method]) => [`storycraft_${method.replaceAll('.', '_')}`, method]));
 const libraryCommands = new Map([
-  ['library.upload',libraryUpload],['library.inspect',libraryInspect],['library.download',libraryDownload],
+  ['library.upload',libraryUpload],['library.upload_batch',libraryUploadBatch],
+  ['library.inspect',libraryInspect],['library.download',libraryDownload],
 ]);
 
 // The desktop Agent uses the same tool catalog and dispatch as stdio clients.

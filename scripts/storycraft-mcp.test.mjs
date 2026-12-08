@@ -167,11 +167,23 @@ lines.on('line',line=>{
 });
 `,{mode:0o700});
   const sdk=mcpSdkDirectory(),{Client}=await import(pathToFileURL(join(sdk,'client/index.js')).href),{StdioClientTransport}=await import(pathToFileURL(join(sdk,'client/stdio.js')).href);
+  const workspace=join(dir,'workspace');
+  const item={operation_id:'11111111-1111-4111-8111-111111111111',path:join(workspace,'assets','reviewed.mp3'),
+    mime:'audio/mpeg',bytes:3,sha256:'a'.repeat(64)};
+  const upload=join(workspace,'studio-library-uploads',item.operation_id);
+  await mkdir(upload,{recursive:true});
+  await writeFile(join(upload,'creating.json'),JSON.stringify({project_id:'project',...item}));
+  await writeFile(join(upload,'completed.json'),JSON.stringify({asset_id:'22222222-2222-4222-8222-222222222222',kind:'audio'}));
   await fixture(async(socket,requests)=>{
     const client=new Client({name:'packaged-bulk-qa',version:'1'});
     try {
-      await client.connect(new StdioClientTransport({command:process.execPath,args:[join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'}));
+      await client.connect(new StdioClientTransport({command:process.execPath,args:[join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_DATA_DIR:workspace,STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'}));
       const tools=await client.listTools();assert.ok(tools.tools.some(t=>t.name==='storycraft_canvas_inspect'));
+      assert.ok(tools.tools.some(t=>t.name==='storycraft_library_upload_batch'));
+      const reused=await client.callTool({name:'storycraft_library_upload_batch',arguments:{project_id:'project',items:[item]}});
+      assert.equal(reused.isError,undefined,JSON.stringify(reused));
+      assert.equal(reused.structuredContent.results[0].status,'completed');
+      assert.equal(reused.structuredContent.results[0].asset_id,'22222222-2222-4222-8222-222222222222');
       const guide=await client.callTool({name:'storycraft_agent_reference',arguments:{topic:'workflows'}});
       assert.equal(guide.isError,undefined,JSON.stringify(guide));
       assert.match(guide.structuredContent.guide,/canvas\.inspect/);
