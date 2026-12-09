@@ -73,6 +73,77 @@ test('cross-canvas inspection shares one Studio client and one native project sn
   assert.deepEqual(r.snapshots.map(s=>s.canvas_id),['b','other']);assert.ok(r.snapshots.every(s=>s.references.length===2));
   const before=f.opens;await assert.rejects(f.invoke('canvas.inspect_batch',{targets:[{canvas_id:'foreign',node_id:'v0'}]}),/not on a loaded/);assert.equal(f.opens,before);
 });
+test('cross-canvas groups overlap with one global four-RPC bound and ordered typed snapshots',{timeout:4000},async()=>{
+  const f=fixture(),boards=['c0','c1','c2','c3'];
+  f.project.board_library.boards=boards.map(id=>({...structuredClone(f.board),id}));
+  const before=structuredClone(f.project),original=f.deps.withStudio;
+  let active=0,peak=0,release;
+  const overlap=new Promise(resolve=>{release=resolve;}),outlines=new Set();
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args,options)=>{
+    active++;peak=Math.max(peak,active);
+    try {
+      if(name==='read_canvas'&&!args.nodeId){outlines.add(args.projectId);if(outlines.size>=2)release();await overlap;}
+      await new Promise(resolve=>setTimeout(resolve,2));
+      const result=await call(name,args,options);
+      return ['read_canvas','get_canvas_run'].includes(name)?{...result,projectId:args.projectId}:result;
+    } finally {active--;}
+  }),allowed);
+  const targets=[['c2','v1'],['c0','v0'],['c2','v0'],['c3','v1'],['c1','v0']].map(([canvas_id,node_id])=>({canvas_id,node_id}));
+  const result=await f.invoke('canvas.inspect_batch',{targets,latest_run:true});
+  assert.equal(f.opens,1);assert.equal(peak,4);assert.equal(active,0);
+  assert.equal(f.localCalls.filter(c=>c.name==='projects.get').length,1);
+  assert.deepEqual(result.snapshots.map(s=>s.canvas_id),['c2','c0','c3','c1']);
+  assert.deepEqual(result.snapshots[0].nodes.map(n=>n.id),['v1','v0']);
+  for(const snapshot of result.snapshots) {
+    assert.equal(snapshot.references.find(r=>r.kind==='audio').selections.audio.assetId,'exact-mp3');
+    assert.equal(snapshot.references.find(r=>r.kind==='image').selections.image.assetId,'exact-sheet');
+    assert.equal(snapshot.latest_run_candidate.projectId,snapshot.canvas_id);
+    assert.match(snapshot.recovery_note,/No receipt was rebound/);
+    for(const nodeId of ['sheet','audio'])assert.equal(f.calls.filter(c=>c.name==='read_canvas'&&c.args.projectId===snapshot.canvas_id&&c.args.nodeId===nodeId).length,1);
+  }
+  assert.deepEqual(f.project,before);
+  assert.ok(f.calls.every(c=>['read_canvas','get_canvas_run'].includes(c.name)));
+});
+for(const fault of ['transport','revision'])test(`cross-canvas ${fault} failure drains active reads and stops queued groups/references`,async()=>{
+  const f=fixture(),boards=Array.from({length:8},(_,i)=>'c'+i);
+  f.project.board_library.boards=boards.map(id=>({...structuredClone(f.board),id}));
+  const before=structuredClone(f.project),original=f.deps.withStudio,started=[];
+  let active=0,peak=0;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args,options)=>{
+    started.push({name,args});active++;peak=Math.max(peak,active);
+    try {
+      const broken=args.projectId==='c0'&&args.nodeId==='v0';
+      await new Promise(resolve=>setTimeout(resolve,broken?1:8));
+      if(broken&&fault==='transport')throw Error('focused read outage');
+      const result=await call(name,args,options);
+      return {...result,projectId:args.projectId,...(broken&&fault==='revision'?{revision:2}:{})};
+    } finally {active--;}
+  }),allowed);
+  await assert.rejects(f.invoke('canvas.inspect_batch',{targets:boards.map(canvas_id=>({canvas_id,node_id:'v0'})),latest_run:true}),fault==='transport'?/focused read outage/:/revision changed/);
+  assert.ok(peak<=4);assert.equal(active,0);assert.equal(f.opens,1);
+  assert.ok(started.length<=8);
+  assert.ok(started.every(c=>c.name==='read_canvas'&&(!c.args.nodeId||c.args.nodeId==='v0')));
+  assert.ok(started.every(c=>['c0','c1','c2','c3'].includes(c.args.projectId)));
+  assert.deepEqual(f.localCalls.map(c=>c.name),['projects.get']);assert.deepEqual(f.project,before);
+});
+test('a saturated cross-canvas node queue stops before releasing an invalid snapshot permit',async()=>{
+  const f=fixture(),boards=['c0','c1','c2','c3'];
+  f.project.board_library.boards=boards.map(id=>({...structuredClone(f.board),id}));
+  const original=f.deps.withStudio,late=[];
+  let invalid=false,active=0,peak=0;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args,options)=>{
+    if(invalid)late.push({name,args});active++;peak=Math.max(peak,active);
+    try {
+      const broken=args.projectId==='c0'&&args.nodeId==='v0';
+      await new Promise(resolve=>setTimeout(resolve,args.nodeId&&!broken?20:1));
+      const result=await call(name,args,options);
+      if(broken)invalid=true;
+      return {...result,projectId:args.projectId,...(broken?{revision:2}:{})};
+    } finally {active--;}
+  }),allowed);
+  await assert.rejects(f.invoke('canvas.inspect_batch',{targets:boards.flatMap(canvas_id=>['v0','v1'].map(node_id=>({canvas_id,node_id}))),latest_run:true}),/revision changed/);
+  assert.deepEqual(late,[]);assert.ok(peak<=4);assert.equal(active,0);
+});
 test('Studio metadata batches permit only focused reads and never forward download or purchase fields',async()=>{
   const calls=[];let opens=0;
   const deps={local:async()=>({project:{id:'p'}}),withStudio:async(work,allowed)=>{opens++;return work(async(name,args)=>{assert.ok(allowed.includes(name));calls.push({name,args});return {ok:true};});}};
