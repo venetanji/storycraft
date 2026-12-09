@@ -110,6 +110,11 @@ function unsubmitted(result,entry) {
   return step.state==='pending'&&!step.requestId&&!(step.outputIds??[]).length&&
     ['active','pending'].includes(result.runStatus);
 }
+async function syncContinuationDirectory(path) {
+  if(process.platform==='win32')return;
+  const directory=await open(path,'r');
+  try {await directory.sync();}finally{await directory.close();}
+}
 async function claimContinuation(root,base,entry) {
   check(typeof root==='string'&&root,'The workspace data directory is required for durable continuation intent.');
   const intent={...base,provider_operation_id:entry.run.operation,run_id:entry.run.run_id,
@@ -119,15 +124,13 @@ async function claimContinuation(root,base,entry) {
     entry.run.operation,entry.run.run_id])).digest('hex');
   const directory=join(resolve(root),'studio-canvas-continuations');
   await mkdir(directory,{recursive:true,mode:0o700});
-  const workspace=await open(resolve(root),'r');
-  try {await workspace.sync();}finally{await workspace.close();}
+  await syncContinuationDirectory(resolve(root));
   let file;
   try {file=await open(join(directory,key+'.json'),'wx',0o600);}
   catch(error){if(error.code==='EEXIST')return false;throw error;}
   try {await file.writeFile(JSON.stringify({...intent,attempted_at:new Date().toISOString()})+'\n');await file.sync();}
   finally {await file.close();}
-  const parent=await open(directory,'r');
-  try {await parent.sync();}finally{await parent.close();}
+  await syncContinuationDirectory(directory);
   return true;
 }
 
