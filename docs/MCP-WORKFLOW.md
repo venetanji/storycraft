@@ -114,6 +114,11 @@ Unbound latest-run candidates, larger budgets and different/multiple step
 scopes fail before any continuation. Already submitted or finished steps are
 read and recorded without a continuation call. A lost continuation reply keeps
 the bound run and requires read-only reconciliation; do not create a new run.
+Before continuing, Storycraft exclusively creates and fsyncs an intent under
+the workspace's `studio-canvas-continuations` directory. It never clears that
+intent automatically. Even if later reads still show a pending step, another
+continuation is held rather than replayed after ambiguous acceptance. Preserve
+these intents together with the native run journal when retaining a workspace.
 The sole production queue owner must reserve capacity for these pending steps
 within its existing eight-job limit. Continuation uses the same bounded receipt
 deadline as `run_canvas`; clients should allow enough time for the batch.

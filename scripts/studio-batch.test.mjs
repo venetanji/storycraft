@@ -1,6 +1,12 @@
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {batchCommand} from './studio-batch.mjs';
+
+const continuationRoot=await mkdtemp(join(tmpdir(),'storycraft-continuation-intent-'));
+after(()=>rm(continuationRoot,{recursive:true,force:true}));
 
 function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=2,observe}={}) {
   const nodes=Array.from({length:count},(_,i)=>({id:'n'+i,name:'Shot '+i,kind:'video',inputs:['sheet'],supplied:false,
@@ -80,7 +86,7 @@ function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=
     if(name==='get_canvas_run')return structuredClone(runs.get(args.runId));
     assert.fail(name);
   }
-  const deps={local,withStudio:async work=>{opens++;return work(studio);}};
+  const deps={local,root:continuationRoot,withStudio:async work=>{opens++;return work(studio);}};
   const quote=()=>batchCommand('canvas.quote_batch',{project_id:'p',targets,concurrency},deps);
   const run=approved=>batchCommand('canvas.run_batch',{project_id:'p',operation_id:'batch',confirm:true,approved_batch:approved},deps);
   const status=extra=>batchCommand('canvas.batch_status',{project_id:'p',batch_id:'batch',...extra},deps);
@@ -163,6 +169,24 @@ test('a lost continuation reply preserves the bound run for read-only recovery',
   assert.equal(f.entries[0].run.run_id,'run-n0');
   assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,1);
   await f.resume();assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,1);
+});
+test('lost acceptance with stale pending readbacks is held by durable intent across new callers',async()=>{
+  const f=await continuationFixture(1),original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args)=>{
+    const result=await call(name,args);
+    if(name==='resume_canvas_submissions') {
+      Object.assign(f.runs.get(args.runId).run.steps[0],{state:'pending',requestId:null});
+      throw Error('accepted; delayed request visibility and lost reply');
+    }
+    return result;
+  }),allowed);
+  const first=await f.resume();assert.equal(first.continuations[0].recovery_required,true);
+  const later=await batchCommand('canvas.resume_batch',{project_id:'p',batch_id:'batch',confirm:true,
+    provider_operation_ids:[f.entries[0].run.operation]},{...f.deps});
+  assert.equal(later.continuations[0].continued,false);
+  assert.equal(later.continuations[0].reason,'continuation_already_attempted');
+  assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,1);
+  assert.equal(f.entries[0].run.run_id,'run-n0');
 });
 
 test('a mixed batch with a dangling video alias requests no provider quotes',async()=>{

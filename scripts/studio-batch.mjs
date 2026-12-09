@@ -1,4 +1,6 @@
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdir,open} from 'node:fs/promises';
+import {join,resolve} from 'node:path';
 import {operate,prepareGeneration} from './studio-node.mjs';
 
 const check=(ok,message)=>{if(!ok) throw Error(message);};
@@ -108,8 +110,28 @@ function unsubmitted(result,entry) {
   return step.state==='pending'&&!step.requestId&&!(step.outputIds??[]).length&&
     ['active','pending'].includes(result.runStatus);
 }
+async function claimContinuation(root,base,entry) {
+  check(typeof root==='string'&&root,'The workspace data directory is required for durable continuation intent.');
+  const intent={...base,provider_operation_id:entry.run.operation,run_id:entry.run.run_id,
+    canvas_id:entry.canvas_id,target:entry.run.batch.approved_quote.target,
+    max_credits:entry.run.batch.approved_quote.maxCredits};
+  const key=createHash('sha256').update(JSON.stringify([base.project_id,base.batch_id,
+    entry.run.operation,entry.run.run_id])).digest('hex');
+  const directory=join(resolve(root),'studio-canvas-continuations');
+  await mkdir(directory,{recursive:true,mode:0o700});
+  const workspace=await open(resolve(root),'r');
+  try {await workspace.sync();}finally{await workspace.close();}
+  let file;
+  try {file=await open(join(directory,key+'.json'),'wx',0o600);}
+  catch(error){if(error.code==='EEXIST')return false;throw error;}
+  try {await file.writeFile(JSON.stringify({...intent,attempted_at:new Date().toISOString()})+'\n');await file.sync();}
+  finally {await file.close();}
+  const parent=await open(directory,'r');
+  try {await parent.sync();}finally{await parent.close();}
+  return true;
+}
 
-export async function batchCommand(method,params,{local,withStudio}) {
+export async function batchCommand(method,params,{local,withStudio,root}) {
   if(method==='canvas.resume_batch') {
     check(params.confirm===true,'Explicit confirmation is required to continue approved submissions.');
     const base=context(params);
@@ -152,6 +174,11 @@ export async function batchCommand(method,params,{local,withStudio}) {
             return;
           }
           // Studio retains the approved immutable scope, budget and submission IDs.
+          if(!await claimContinuation(root,base,e)) {
+            results.push({provider_operation_id:e.run.operation,run_id:e.run.run_id,
+              continued:false,recovery_required:true,reason:'continuation_already_attempted'});
+            return;
+          }
           attempted=true;
           await call('resume_canvas_submissions',{projectId:e.canvas_id,runId:e.run.run_id});
           const updated=await operate(call,{projectId:e.canvas_id,nodeId:e.node_id,

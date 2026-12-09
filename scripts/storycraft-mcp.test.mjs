@@ -288,12 +288,13 @@ createInterface({input:process.stdin}).on('line',line=>{
   const sdk=mcpSdkDirectory(),{Client}=await import(pathToFileURL(join(sdk,'client/index.js')).href),
     {StdioClientTransport}=await import(pathToFileURL(join(sdk,'client/stdio.js')).href);
   await fixture(async(socket,requests)=>{
-    const client=new Client({name:'resume-sdk-qa',version:'1'});
+    let client=new Client({name:'resume-sdk-qa',version:'1'});
+    const transport=()=>new StdioClientTransport({command:process.execPath,
+      args:[fileURLToPath(new URL('./storycraft-mcp.mjs',import.meta.url)),'--socket',socket],
+      env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,
+        STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_DATA_DIR:dir,STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'});
     try {
-      await client.connect(new StdioClientTransport({command:process.execPath,
-        args:[fileURLToPath(new URL('./storycraft-mcp.mjs',import.meta.url)),'--socket',socket],
-        env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,
-          STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_DATA_DIR:dir,STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'}));
+      await client.connect(transport());
       const args={project_id:'project',batch_id:'batch',provider_operation_ids:['saved-provider-operation']};
       const invalid=await client.callTool({name:'storycraft_canvas_resume_batch',arguments:args});
       assert.equal(invalid.isError,true);assert.equal(requests.length,0);
@@ -303,6 +304,15 @@ createInterface({input:process.stdin}).on('line',line=>{
         assert.equal(result.structuredContent.entries[0].run_id,'saved-run');
         assert.equal(result.structuredContent.continuations[0].continued,i===0);
       }
+      const stale=JSON.parse(await readFile(data,'utf8'));
+      Object.assign(stale.run.steps[0],{state:'pending',requestId:null});
+      await writeFile(data,JSON.stringify(stale));
+      await client.close();
+      client=new Client({name:'resume-sdk-restart-qa',version:'1'});
+      await client.connect(transport());
+      const replay=await client.callTool({name:'storycraft_canvas_resume_batch',arguments:{...args,confirm:true}});
+      assert.equal(replay.isError,undefined,JSON.stringify(replay));
+      assert.equal(replay.structuredContent.continuations[0].reason,'continuation_already_attempted');
       const calls=(await readFile(log,'utf8')).trim().split('\n').map(JSON.parse);
       assert.equal(calls.filter(c=>c.tool==='resume_canvas_submissions').length,1);
       assert.ok(calls.every(c=>c.args.runId==='saved-run'&&c.args.projectId==='board'));

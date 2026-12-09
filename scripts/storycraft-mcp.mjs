@@ -50,6 +50,7 @@ export function command(method, params = {}, socketPath = defaultSocket()) {
     return batchCommand(method,params,{
       local:(name,args)=>command(name,args,socketPath),
       withStudio:(work,tools)=>withStudioCanvas(server,work,{tools}),
+      root:dataRoot(),
     });
   }
   if (['canvas.quote_node','canvas.run_node','canvas.recover_run'].includes(method)) {
