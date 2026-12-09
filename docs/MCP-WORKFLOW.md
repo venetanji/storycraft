@@ -98,6 +98,11 @@ loaded boards. It reuses one Studio client and native project snapshot for
 the entire group, avoiding a separate transport startup per canvas. Returned
 snapshots retain their own revisions and exact references. Optional latest runs
 remain unbound recovery evidence. Its node reads retain the four-request bound.
+Independent Canvas groups overlap within that same shared four-request bound,
+including outline, node, reference and latest-run reads. Results keep the first
+requested Canvas order. A transport failure or inconsistent snapshot stops
+queued reads while already-started reads finish; no document or provider write
+occurs during inspection.
 
 `canvas.inspect` accepts one loaded `canvas_id` and 1-8 explicit `node_ids`.
 It returns full authored prompts, camera, settings, selected media and the

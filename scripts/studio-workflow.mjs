@@ -12,15 +12,35 @@ export function requireStudioOperationId(id) {
 }
 const selected=c=>Object.values(c.selections??{}).find(s=>s?.assetId)?.assetId??c.selected??null;
 const pair=v=>Array.isArray(v)&&v.length===2&&v.every(Number.isFinite);
-async function parallel(values,work) {
+async function parallel(values,work,onError) {
   let failed=false;
   const results=await concurrent(values,4,async value=>{
     if(failed)throw Error('Stopped after an earlier read failure.');
-    try{return await work(value);}catch(error){failed=true;throw error;}
+    try{return await work(value);}catch(error){failed=true;onError?.(error);throw error;}
   });
   const errors=results.filter(r=>!r.ok);
   check(!errors.length,errors[0]?.error);
   return results.map(r=>r.value);
+}
+function sharedReadPool(call) {
+  let active=0,failure;
+  const waiting=[];
+  const stop=error=>{
+    failure??=error instanceof Error?error:Error(String(error??'Studio read failed.'));
+    for(const job of waiting.splice(0))job.reject(failure);
+  };
+  const pump=()=>{
+    while(!failure&&active<4&&waiting.length) {
+      const job=waiting.shift();active++;
+      Promise.resolve().then(()=>call(...job.args)).then(job.resolve,error=>{
+        stop(error);job.reject(failure);
+      }).finally(()=>{active--;pump();});
+    }
+  };
+  return {stop,call:(...args)=>new Promise((resolve,reject)=>{
+    if(failure)return reject(failure);
+    waiting.push({args,resolve,reject});pump();
+  })};
 }
 function bounded(values,max,label) {
   check(Array.isArray(values)&&values.length>0&&values.length<=max,`Choose 1-${max} ${label}.`);
@@ -113,7 +133,7 @@ function editArgs(p) {
     ...(p.confirm_removal===true?{confirmRemoval:true}:{})};
 }
 
-export async function workflowCommand(method,p,{local,withStudio}) {
+export async function workflowCommand(method,p,{local,withStudio,onReadError}) {
   if(method==='canvas.create') {
     check(typeof p.operation_id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.operation_id),'Canvas creation requires a stable UUID operation_id.');
   } else if(studioEditMethods.includes(method)) requireStudioOperationId(p.operation_id);
@@ -151,11 +171,15 @@ export async function workflowCommand(method,p,{local,withStudio}) {
       check(project.board_library?.boards.some(b=>b.id===t.canvas_id&&b.cards.some(c=>c.id===t.node_id)),'Inspection target is not on a loaded project canvas.');
     }
     return withStudio(async call=>{
-      const snapshots=[];
-      for(const [canvas_id,node_ids] of groups) {
-        snapshots.push(await workflowCommand('canvas.inspect',{project_id:p.project_id,canvas_id,node_ids,latest_run:p.latest_run},
-          {local:async name=>{check(name==='projects.get','Batch inspection is read-only.');return {project};},withStudio:work=>work(call)}));
-      }
+      // Canvas groups overlap, while their nested node/reference reads share one four-RPC bound.
+      const reader=sharedReadPool(call);
+      const snapshots=await parallel([...groups],async([canvas_id,node_ids])=>{
+        try {
+          return await workflowCommand('canvas.inspect',{project_id:p.project_id,canvas_id,node_ids,latest_run:p.latest_run},
+            {local:async name=>{check(name==='projects.get','Batch inspection is read-only.');return {project};},
+              withStudio:work=>work(reader.call),onReadError:reader.stop});
+        } catch(error){reader.stop(error);throw error;}
+      },reader.stop);
       return {project_id:p.project_id,snapshots};
     },['read_canvas',...(p.latest_run?['get_canvas_run']:[])]);
   }
@@ -232,11 +256,14 @@ export async function workflowCommand(method,p,{local,withStudio}) {
     const requested=p.previews??[];
     check(Array.isArray(requested)&&requested.length<=8,'Choose at most eight exact asset previews.');
     return withStudio(async call=>{
+      try {
       const outline=await call('read_canvas',{projectId:p.canvas_id});
       check(outline.projectId===p.canvas_id&&Number.isInteger(outline.revision),'Incomplete canvas identity/revision.');
       const revision=outline.revision,memo=new Map();
       const node=id=>{
         if(!memo.has(id))memo.set(id,(async()=>{
+          // Stop the shared pool here, before its permit can start another queued RPC.
+          try {
           const brief=outline.nodes.find(n=>n.id===id);check(brief,'Node is not on this canvas.');
           const r=await call('read_canvas',{projectId:p.canvas_id,section:'node',nodeId:id,limit:10000});
           check(r.projectId===p.canvas_id&&r.revision===revision&&r.node?.id===id,'Canvas revision changed during inspection.');
@@ -246,13 +273,14 @@ export async function workflowCommand(method,p,{local,withStudio}) {
             check(more.revision===revision&&more.node?.id===id&&more.node.text,'Incomplete or changed text.');n.text+=more.node.text;
           }
           return n;
+          } catch(error){onReadError?.(error);throw error;}
         })());
         return memo.get(id);
       };
-      const nodes=await parallel(p.node_ids,node);
+      const nodes=await parallel(p.node_ids,node,onReadError);
       const ids=p.include_references===false?[]:[...new Set(nodes.flatMap(n=>[...(n.inputs??[]),...(outline.scenes.find(s=>s.id===n.scene)?.inputs??[])]))].filter(id=>!p.node_ids.includes(id));
       check(ids.length<=96,'Narrow the inspection to fewer reference inputs.');
-      const references=await parallel(ids,node);
+      const references=await parallel(ids,node,onReadError);
       const previews=[],preview_content=[],assets=new Map();
       for(const item of requested) {
         const n=[...nodes,...references].find(n=>n.id===item.node_id);
@@ -284,6 +312,7 @@ export async function workflowCommand(method,p,{local,withStudio}) {
       return {project_id:p.project_id,canvas_id:p.canvas_id,revision,nodes,references,previews,
         ...(preview_content.length?{preview_content}:{}),
         ...(latest?{latest_run_candidate:latest,recovery_note:'A latest run is evidence to inspect, not proof of a batch operation. No receipt was rebound or generation retried.'}:{})};
+      } catch(error){onReadError?.(error);throw error;}
     },['read_canvas',...(p.latest_run?['get_canvas_run']:[]),...(p.previews?.length?['get_asset']:[])]);
   }
   if(method==='canvas.preview_edits'||method==='canvas.apply_edits') {
