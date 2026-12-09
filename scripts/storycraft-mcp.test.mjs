@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { agentTool, command, tools } from './storycraft-mcp.mjs';
 import { mcpSdkDirectory } from './runtime-paths.mjs';
 
-async function fixture(run, project) {
+async function fixture(run, project, handler) {
   const dir = await mkdtemp(join(tmpdir(), 'storycraft-mcp-'));
   const socket = join(dir, 'control.sock');
   const requests = [];
@@ -23,6 +23,7 @@ async function fixture(run, project) {
       let result={method:request.method,params:request.params};
       if(project&&request.method==='projects.get')result={project:structuredClone(project)};
       if(project&&request.method==='canvas.import_board'){project.board_library.boards[0]=structuredClone(request.params.board);result={imported:true};}
+      if(handler)result=handler(request,result);
       stream.end(JSON.stringify({ id: request.id, result }) + '\n');
     });
   });
@@ -252,6 +253,78 @@ test('mutating and paid tools expose their distinct confirmation contracts', () 
   assert.ok(update.inputSchema.properties.edit);
 });
 
+test('official SDK continues a saved synthetic run without exposing a new-purchase tool',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'storycraft-resume-sdk-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const bin=join(dir,'bin');await mkdir(bin);
+  const data=join(dir,'provider.json'),log=join(dir,'calls.jsonl');
+  await writeFile(data,JSON.stringify({projectId:'board',run:{id:'saved-run',state:'active',maxCredits:1,
+    steps:[{key:'shot:video',state:'pending',requestId:null,outputIds:[]}]}}));
+  await writeFile(join(bin,'codex'),'#!'+process.execPath+'\n'+String.raw`
+import {createInterface} from 'node:readline';
+import {readFileSync,writeFileSync,appendFileSync} from 'node:fs';
+createInterface({input:process.stdin}).on('line',line=>{
+ const q=JSON.parse(line);if(q.id==null)return;let result={};
+ if(q.method==='thread/start')result={thread:{id:'synthetic'}};
+ if(q.method==='mcpServerStatus/list')result={data:[{name:q.params.serverName,tools:{get_canvas_run:{},resume_canvas_submissions:{}}}]};
+ if(q.method==='mcpServer/tool/call') {
+  const {tool,arguments:a}=q.params;appendFileSync(process.env.FIXTURE_LOG,JSON.stringify({tool,args:a})+'\n');
+  if(!['get_canvas_run','resume_canvas_submissions'].includes(tool))throw Error('No new purchase tool is available');
+  const d=JSON.parse(readFileSync(process.env.FIXTURE_DATA));
+  if(a.projectId!==d.projectId||a.runId!==d.run.id)throw Error('Wrong durable identity');
+  if(tool==='resume_canvas_submissions') {
+   Object.assign(d.run.steps[0],{state:'submitted',requestId:'same-step-request'});
+   writeFileSync(process.env.FIXTURE_DATA,JSON.stringify(d));
+  }
+  result={structuredContent:d,content:[{type:'text',text:JSON.stringify(d)}]};
+ }
+ process.stdout.write(JSON.stringify({id:q.id,result})+'\n');
+});
+`,{mode:0o700});
+  const quote={projectId:'board',nodeId:'shot',mode:'node',target:'shot:video',fresh:true,waiting:0,
+    maxCredits:1,steps:[{key:'shot:video'}],detail:{credits:1,steps:[{key:'shot:video'}]}};
+  const state={project_id:'project',batch_id:'batch',now_ms:0,entries:[{canvas_id:'board',node_id:'shot',
+    run:{operation:'saved-provider-operation',run_id:'saved-run',status:'submitted',outputs:[],
+      batch:{approved_quote:quote,concurrency:1,next_check_ms:0,error:''}}}]};
+  const sdk=mcpSdkDirectory(),{Client}=await import(pathToFileURL(join(sdk,'client/index.js')).href),
+    {StdioClientTransport}=await import(pathToFileURL(join(sdk,'client/stdio.js')).href);
+  await fixture(async(socket,requests)=>{
+    let client=new Client({name:'resume-sdk-qa',version:'1'});
+    const transport=()=>new StdioClientTransport({command:process.execPath,
+      args:[fileURLToPath(new URL('./storycraft-mcp.mjs',import.meta.url)),'--socket',socket],
+      env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,
+        STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_DATA_DIR:dir,STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'});
+    try {
+      await client.connect(transport());
+      const args={project_id:'project',batch_id:'batch',provider_operation_ids:['saved-provider-operation']};
+      const invalid=await client.callTool({name:'storycraft_canvas_resume_batch',arguments:args});
+      assert.equal(invalid.isError,true);assert.equal(requests.length,0);
+      for(let i=0;i<2;i++) {
+        const result=await client.callTool({name:'storycraft_canvas_resume_batch',arguments:{...args,confirm:true}});
+        assert.equal(result.isError,undefined,JSON.stringify(result));
+        assert.equal(result.structuredContent.entries[0].run_id,'saved-run');
+        assert.equal(result.structuredContent.continuations[0].continued,i===0);
+      }
+      const stale=JSON.parse(await readFile(data,'utf8'));
+      Object.assign(stale.run.steps[0],{state:'pending',requestId:null});
+      await writeFile(data,JSON.stringify(stale));
+      await client.close();
+      client=new Client({name:'resume-sdk-restart-qa',version:'1'});
+      await client.connect(transport());
+      const replay=await client.callTool({name:'storycraft_canvas_resume_batch',arguments:{...args,confirm:true}});
+      assert.equal(replay.isError,undefined,JSON.stringify(replay));
+      assert.equal(replay.structuredContent.continuations[0].reason,'continuation_already_attempted');
+      const calls=(await readFile(log,'utf8')).trim().split('\n').map(JSON.parse);
+      assert.equal(calls.filter(c=>c.tool==='resume_canvas_submissions').length,1);
+      assert.ok(calls.every(c=>c.args.runId==='saved-run'&&c.args.projectId==='board'));
+      assert.equal(state.entries[0].run.operation,'saved-provider-operation');
+    } finally {await client.close();}
+  },undefined,(q,fallback)=>{
+    if(q.method==='canvas.batch_get')return structuredClone(state);
+    assert.equal(q.method,'canvas.batch_record');assert.equal(q.params.run_id,'saved-run');
+    state.entries[0].run.status=q.params.status;return {recorded:true};
+  });
+});
+
 test('batch tools expose bounded scope, one confirmation and read-only recovery',()=>{
   const quote=tools.find(t=>t.name==='storycraft_canvas_quote_batch').inputSchema;
   assert.equal(quote.properties.targets.maxItems,8);
@@ -261,6 +334,10 @@ test('batch tools expose bounded scope, one confirmation and read-only recovery'
   const status=tools.find(t=>t.name==='storycraft_canvas_batch_status').inputSchema;
   assert.equal(status.properties.recoveries.maxItems,8);
   assert.ok(!Object.hasOwn(status.properties,'confirm'));
+  const resume=tools.find(t=>t.name==='storycraft_canvas_resume_batch').inputSchema;
+  assert.equal(resume.properties.provider_operation_ids.maxItems,8);
+  assert.equal(resume.properties.confirm.const,true);
+  assert.ok(!resume.properties.maxCredits&&!resume.properties.approved_batch);
 });
 
 test('bulk authoring tools expose bounded scopes and explicit revision/proposal identities',()=>{

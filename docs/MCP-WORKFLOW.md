@@ -104,6 +104,25 @@ requested Canvas order. A transport failure or inconsistent snapshot stops
 queued reads while already-started reads finish; no document or provider write
 occurs during inspection.
 
+An approved run can have a durable shell whose single step is still pending
+without a provider request. After exact read-only recovery has bound that run
+to its native batch operation, `canvas.resume_batch` can continue 1-8 explicitly
+selected operations with `confirm: true`. It uses Studio's
+`resume_canvas_submissions`, retaining the original immutable scope, budget,
+run ID and submission IDs. It neither quotes nor starts another run.
+Unbound latest-run candidates, larger budgets and different/multiple step
+scopes fail before any continuation. Already submitted or finished steps are
+read and recorded without a continuation call. A lost continuation reply keeps
+the bound run and requires read-only reconciliation; do not create a new run.
+Before continuing, Storycraft exclusively creates and fsyncs an intent under
+the workspace's `studio-canvas-continuations` directory. It never clears that
+intent automatically. Even if later reads still show a pending step, another
+continuation is held rather than replayed after ambiguous acceptance. Preserve
+these intents together with the native run journal when retaining a workspace.
+The sole production queue owner must reserve capacity for these pending steps
+within its existing eight-job limit. Continuation uses the same bounded receipt
+deadline as `run_canvas`; clients should allow enough time for the batch.
+
 `canvas.inspect` accepts one loaded `canvas_id` and 1-8 explicit `node_ids`.
 It returns full authored prompts, camera, settings, selected media and the
 deduplicated direct/scene inputs with one authenticated client. Reads run with

@@ -1,6 +1,12 @@
-import test from 'node:test';
+import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {batchCommand} from './studio-batch.mjs';
+
+const continuationRoot=await mkdtemp(join(tmpdir(),'storycraft-continuation-intent-'));
+after(()=>rm(continuationRoot,{recursive:true,force:true}));
 
 function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=2,observe}={}) {
   const nodes=Array.from({length:count},(_,i)=>({id:'n'+i,name:'Shot '+i,kind:'video',inputs:['sheet'],supplied:false,
@@ -73,19 +79,115 @@ function fixture(count=4,{loseReply,canvases=Array(count).fill('b'),concurrency=
       try {await new Promise(resolve=>setTimeout(resolve,15));}
       finally {active.delete(e.canvas_id);observe?.(-1);}
       const id='run-'+e.node_id;
-      runs.set(id,{projectId:e.canvas_id,run:{id,state:'active',steps:[{key:args.target,state:'submitted',requestId:'request-'+e.node_id,outputIds:[]}]}});
+      runs.set(id,{projectId:e.canvas_id,run:{id,state:'active',maxCredits:1,steps:[{key:args.target,state:'submitted',requestId:'request-'+e.node_id,outputIds:[]}]}});
       if(e.node_id===loseReply)throw Error('accepted, response lost');
       return {run:{id,state:'active'}};
     }
     if(name==='get_canvas_run')return structuredClone(runs.get(args.runId));
     assert.fail(name);
   }
-  const deps={local,withStudio:async work=>{opens++;return work(studio);}};
+  const deps={local,root:continuationRoot,withStudio:async work=>{opens++;return work(studio);}};
   const quote=()=>batchCommand('canvas.quote_batch',{project_id:'p',targets,concurrency},deps);
   const run=approved=>batchCommand('canvas.run_batch',{project_id:'p',operation_id:'batch',confirm:true,approved_batch:approved},deps);
   const status=extra=>batchCommand('canvas.batch_status',{project_id:'p',batch_id:'batch',...extra},deps);
   return {quote,run,status,deps,targets,entries,calls,runs,nodes,sheet,get opens(){return opens;},get peak(){return peak;},advance(ms){now+=ms;}};
 }
+
+async function continuationFixture(count=2,options={}) {
+  const f=fixture(count,options);
+  await f.run(await f.quote());
+  for(const r of f.runs.values())Object.assign(r.run.steps[0],{state:'pending',requestId:null,outputIds:[]});
+  const original=f.deps.withStudio;let active=0,peak=0;
+  f.deps.withStudio=(work,allowed)=>{
+    assert.deepEqual(allowed,['get_canvas_run','resume_canvas_submissions']);
+    return original(call=>work(async(name,args)=>{
+      if(name!=='resume_canvas_submissions')return call(name,args);
+      f.calls.push({studio:name,args:structuredClone(args)});active++;peak=Math.max(peak,active);
+      try {
+        await new Promise(resolve=>setTimeout(resolve,5));
+        const r=f.runs.get(args.runId);assert.equal(r.projectId,args.projectId);
+        Object.assign(r.run.steps[0],{state:'submitted',requestId:'resumed-'+args.runId});
+        return structuredClone(r);
+      } finally {active--;}
+    }));
+  };
+  const resume=extra=>batchCommand('canvas.resume_batch',{project_id:'p',batch_id:'batch',confirm:true,
+    provider_operation_ids:f.entries.map(e=>e.run.operation),...extra},f.deps);
+  return {...f,resume,get continuationPeak(){return peak;}};
+}
+
+test('approved pending shells continue with their original run/step IDs and saved budget',async()=>{
+  const f=await continuationFixture(3,{canvases:['a','b','c']});
+  const frozen=structuredClone(f.entries.map(e=>e.run.batch.approved_quote));
+  const paidBefore=f.calls.filter(c=>c.studio==='run_canvas').length;
+  const result=await f.resume();
+  assert.equal(result.continuations.length,3);assert.ok(result.continuations.every(r=>r.continued));
+  assert.equal(f.calls.filter(c=>c.studio==='run_canvas').length,paidBefore);
+  assert.deepEqual(f.entries.map(e=>e.run.batch.approved_quote),frozen);
+  assert.ok(f.entries.every(e=>e.run.run_id==='run-'+e.node_id));
+  assert.deepEqual(result.continuations.map(r=>r.provider_operation_id),f.entries.map(e=>e.run.operation));
+  for(const c of f.calls.filter(c=>c.studio==='resume_canvas_submissions'))
+    assert.deepEqual(Object.keys(c.args).sort(),['projectId','runId']);
+  const before=f.calls.filter(c=>c.studio==='resume_canvas_submissions').length;
+  await f.resume();assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,before);
+});
+
+test('continuation serializes shared canvases and respects saved batch concurrency',async()=>{
+  const f=await continuationFixture(4,{canvases:['a','a','b','c'],concurrency:2});
+  await f.resume();assert.equal(f.continuationPeak,2);
+});
+test('concurrent continuation callers recheck the same run under the canvas writer lock',async()=>{
+  const f=await continuationFixture(1);
+  const results=await Promise.all([f.resume(),f.resume()]);
+  assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,1);
+  assert.equal(results.flatMap(r=>r.continuations).filter(r=>r.continued).length,1);
+});
+
+for(const fault of ['unbound','unconfirmed','duplicate','foreign','budget','scope','identity'])
+test(`invalid continuation ${fault} never dispatches a provider write`,async()=>{
+  const f=await continuationFixture();let extra={};
+  if(fault==='unbound')f.entries[0].run.run_id='';
+  if(fault==='unconfirmed')extra.confirm=false;
+  if(fault==='duplicate')extra.provider_operation_ids=Array(2).fill(f.entries[0].run.operation);
+  if(fault==='foreign')extra.provider_operation_ids=['foreign'];
+  if(fault==='budget')f.runs.get('run-n1').run.maxCredits=2;
+  if(fault==='scope')f.runs.get('run-n1').run.steps.push({key:'other:video',state:'pending'});
+  if(fault==='identity')f.runs.get('run-n1').projectId='foreign';
+  await assert.rejects(f.resume(extra));
+  assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,0);
+});
+
+test('a lost continuation reply preserves the bound run for read-only recovery',async()=>{
+  const f=await continuationFixture(1),original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args)=>{
+    const result=await call(name,args);
+    if(name==='resume_canvas_submissions')throw Error('accepted; connection lost');
+    return result;
+  }),allowed);
+  const result=await f.resume();
+  assert.equal(result.continuations[0].recovery_required,true);
+  assert.equal(f.entries[0].run.run_id,'run-n0');
+  assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,1);
+  await f.resume();assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,1);
+});
+test('lost acceptance with stale pending readbacks is held by durable intent across new callers',async()=>{
+  const f=await continuationFixture(1),original=f.deps.withStudio;
+  f.deps.withStudio=(work,allowed)=>original(call=>work(async(name,args)=>{
+    const result=await call(name,args);
+    if(name==='resume_canvas_submissions') {
+      Object.assign(f.runs.get(args.runId).run.steps[0],{state:'pending',requestId:null});
+      throw Error('accepted; delayed request visibility and lost reply');
+    }
+    return result;
+  }),allowed);
+  const first=await f.resume();assert.equal(first.continuations[0].recovery_required,true);
+  const later=await batchCommand('canvas.resume_batch',{project_id:'p',batch_id:'batch',confirm:true,
+    provider_operation_ids:[f.entries[0].run.operation]},{...f.deps});
+  assert.equal(later.continuations[0].continued,false);
+  assert.equal(later.continuations[0].reason,'continuation_already_attempted');
+  assert.equal(f.calls.filter(c=>c.studio==='resume_canvas_submissions').length,1);
+  assert.equal(f.entries[0].run.run_id,'run-n0');
+});
 
 test('a mixed batch with a dangling video alias requests no provider quotes',async()=>{
   const f=fixture(3,{canvases:['b','b','c']});

@@ -218,7 +218,8 @@ createInterface({input:process.stdin}).on('line',line=>{
   assert(Date.now()-start<5000,'Disconnect waited for the 90-second RPC timeout.');
 });
 
-test('only run_canvas waits past the general RPC deadline without dispatching again',async t=>{
+for(const paidTool of ['run_canvas','resume_canvas_submissions'])
+test(`${paidTool} waits past the general RPC deadline without dispatching again`,async t=>{
   const dir=await mkdtemp(join(tmpdir(),'storycraft-run-receipt-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const binary=join(dir,'codex'),log=join(dir,'tools.jsonl');
@@ -231,7 +232,7 @@ createInterface({input:process.stdin}).on('line',line=>{
  if(q.method==='initialize')return reply({});
  if(q.method==='thread/start')return reply({thread:{id:'fixture-thread'}});
  if(q.method==='mcpServerStatus/list')return reply({data:[{
-  name:'fixture',authStatus:'oAuth',tools:{run_canvas:{},read_canvas:{}}
+  name:'fixture',authStatus:'oAuth',tools:{${paidTool}:{},read_canvas:{}}
  }]});
  if(q.method!=='mcpServer/tool/call')throw Error('Unexpected RPC method');
  const {tool,arguments:{receipt}}=q.params;
@@ -248,12 +249,12 @@ createInterface({input:process.stdin}).on('line',line=>{
   process.env.PATH=dir+':'+process.env.PATH;
   process.env.STORYCRAFT_STUDIO_CWD=dir;
   t.mock.timers.enable({apis:['setTimeout']});
-  const tools=['run_canvas','read_canvas'];
+  const tools=[paidTool,'read_canvas'];
   const timedOut={studioSource:'transport_timeout'};
   for(const timeout of [330_000,360_000]) {
     if(timeout===330_000)delete process.env[override];else process.env[override]=String(timeout);
     await withStudioCanvas('fixture',async call=>{
-      const delayed=call('run_canvas',{receipt:'delayed'});
+      const delayed=call(paidTool,{receipt:'delayed'});
       t.mock.timers.tick(90_000);
       assert.deepEqual(await delayed,{runId:'fixture-run'});
 
@@ -261,7 +262,7 @@ createInterface({input:process.stdin}).on('line',line=>{
       t.mock.timers.tick(90_000);
       await read;
 
-      const run=assert.rejects(call('run_canvas',{receipt:'never'}),timedOut);
+      const run=assert.rejects(call(paidTool,{receipt:'never'}),timedOut);
       let settled=false;
       run.then(()=>{settled=true;});
       t.mock.timers.tick(timeout-1);
@@ -276,8 +277,8 @@ createInterface({input:process.stdin}).on('line',line=>{
   }
   const calls=(await readFile(log,'utf8')).trim().split('\n').map(JSON.parse);
   const once=[
-    {tool:'run_canvas',receipt:'delayed'},{tool:'read_canvas',receipt:'never'},
-    {tool:'run_canvas',receipt:'never'},{tool:'read_canvas',receipt:'barrier'},
+    {tool:paidTool,receipt:'delayed'},{tool:'read_canvas',receipt:'never'},
+    {tool:paidTool,receipt:'never'},{tool:'read_canvas',receipt:'barrier'},
   ];
   assert.deepEqual(calls,[...once,...once]);
 

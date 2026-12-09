@@ -45,11 +45,12 @@ export function command(method, params = {}, socketPath = defaultSocket()) {
     return readFile(new URL(references[topic], import.meta.url), 'utf8')
       .then(guide => ({ topic, guide }));
   }
-  if (['canvas.quote_batch','canvas.run_batch','canvas.batch_status'].includes(method)) {
+  if (['canvas.quote_batch','canvas.run_batch','canvas.batch_status','canvas.resume_batch'].includes(method)) {
     const server=process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio';
     return batchCommand(method,params,{
       local:(name,args)=>command(name,args,socketPath),
       withStudio:(work,tools)=>withStudioCanvas(server,work,{tools}),
+      root:dataRoot(),
     });
   }
   if (['canvas.quote_node','canvas.run_node','canvas.recover_run'].includes(method)) {
@@ -163,6 +164,7 @@ const definitions = [
   ['canvas.quote_batch','Quote 1-8 independent canvas nodes concurrently through one Studio connection. Does not generate.',{...project,targets:{type:'array',minItems:1,maxItems:8,items:schema({canvas_id:text,node_id:text},['canvas_id','node_id'])},concurrency:{type:'integer',minimum:1,maximum:8}},['project_id','targets']],
   ['canvas.run_batch','Save an approved batch before dispatching its nodes concurrently. Reusing the batch operation never resubmits accepted or unknown entries.',{...mutation,approved_batch:{type:'object'},confirm:{const:true}},['project_id','operation_id','approved_batch','confirm']],
   ['canvas.batch_status','Return one durable batch summary. Refresh only due runs, in parallel with shared connection and 30-120 second backoff. Optional verified run IDs reconcile unknown acceptance without submitting.',{...project,batch_id:text,recoveries:{type:'array',maxItems:8,items:schema({provider_operation_id:text,run_id:text},['provider_operation_id','run_id'])}},['project_id','batch_id']],
+  ['canvas.resume_batch','Continue pending unsubmitted steps of 1-8 already-bound approved runs. Uses the original immutable scope, budget and submission IDs; never creates a new run. Requires confirmation. Lost replies require read-only reconciliation.',{...project,batch_id:text,provider_operation_ids:{type:'array',minItems:1,maxItems:8,items:text},confirm:{const:true}},['project_id','batch_id','provider_operation_ids','confirm']],
   ['canvas.quote_node','Quote one fresh take for a saved Studio canvas node.',{...project,canvas_id:text,node_id:text},['project_id','canvas_id','node_id']],
   ['canvas.run_node','Generate one Studio node using its approved quote and save its run ID on the node.',{...studioMutation,canvas_id:text,node_id:text,approved_quote:{type:'object'},confirm:{const:true}},['project_id','canvas_id','node_id','operation_id','approved_quote','confirm']],
   ['canvas.recover_run','Read a Studio run and save its verified outputs on the matching canvas node.',{...mutation,canvas_id:text,node_id:text,run_id:text},['project_id','canvas_id','node_id','run_id','operation_id']],
