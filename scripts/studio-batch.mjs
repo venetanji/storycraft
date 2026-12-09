@@ -95,8 +95,81 @@ function dispatchDiagnostic(error, replied, result) {
     ...(Number.isInteger(status) && status >= 400 && status <= 599 ? {http_status:status} : {}),
   };
 }
+function continuationStep(result,entry) {
+  const run=result.detail.run,q=entry.run.batch.approved_quote;
+  check(run.steps.length===1&&run.steps[0].key===q.target,
+    'Continuation run scope does not match the saved independent node.');
+  check(Number.isFinite(run.maxCredits)&&run.maxCredits>=0&&run.maxCredits<=q.maxCredits,
+    'Continuation cannot exceed the saved approved budget.');
+  return run.steps[0];
+}
+function unsubmitted(result,entry) {
+  const step=continuationStep(result,entry);
+  return step.state==='pending'&&!step.requestId&&!(step.outputIds??[]).length&&
+    ['active','pending'].includes(result.runStatus);
+}
 
 export async function batchCommand(method,params,{local,withStudio}) {
+  if(method==='canvas.resume_batch') {
+    check(params.confirm===true,'Explicit confirmation is required to continue approved submissions.');
+    const base=context(params);
+    const state=await local('canvas.batch_get',base);
+    const ids=params.provider_operation_ids;
+    check(Array.isArray(ids)&&ids.length>0&&ids.length<=8&&new Set(ids).size===ids.length,
+      'Choose 1-8 distinct saved provider operations.');
+    const entries=ids.map(id=>{
+      const e=state.entries.find(e=>e.run.operation===id);
+      check(e&&e.run.run_id,'Continuation requires an already-bound durable run. Reconcile unknown acceptance first.');
+      const q=e.run.batch.approved_quote;
+      check(q?.projectId===e.canvas_id&&q.nodeId===e.node_id&&(q.mode??'node')==='node'&&
+        q.target===q.detail?.steps?.[0]?.key&&q.steps?.length===1&&q.steps[0].key===q.target&&
+        q.target.startsWith(e.node_id+':')&&q.waiting===0&&q.fresh===true&&
+        Number.isFinite(q.maxCredits)&&q.maxCredits>=0&&q.maxCredits===q.detail?.credits,
+        'Continuation requires the saved independent-node approval.');
+      return e;
+    });
+    const results=[];
+    await withStudio(async call=>{
+      // Validate every durable scope before continuing any paid step.
+      const checked=await concurrent(entries,4,async e=>{
+        const result=await operate(call,{projectId:e.canvas_id,nodeId:e.node_id,
+          action:'status',runId:e.run.run_id,mode:'node'});
+        continuationStep(result,e);
+        return {entry:e,result};
+      });
+      const failures=checked.filter(r=>!r.ok);
+      check(!failures.length,'Continuation preflight failed: '+failures.map(r=>r.error).join('; '));
+      const prepared=new Map(checked.map(r=>[r.value.entry.run.operation,r.value]));
+      await dispatchByCanvas(entries,limit(entries[0].run.batch.concurrency),async e=>{
+        let {result}=prepared.get(e.run.operation),attempted=false;
+        try {
+          // Recheck under the canvas writer lock after another caller may have advanced it.
+          if(unsubmitted(result,e))result=await operate(call,{projectId:e.canvas_id,nodeId:e.node_id,
+            action:'status',runId:e.run.run_id,mode:'node'});
+          if(!unsubmitted(result,e)) {
+            await record(local,base,e,result);
+            results.push({provider_operation_id:e.run.operation,run_id:e.run.run_id,continued:false});
+            return;
+          }
+          // Studio retains the approved immutable scope, budget and submission IDs.
+          attempted=true;
+          await call('resume_canvas_submissions',{projectId:e.canvas_id,runId:e.run.run_id});
+          const updated=await operate(call,{projectId:e.canvas_id,nodeId:e.node_id,
+            action:'status',runId:e.run.run_id,mode:'node'});
+          continuationStep(updated,e);
+          await record(local,base,e,updated);
+          results.push({provider_operation_id:e.run.operation,run_id:e.run.run_id,continued:true});
+        } catch {
+          await unavailable(local,base,e);
+          results.push({provider_operation_id:e.run.operation,run_id:e.run.run_id,
+            continued:attempted,recovery_required:true});
+        }
+      });
+    },['get_canvas_run','resume_canvas_submissions']);
+    const byId=new Map(results.map(r=>[r.provider_operation_id,r]));
+    check(byId.size===ids.length,'A continuation receipt could not be saved. Reconcile the existing runs before continuing.');
+    return {...summary(await local('canvas.batch_get',base)),continuations:ids.map(id=>byId.get(id))};
+  }
   if(method==='canvas.quote_batch') {
     const {project}=await local('projects.get',{project_id:params.project_id});
     validateTargets(project,params.targets);

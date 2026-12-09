@@ -66,9 +66,9 @@ export async function studioToolsReady(rpc,threadId,server,allowed,
 export async function withStudioCanvas(server, work, {readOnly=false,tools,authorize}={}) {
   if (!/^[a-zA-Z0-9_-]+$/.test(server)) throw Error('Invalid Studio connection name');
   const allowed=tools ?? (readOnly ? ['read_canvas'] : ['read_canvas','preview_canvas_edits','update_canvas']);
-  const supported=['list_canvases','list_models','list_generations','search_library','create_canvas','read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','get_canvas_run','generate','recover_generation','get_generation','get_asset','confirm_download','create_upload','complete_upload'];
+  const supported=['list_canvases','list_models','list_generations','search_library','create_canvas','read_canvas','preview_canvas_edits','update_canvas','quote_canvas','run_canvas','resume_canvas_submissions','get_canvas_run','generate','recover_generation','get_generation','get_asset','confirm_download','create_upload','complete_upload'];
   if (!allowed.length || allowed.some(name=>!supported.includes(name))) throw Error('Unsupported canvas tool scope');
-  const runCanvasTimeoutMs=allowed.includes('run_canvas')
+  const runCanvasTimeoutMs=allowed.some(name=>['run_canvas','resume_canvas_submissions'].includes(name))
     ? Number(process.env.STORYCRAFT_STUDIO_RUN_CANVAS_TIMEOUT_MS ?? defaultRunCanvasTimeoutMs)
     : defaultRunCanvasTimeoutMs;
   if (!Number.isSafeInteger(runCanvasTimeoutMs) || runCanvasTimeoutMs<1 || runCanvasTimeoutMs>2_147_483_647) {
@@ -144,7 +144,7 @@ export async function withStudioCanvas(server, work, {readOnly=false,tools,autho
       if(!allowed.includes(name)) throw Error('Unsupported canvas tool '+name);
       // Leave time for the receipt after Studio accepts a generation.
       const reply=await rpc('mcpServer/tool/call',{threadId,server,tool:name,arguments:args},
-        name==='run_canvas' ? runCanvasTimeoutMs : studioRpcTimeoutMs);
+        ['run_canvas','resume_canvas_submissions'].includes(name) ? runCanvasTimeoutMs : studioRpcTimeoutMs);
       return decodeStudioReply(reply, raw && name==='get_asset' && args.preview===true);
     });
   } finally {
