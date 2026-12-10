@@ -104,6 +104,18 @@ requested Canvas order. A transport failure or inconsistent snapshot stops
 queued reads while already-started reads finish; no document or provider write
 occurs during inspection.
 
+For a whole-canvas run, keep the exact approval and its verified Studio run
+ID. Pass them with the native project and canvas IDs to
+`canvas.reconcile_run`. One Studio read checks the original step keys and
+credit ceiling, returns every step, and records changed node receipts in
+Storycraft. Unchanged and unsubmitted steps need no native write. Use the
+returned run for progress reporting and keep to the batch's check interval.
+With `continue_pending:true` and `confirm:true`, Storycraft can continue
+pending steps of that same approved run and return the verified reply in
+the same call. It never creates a new run. A lost reply leaves a durable
+intent. Subsequent checks read the existing run and wait for evidence of
+progress before attempting another continuation.
+
 An approved run can have a durable shell whose single step is still pending
 without a provider request. After exact read-only recovery has bound that run
 to its native batch operation, `canvas.resume_batch` can continue 1-8 explicitly

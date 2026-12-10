@@ -2,6 +2,7 @@
 import net from 'node:net';
 import {operate as studioNode} from './studio-node.mjs';
 import {batchCommand} from './studio-batch.mjs';
+import {reconcileRun} from './studio-run.mjs';
 import {requireStudioOperationId, workflowCommand} from './studio-workflow.mjs';
 import {libraryDownload, libraryDownloadBatch, libraryInspect, libraryUpload, libraryUploadBatch, MAX_DOWNLOAD_BYTES, MAX_UPLOAD_BYTES, uploadMimes} from './studio-library.mjs';
 import {withStudioCanvas} from './studio-canvas-client.mjs';
@@ -50,6 +51,13 @@ export function command(method, params = {}, socketPath = defaultSocket()) {
     return batchCommand(method,params,{
       local:(name,args)=>command(name,args,socketPath),
       withStudio:(work,tools)=>withStudioCanvas(server,work,{tools}),
+      root:dataRoot(),
+    });
+  }
+  if (method === 'canvas.reconcile_run') {
+    return reconcileRun(params,{
+      local:(name,args)=>command(name,args,socketPath),
+      withStudio:(work,tools)=>withStudioCanvas(process.env.STORYCRAFT_CANVAS_SERVER || 'bfl-studio',work,{tools}),
       root:dataRoot(),
     });
   }
@@ -168,6 +176,7 @@ const definitions = [
   ['canvas.quote_node','Quote one fresh take for a saved Studio canvas node.',{...project,canvas_id:text,node_id:text},['project_id','canvas_id','node_id']],
   ['canvas.run_node','Generate one Studio node using its approved quote and save its run ID on the node.',{...studioMutation,canvas_id:text,node_id:text,approved_quote:{type:'object'},confirm:{const:true}},['project_id','canvas_id','node_id','operation_id','approved_quote','confirm']],
   ['canvas.recover_run','Read a Studio run and save its verified outputs on the matching canvas node.',{...mutation,canvas_id:text,node_id:text,run_id:text},['project_id','canvas_id','node_id','run_id','operation_id']],
+  ['canvas.reconcile_run','Read one saved whole-canvas Studio run and record changed receipts. Checks the saved quote, scope and budget. With continue_pending:true and confirm:true, advances pending submissions on that same run only.',{...project,canvas_id:text,run_id:text,approved_quote:{type:'object'},continue_pending:flag,confirm:{const:true}},['project_id','canvas_id','run_id','approved_quote']],
   ['canvas.import_board', 'Cache a normalized Studio canvas in a project. Optionally select it for Concepts or link and select it for a storyboard episode.', { ...mutation, board:{type:'object',additionalProperties:true}, episode:text, concept:flag }, ['operation_id','project_id','board']],
   ['canvas.add_note', 'Add a movable text card to the native story canvas.', { ...mutation,note:schema({id:text,title:text,text,x:{type:'number'},y:{type:'number'},concept_id:{type:['string','null']}},['id','title','text','x','y']) }, ['operation_id','project_id','note']],
   ['canvas.story_plan', 'Plan a Studio board from the native story canvas, with notes and sourced relationships.', { ...project,canvas_id:{type:'string',format:'uuid'},bindings:{type:'object'},options:{type:'object'} }, ['project_id','canvas_id']],
