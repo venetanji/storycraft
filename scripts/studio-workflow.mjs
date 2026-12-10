@@ -155,7 +155,7 @@ export async function workflowCommand(method,p,{local,withStudio,onReadError}) {
       if(r.kind==='generation'){
         check(nonempty(r.request_id),'An exact generation request ID is required.');
         const waitSeconds=r.wait_seconds??0;
-        check(Number.isInteger(waitSeconds)&&waitSeconds>=0&&waitSeconds<=60,'Generation wait must be 0-60 seconds.');
+        check(Number.isInteger(waitSeconds)&&waitSeconds>=0&&waitSeconds<=25,'Generation wait must be 0-25 seconds.');
         return {...r,tool:'get_generation',args:{requestId:r.request_id,waitSeconds}};
       }
       check(r.kind==='search'&&typeof r.query==='string'&&r.query.trim()&&r.query.length<=120,'A focused project-reference search is required.');

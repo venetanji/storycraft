@@ -153,10 +153,10 @@ test('Studio metadata batches permit only focused reads and never forward downlo
   assert.deepEqual(calls.find(c=>c.name==='get_generation').args,{requestId:'known',waitSeconds:0});
   assert.equal(calls.find(c=>c.name==='list_generations').args.state,'running');
   const before=opens;await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{id:'bad',kind:'generate'}]},deps),/focused/);assert.equal(opens,before);
-  const wait={id:'wait',kind:'generation',request_id:'known',wait_seconds:45};
+  const wait={id:'wait',kind:'generation',request_id:'known',wait_seconds:25};
   await workflowCommand('studio.inspect',{project_id:'p',requests:[wait]},deps);
-  assert.deepEqual(calls.at(-1).args,{requestId:'known',waitSeconds:45});
-  await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{...wait,wait_seconds:61}]},deps),/0-60/);
+  assert.deepEqual(calls.at(-1).args,{requestId:'known',waitSeconds:25});
+  await assert.rejects(workflowCommand('studio.inspect',{project_id:'p',requests:[{...wait,wait_seconds:26}]},deps),/0-25/);
 });
 test('canvas creation uses the saved UUID and caches only the acknowledged new board',async()=>{
   const calls=[],localCalls=[];
