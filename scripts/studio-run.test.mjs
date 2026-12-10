@@ -89,14 +89,19 @@ test('scope continuation retains the approved run and does not repeat an uncerta
       if (method === 'get_canvas_run') return structuredClone(f.reply);
       assert.equal(method,'resume_canvas_submissions');
       attempted++;
-      if (attempted === 1) throw Error('reply lost');
       const step = f.reply.run.steps[3];
       step.state = 'submitted';
       step.requestId = 'request-3';
+      if (attempted === 1) {
+        f.reply.run.steps.push({key:'temporary:video',state:'ready'});
+        throw Error('reply lost while Studio readback is inconsistent');
+      }
       return structuredClone(f.reply);
     });
   };
   assert.equal((await f.run()).continuation,'recovery_required');
+  f.reply.run.steps.pop();
+  Object.assign(f.reply.run.steps[3],{state:'pending',requestId:null});
   assert.equal((await f.run()).continuation,'recovery_required');
   assert.equal(attempted,1);
   Object.assign(f.reply.run.steps[2],{state:'ready',outputIds:['video-2']});
@@ -105,4 +110,23 @@ test('scope continuation retains the approved run and does not repeat an uncerta
   assert.deepEqual(reconciled.recorded_node_ids,['shore','quay']);
   assert.equal((await f.run()).continuation,'not_needed');
   assert.equal(attempted,2);
+});
+
+test('an uncertain continuation reads accepted steps on the existing run',async t => {
+  const f = fixture();
+  f.deps.root = await mkdtemp(join(tmpdir(),'storycraft-run-readback-'));
+  t.after(() => rm(f.deps.root,{recursive:true,force:true}));
+  Object.assign(f.params,{continue_pending:true,confirm:true});
+  const calls = [];
+  f.deps.withStudio = work => work(async method => {
+    calls.push(method);
+    if (method==='get_canvas_run') return structuredClone(f.reply);
+    Object.assign(f.reply.run.steps[3],{state:'submitted',requestId:'accepted-partial'});
+    throw Error('resume response lost');
+  });
+  const result = await f.run();
+  assert.deepEqual(calls,['get_canvas_run','resume_canvas_submissions','get_canvas_run']);
+  assert.equal(result.continuation,'recovery_required');
+  assert.equal(result.run.steps[3].requestId,'accepted-partial');
+  assert.deepEqual(result.recorded_node_ids,['deck','shore','quay']);
 });
