@@ -115,8 +115,7 @@ pending steps of that same approved run and return the verified reply in
 the same call. It never creates a new run. A lost reply leaves a durable
 intent and triggers one read of the same run so partial acceptance is visible.
 Subsequent checks wait for evidence of progress before attempting another
-continuation. For completion-driven queues, an exact generation metadata
-request to `studio.inspect` accepts `wait_seconds` from 0 through 25.
+continuation. Canvas submissions use the saved run for status checks.
 
 An approved run can have a durable shell whose single step is still pending
 without a provider request. After exact read-only recovery has bound that run
