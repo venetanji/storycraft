@@ -113,8 +113,10 @@ returned run for progress reporting and keep to the batch's check interval.
 With `continue_pending:true` and `confirm:true`, Storycraft can continue
 pending steps of that same approved run and return the verified reply in
 the same call. It never creates a new run. A lost reply leaves a durable
-intent. Subsequent checks read the existing run and wait for evidence of
-progress before attempting another continuation.
+intent and triggers one read of the same run so partial acceptance is visible.
+Subsequent checks wait for evidence of progress before attempting another
+continuation. For completion-driven queues, an exact generation metadata
+request to `studio.inspect` accepts `wait_seconds` from 0 through 60.
 
 An approved run can have a durable shell whose single step is still pending
 without a provider request. After exact read-only recovery has bound that run

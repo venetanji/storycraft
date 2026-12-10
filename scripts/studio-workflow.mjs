@@ -152,7 +152,12 @@ export async function workflowCommand(method,p,{local,withStudio,onReadError}) {
       if(r.kind==='active')return {...r,tool:'list_generations',args:{...page,state:'running'}};
       if(r.kind==='recent')return {...r,tool:'list_generations',args:page};
       if(r.kind==='asset'){check(nonempty(r.asset_id),'An exact Library asset ID is required.');return {...r,tool:'get_asset',args:{assetId:r.asset_id}};}
-      if(r.kind==='generation'){check(nonempty(r.request_id),'An exact generation request ID is required.');return {...r,tool:'get_generation',args:{requestId:r.request_id,waitSeconds:0}};}
+      if(r.kind==='generation'){
+        check(nonempty(r.request_id),'An exact generation request ID is required.');
+        const waitSeconds=r.wait_seconds??0;
+        check(Number.isInteger(waitSeconds)&&waitSeconds>=0&&waitSeconds<=60,'Generation wait must be 0-60 seconds.');
+        return {...r,tool:'get_generation',args:{requestId:r.request_id,waitSeconds}};
+      }
       check(r.kind==='search'&&typeof r.query==='string'&&r.query.trim()&&r.query.length<=120,'A focused project-reference search is required.');
       return {...r,tool:'search_library',args:{...page,query:r.query,...(r.folder_id?{folderId:r.folder_id}:{})}};
     });
