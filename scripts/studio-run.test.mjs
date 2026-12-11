@@ -74,6 +74,19 @@ test('the typed MCP catalog exposes grouped run reconciliation',() => {
   assert.deepEqual(entry.inputSchema.required,['project_id','canvas_id','run_id','approved_quote']);
 });
 
+test('whole-run reconciliation records character sheet outputs on sheet cards',async () => {
+  const f = fixture();
+  const layers = [f.reply.run.steps, f.params.approved_quote.steps, f.params.approved_quote.detail.steps];
+  for (const steps of layers) steps[1].key = 'deck:sheet';
+  f.reply.run.steps[1].outputIds = ['selected-sheet'];
+  await assert.rejects(f.run(), /unknown or duplicate targets/);
+  assert.equal(f.reads.length,0);
+  f.cards[1].kind = 'sheet';
+  assert.deepEqual((await f.run()).recorded_node_ids,['deck','shore']);
+  assert.deepEqual(f.writes[0].outputs,[{assetId:'selected-sheet',kind:'sheet',nodeId:'deck',requestId:'request'}]);
+  assert.deepEqual((await f.run()).recorded_node_ids,[]);
+});
+
 test('scope continuation retains the approved run and does not repeat an uncertain write',async t => {
   const f = fixture();
   f.deps.root = await mkdtemp(join(tmpdir(),'storycraft-run-progress-'));

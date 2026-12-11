@@ -69,8 +69,12 @@ export async function reconcileRun(params, {local, withStudio, root}) {
   const cards = new Map(board.cards.map(card => [card.id, card]));
   const expected = keys(steps);
   check(new Set(expected).size === expected.length && targets.length > 0 &&
-    targets.every(step => typeof step.key === 'string' &&
-      /:(image|video)$/.test(step.key) && cards.has(step.key.split(':')[0])),
+    targets.every(step => {
+      if (typeof step.key !== 'string' || !/^[^:]+:(image|video|sheet)$/.test(step.key)) return false;
+      const [nodeId, kind] = step.key.split(':');
+      const card = cards.get(nodeId);
+      return card && (kind !== 'sheet' || card.kind === 'sheet');
+    }),
   'The saved scope contains unknown or duplicate targets.');
   const criteria = {projectId:canvas_id,runId:run_id};
   const verify = result => {
