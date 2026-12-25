@@ -193,7 +193,6 @@ impl App {
         self.generation_variants = variants;
         self.selected = Some(node.id);
         self.page = Page::Canvas;
-        self.show_inspector = Some(true);
         self.review_generation();
     }
     fn design_stage_inspector(&mut self, ui: &mut egui::Ui, index: usize) {
@@ -1193,7 +1192,7 @@ Original authored prompt (if available):
             }
             self.ui.storyboard_view = interface::StoryboardView::Generations;
             self.page = Page::Storyboard;
-            self.show_inspector = Some(true);
+            self.open_production_details();
         }
         field(ui, "Concept inputs");
         let concepts: Vec<_> = self

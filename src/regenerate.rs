@@ -166,23 +166,24 @@ impl App {
     pub(super) fn regeneration_contents(&mut self, ui: &mut egui::Ui, shot_id: &str) {
         let Some(index) = self.p().shots.iter().position(|shot| shot.id == shot_id) else { return };
         let shot = self.p().shots[index].clone();
-        ui.heading(&shot.title);
-        ui.weak("Draft · not submitted");
-        if let Some(asset) = Self::approved_shot_video(&shot, &self.p().assets)
-            .or_else(|| shot.anchor_asset.as_ref().and_then(|id| self.p().assets.iter().find(|a| a.id == *id)))
-            .cloned() {
-            let width = ui.available_width().min(360.);
-            interface::frame_preview(ui, Some(&asset), width);
-        }
-        ui.separator();
                 let pending = self.preparing.is_some();
                 let mut valid = false;
-                let footer = if ui.available_width() < 420. { 123. } else { 106. }
+                let footer = if ui.available_width() < 360. { 110. } else { 94. }
                     + if self.notice.is_empty() { 0. } else { 26. };
                 egui::ScrollArea::vertical()
+                    .id_salt(("shot-options", shot_id, self.kind == Kind::Image))
                     .auto_shrink([true, false])
                     .max_height((ui.available_height() - footer).max(48.))
                     .show(ui, |ui| {
+                        ui.heading(&shot.title);
+                        ui.weak("Draft · not submitted");
+                        if let Some(asset) = Self::approved_shot_video(&shot, &self.p().assets)
+                            .or_else(|| shot.anchor_asset.as_ref().and_then(|id| self.p().assets.iter().find(|a| a.id == *id)))
+                            .cloned() {
+                            let width = ui.available_width().min(360.);
+                            interface::frame_preview(ui, Some(&asset), width);
+                        }
+                        ui.separator();
                         ui.add_enabled_ui(!pending, |ui| {
                             if self.kind == Kind::Video && self.w.backend == Backend::BflStudio {
                                 self.video_reference_mode(ui, index);

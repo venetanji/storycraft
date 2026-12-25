@@ -269,7 +269,7 @@ impl App {
                                     Ok(key) => {
                                         self.selected = Some(key);
                                         self.selected_edge = None;
-                                        self.show_inspector = Some(true);
+                                        self.open_production_details();
                                     }
                                     Err(error) => self.notice = error,
                                 }
@@ -767,7 +767,7 @@ impl App {
             if semantic {
                 self.selected = Some(to);
                 self.selected_edge = None;
-                self.show_inspector = Some(true);
+                self.open_production_details();
             } else {
                 self.selected_edge = Some((from, to));
             }

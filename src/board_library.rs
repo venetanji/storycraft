@@ -718,14 +718,6 @@ impl App {
         }
     }
 
-    fn show_graph_card_details(&mut self) {
-        if self.page == Page::Storyboard {
-            self.open_production_details();
-        } else {
-            self.show_inspector = Some(true);
-        }
-    }
-
     pub(super) fn draw_imported_board(&mut self, ui: &mut egui::Ui, id: &str) {
         let project = &self.w.projects[self.w.active];
         let Some(board) = project.board_library.boards.iter().find(|b| b.id == id) else {
@@ -1087,7 +1079,7 @@ impl App {
             click.on_hover_text(format!("{} · {}", c.kind, c.name));
         }
         if show_details {
-            self.show_graph_card_details();
+            self.open_production_details();
         }
         if !playback_visible
             && self

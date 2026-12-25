@@ -72,9 +72,10 @@ pub(super) struct CardVideo {
     pub(super) surface: CardSurface,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ShotDockTab {
     Chat,
+    #[default]
     Regenerate,
 }
 
@@ -93,6 +94,7 @@ pub(super) struct UiState {
     pub studio_nodes: crate::studio_node::NodeControls,
     pub regen: Option<(String, String)>,
     pub agent_open: bool,
+    pub active_dock: ShotDockTab,
     pub agent_thread: Option<String>,
     pub library_selection: Option<String>,
     pub parked_regen: std::collections::BTreeMap<(String, String, String), crate::regenerate::ComposerSnapshot>,
@@ -823,6 +825,8 @@ pub(super) fn input_label(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.label(RichText::new(label).size(13.).color(MUTED))
 }
 
+const WIDE_DRAWER: f32 = 444.;
+
 pub(super) fn drawer_width(ctx: &egui::Context) -> f32 {
     let available = ctx.available_rect().width();
     let window = ctx.screen_rect().width();
@@ -831,7 +835,7 @@ pub(super) fn drawer_width(ctx: &egui::Context) -> f32 {
     } else if window < 1280. {
         available.min(380.)
     } else {
-        available.min(444.)
+        available.min(WIDE_DRAWER)
     }
 }
 
@@ -1082,6 +1086,8 @@ impl App {
         if close {
             self.close_regen();
             self.ui.story.panel = None;
+        } else {
+            self.ui.active_dock = ShotDockTab::Regenerate;
         }
         self.show_inspector = Some(!close);
     }
@@ -1110,8 +1116,12 @@ impl App {
 
     fn scene_add_menu(&mut self, ui: &mut egui::Ui, scene: &Scene) -> egui::Response {
         ui.push_id(("scene_add", &scene.id), |ui| {
+            let mut label = egui::text::LayoutJob::default();
+            label.append("Add to scene", 20., egui::TextFormat::simple(
+                egui::TextStyle::Button.resolve(ui.style()), TEXT,
+            ));
             let add = egui::menu::menu_custom_button(ui,
-                egui::Button::new("    Add to scene").min_size(Vec2::new(132., CONTROL_HEIGHT)),
+                egui::Button::new(label).min_size(Vec2::new(132., CONTROL_HEIGHT)),
                 |ui| {
                 if action_row(ui, Vec2::new(180., CONTROL_HEIGHT), Icon::Board, "Add shot",
                     Some("Shot"), false, false).clicked() {
@@ -1345,7 +1355,10 @@ impl App {
     }
 
     fn set_production_dock(&mut self, mode: ShotDockTab, open: bool) {
-        if open { self.ui.story.panel = None; }
+        if open {
+            self.ui.story.panel = None;
+            self.ui.active_dock = mode;
+        }
         match mode {
             ShotDockTab::Chat => self.ui.agent_open = open,
             ShotDockTab::Regenerate => {
@@ -1367,8 +1380,19 @@ impl App {
         let target = self.agent_shot_target().map(str::to_owned);
         let graph = self.page == Page::Storyboard && self.ui.storyboard_view == StoryboardView::ProductionCanvas;
         let project = self.p().id.clone();
+        // Preserve room for the board even with the outline and both tools open.
+        const TOOL_RAIL: f32 = 48.;
+        let compact = ctx.available_rect().width() < TOOL_RAIL + 2. * WIDE_DRAWER + 360.;
+        let sharing = |app: &App| compact && app.ui.agent_open && app.show_inspector == Some(true);
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::I)) {
+            if sharing(self) && self.ui.active_dock == ShotDockTab::Chat && self.ui.story.panel.is_none() {
+                self.open_production_details();
+            } else {
+                self.toggle_inspector(ctx.screen_rect().width());
+            }
+        }
         egui::SidePanel::right("production_tools")
-            .exact_width(48.)
+            .exact_width(TOOL_RAIL)
             .resizable(false)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
             .show(ctx, |ui| {
@@ -1380,8 +1404,13 @@ impl App {
                         ShotDockTab::Chat => self.ui.agent_open,
                         ShotDockTab::Regenerate => self.show_inspector == Some(true),
                     };
-                    if icon_button(ui, icon, label, selected).clicked() {
-                        self.toggle_production_dock(mode);
+                    let visible = selected && (!sharing(self) || self.ui.active_dock == mode);
+                    if icon_button(ui, icon, label, visible).clicked() {
+                        if selected && !visible {
+                            self.ui.active_dock = mode;
+                        } else {
+                            self.toggle_production_dock(mode);
+                        }
                     }
                 }
             });
@@ -1390,37 +1419,39 @@ impl App {
             return;
         }
         let (agent, inspector) = (self.ui.agent_open, self.show_inspector == Some(true));
-        if agent && inspector && ctx.screen_rect().width() < 1180. {
-            workspace_drawer(ctx, "production_shot_dock", |ui| {
-                egui::TopBottomPanel::top("production_inspector_split")
-                    .exact_height(ui.available_height() * 0.48)
-                    .show_inside(ui, |ui| self.production_pane(ui, ShotDockTab::Regenerate, target.as_deref(), &project, graph));
-                self.production_pane(ui, ShotDockTab::Chat, target.as_deref(), &project, graph);
+        let shared = sharing(self);
+        if agent && !shared {
+            workspace_drawer(ctx, "production_agent", |ui| {
+                self.production_pane(ui, ShotDockTab::Chat, false, target.as_deref(), &project, graph);
             });
-        } else {
-            if agent {
-                workspace_drawer(ctx, "production_agent", |ui| {
-                    self.production_pane(ui, ShotDockTab::Chat, target.as_deref(), &project, graph);
-                });
-            }
-            if inspector {
-                workspace_drawer(ctx, "production_shot_dock", |ui| {
-                    self.production_pane(ui, ShotDockTab::Regenerate, target.as_deref(), &project, graph);
-                });
-            }
+        }
+        if inspector {
+            workspace_drawer(ctx, "production_shot_dock", |ui| {
+                self.production_pane(ui, ShotDockTab::Regenerate, shared, target.as_deref(), &project, graph);
+            });
         }
         if (agent || inspector) && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.set_production_dock(if agent { ShotDockTab::Chat } else { ShotDockTab::Regenerate }, false);
+            let tab = if shared { self.ui.active_dock } else if agent { ShotDockTab::Chat } else { ShotDockTab::Regenerate };
+            self.set_production_dock(tab, false);
         }
     }
 
-    fn production_pane(&mut self, ui: &mut egui::Ui, tab: ShotDockTab, target: Option<&str>, project: &str, graph: bool) {
+    fn production_pane(&mut self, ui: &mut egui::Ui, mut tab: ShotDockTab, shared: bool, target: Option<&str>, project: &str, graph: bool) {
             let mut close = false;
             ui.horizontal(|ui| {
-                ui.strong(match tab {
-                    ShotDockTab::Chat => "Agent",
-                    ShotDockTab::Regenerate => "Inspector",
-                });
+                if shared {
+                    for (mode, label) in [(ShotDockTab::Regenerate, "Inspector"), (ShotDockTab::Chat, "Agent")] {
+                        if control_chip(ui, label, self.ui.active_dock == mode).clicked() {
+                            self.ui.active_dock = mode;
+                        }
+                    }
+                    tab = self.ui.active_dock;
+                } else {
+                    ui.strong(match tab {
+                        ShotDockTab::Chat => "Agent",
+                        ShotDockTab::Regenerate => "Inspector",
+                    });
+                }
                 if tab == ShotDockTab::Regenerate
                     && self.ui.parked_regen.keys().any(|(p, s, _)| p == project && target == Some(s.as_str()))
                 {
@@ -1494,9 +1525,6 @@ impl App {
         } else {
             self.page
         };
-        if !self.ui.settings_open && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::I)) {
-            self.toggle_inspector(width);
-        }
         egui::TopBottomPanel::top("header")
             .exact_height(44.)
             .frame(
@@ -3994,7 +4022,7 @@ impl App {
             ui.menu_button("More", |ui| {
                 if ui.button("Standalone generator").clicked() {
                     self.page = Page::Generate;
-                    self.show_inspector = Some(true);
+                    self.open_production_details();
                     ui.close_menu();
                 }
                 if ui.button("Prompt library").clicked() {
@@ -4034,13 +4062,10 @@ impl App {
         ui.add_space(8.);
         ui.label(
             RichText::new(format!(
-                "{} scenes / {} shots / {:.1} seconds",
-                scenes
-                    .iter()
-                    .filter(|scene| self.selected_scene.as_ref().is_none_or(|id|id==&scene.id))
-                    .count(),
-                shots.len(),
-                shots.iter().map(|s| s.duration).sum::<f32>()
+                "{} / {} / {:.1} seconds",
+                board_count(scenes.iter().filter(|scene| self.selected_scene.as_ref().is_none_or(|id| id == &scene.id)).count(), "scene"),
+                board_count(shots.len(), "shot"),
+                shots.iter().fold(0., |total, shot| total + shot.duration)
             ))
             .size(13.)
             .color(MUTED),
@@ -4074,8 +4099,7 @@ impl App {
                             .size(15.)
                             .strong(),
                         );
-                        if ui
-                            .small_button("Drafts")
+                        if control_button(ui, "Drafts")
                             .on_hover_text(
                                 "Compare alternate scene and shot writing without changing the cut",
                             )
@@ -4092,9 +4116,9 @@ impl App {
                         }
                         ui.label(
                             RichText::new(format!(
-                                "{} shots  ·  {:.1} s",
-                                group.len(),
-                                group.iter().map(|shot| shot.duration).sum::<f32>()
+                                "{}  ·  {:.1} s",
+                                board_count(group.len(), "shot"),
+                                group.iter().fold(0., |total, shot| total + shot.duration)
                             ))
                             .size(12.)
                             .color(MUTED),
@@ -4135,6 +4159,10 @@ impl App {
                 }
             });
     }
+}
+
+fn board_count(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
 pub(super) fn graph_header(ui: &mut egui::Ui, full_bleed: bool, contents: impl FnOnce(&mut egui::Ui)) {
@@ -4457,6 +4485,71 @@ mod production_tests {
         assert!(app.show_inspector == Some(false) && app.ui.agent_open);
         app.open_production_details();
         assert!(app.show_inspector == Some(true));
+    }
+
+    #[test]
+    fn opening_a_concept_activates_the_shared_inspector_without_closing_agent() {
+        let (_dir, _ctx, mut app) = fixture();
+        let id = app.pm().add_concept(ConceptKind::Character);
+        app.open_production_details();
+        app.set_production_dock(ShotDockTab::Chat, true);
+        assert!(app.ui.active_dock == ShotDockTab::Chat);
+
+        app.open_concept_editor(&id);
+
+        assert_eq!(app.selected.as_deref(), Some(id.as_str()));
+        assert!(app.ui.active_dock == ShotDockTab::Regenerate);
+        assert!(app.show_inspector == Some(true) && app.ui.agent_open);
+    }
+
+    #[test]
+    fn empty_scene_counts_start_at_positive_zero() {
+        let (_dir, ctx, mut app) = fixture();
+        app.add_scene();
+        let frame = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.storyboard_board(ui));
+        });
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text() == "1 scene / 0 shots / 0.0 seconds")));
+    }
+
+    #[test]
+    fn compact_dock_keeps_actions_in_view_and_preserves_the_shot_draft() {
+        let (_dir, ctx, mut app) = fixture();
+        install_style(&ctx);
+        app.add_shot();
+        app.set_production_dock(ShotDockTab::Chat, true);
+        app.stage_shot_generation(0, Kind::Video);
+        app.prompt = "An unfinished draft".into();
+        let draw = |app: &mut App, width, height| {
+            let mut labels = Vec::new();
+            for _ in 0..2 {
+                let frame = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height))),
+                    ..Default::default()
+                }, |ctx| {
+                    app.header(ctx);
+                    app.inspector(ctx);
+                });
+                labels = frame.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if s.clip_rect.contains_rect(t.visual_bounding_rect()) =>
+                        Some(t.galley.text().to_owned()),
+                    _ => None,
+                }).collect();
+            }
+            labels
+        };
+        for (width, height) in [(1024., 640.), (800., 540.), (1280., 800.)] {
+            let labels = draw(&mut app, width, height);
+            assert!(labels.iter().any(|s| s == "Generate new take"), "{labels:?}");
+            app.ui.active_dock = ShotDockTab::Chat;
+            let labels = draw(&mut app, width, height);
+            assert!(labels.iter().any(|s| s == "Send"), "{labels:?}");
+            app.open_production_details();
+            assert_eq!(app.prompt, "An unfinished draft");
+        }
+        let wide = draw(&mut app, 1440., 900.);
+        assert!(wide.iter().any(|s| s == "Send") && wide.iter().any(|s| s == "Generate new take"));
     }
 
     #[test]
