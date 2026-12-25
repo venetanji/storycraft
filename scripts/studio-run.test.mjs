@@ -55,6 +55,23 @@ test('reconcile one whole run in one Studio call and record only changed node re
   assert.equal(f.reads.length,3);
 });
 
+test('a generated sheet and its previously waiting dependent reconcile from the original approval', async () => {
+  const f = fixture();
+  const quote = f.params.approved_quote;
+  quote.waiting = quote.detail.waiting = 1;
+  quote.steps[0] = {key:'ref:sheet',state:'pending'};
+  quote.steps[1].state = 'waiting';
+  quote.detail.steps = structuredClone(quote.steps);
+  f.reply.run.steps[0] = {key:'ref:sheet',state:'ready',requestId:'sheet-request',outputIds:['sheet-asset']};
+
+  const result = await f.run();
+  assert.deepEqual(result.recorded_node_ids,['ref','deck','shore']);
+  assert.deepEqual(f.writes[0].outputs,[{assetId:'sheet-asset',kind:'sheet',nodeId:'ref',requestId:'sheet-request'}]);
+  assert.equal(result.continuation,'not_needed');
+  assert.deepEqual((await f.run()).recorded_node_ids,[]);
+  assert.equal(f.writes.length,3);
+});
+
 test('a bad run identity, scope or budget never writes native receipts',async () => {
   for (const change of [
     f => {f.reply.run.id = 'another-run';},

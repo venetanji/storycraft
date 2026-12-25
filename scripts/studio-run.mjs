@@ -59,8 +59,10 @@ export async function reconcileRun(params, {local, withStudio, root}) {
   const {project} = await local('projects.get', {project_id});
   const board = project.id === project_id && project.board_library?.boards.find(b => b.id === canvas_id);
   check(board, 'Load the Studio canvas in this project first.');
-  const {steps, detail, maxCredits} = quote ?? {};
-  check(quote?.projectId === canvas_id && quote.mode === 'all' && quote.waiting === 0 &&
+  const {steps, detail, maxCredits, waiting} = quote ?? {};
+  // Waiting is a snapshot at approval time. Only the verified run reflects current progress.
+  check(quote?.projectId === canvas_id && quote.mode === 'all' &&
+    Number.isSafeInteger(waiting) && waiting >= 0 && waiting === (detail?.waiting ?? 0) &&
     Number.isFinite(maxCredits) && maxCredits >= 0 && maxCredits === detail?.credits &&
     Array.isArray(steps) && steps.length > 0 && steps.length <= 100 &&
     Array.isArray(detail?.steps) && isDeepStrictEqual(keys(steps), keys(detail.steps)),
@@ -70,7 +72,7 @@ export async function reconcileRun(params, {local, withStudio, root}) {
   const expected = keys(steps);
   check(new Set(expected).size === expected.length && targets.length > 0 &&
     targets.every(step => typeof step.key === 'string' &&
-      /:(image|video)$/.test(step.key) && cards.has(step.key.split(':')[0])),
+      /^[^:]+:(image|sheet|video)$/.test(step.key) && cards.has(step.key.split(':')[0])),
   'The saved scope contains unknown or duplicate targets.');
   const criteria = {projectId:canvas_id,runId:run_id};
   const verify = result => {
