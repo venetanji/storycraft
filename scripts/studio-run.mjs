@@ -38,7 +38,12 @@ async function continueScope(call, criteria, run, root, verify) {
   await syncDirectory(path);
   let updated;
   try { updated = verify(await call('resume_canvas_submissions', criteria)); }
-  catch { return {run, continuation:'recovery_required'}; }
+  catch {
+    // Studio can accept some steps before losing the continuation response.
+    try { run = verify(await call('get_canvas_run', criteria)); }
+    catch { /* Preserve the last verified snapshot and the intent. */ }
+    return {run, continuation:'recovery_required'};
+  }
   // Only a verified reply permits another request at this same observed state.
   await unlink(marker);
   await syncDirectory(path);
