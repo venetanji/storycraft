@@ -415,7 +415,7 @@ impl App {
         self.selected = Some(concept_id.into());
         self.selected_edge = None;
         self.link_from = None;
-        self.show_inspector = Some(true);
+        self.open_production_details();
     }
     fn saved_concept_import_review(&mut self, ui: &mut egui::Ui) {
         ui.add_space(12.);

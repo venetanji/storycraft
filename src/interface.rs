@@ -4022,7 +4022,7 @@ impl App {
             ui.menu_button("More", |ui| {
                 if ui.button("Standalone generator").clicked() {
                     self.page = Page::Generate;
-                    self.show_inspector = Some(true);
+                    self.open_production_details();
                     ui.close_menu();
                 }
                 if ui.button("Prompt library").clicked() {
@@ -4485,6 +4485,21 @@ mod production_tests {
         assert!(app.show_inspector == Some(false) && app.ui.agent_open);
         app.open_production_details();
         assert!(app.show_inspector == Some(true));
+    }
+
+    #[test]
+    fn opening_a_concept_activates_the_shared_inspector_without_closing_agent() {
+        let (_dir, _ctx, mut app) = fixture();
+        let id = app.pm().add_concept(ConceptKind::Character);
+        app.open_production_details();
+        app.set_production_dock(ShotDockTab::Chat, true);
+        assert!(app.ui.active_dock == ShotDockTab::Chat);
+
+        app.open_concept_editor(&id);
+
+        assert_eq!(app.selected.as_deref(), Some(id.as_str()));
+        assert!(app.ui.active_dock == ShotDockTab::Regenerate);
+        assert!(app.show_inspector == Some(true) && app.ui.agent_open);
     }
 
     #[test]

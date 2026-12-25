@@ -404,7 +404,7 @@ impl App {
         self.generation_shot = shot;
         self.generation_node = node;
         self.page = Page::Generate;
-        self.show_inspector = Some(true);
+        self.open_production_details();
         self.notice =
             "Prompt prepared with no reference media attached. Generate submits only after review."
                 .into();
@@ -456,7 +456,6 @@ impl App {
             }
         }
         self.page = Page::Storyboard;
-        self.show_inspector = Some(true);
         self.ui.regen = self
             .generation_shot
             .clone()
