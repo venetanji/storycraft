@@ -233,16 +233,7 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
 }
 
 fn sha256(path: &Path) -> Result<String> {
-    let result = Command::new("sha256sum").arg("--").arg(path).output()?;
-    let text = String::from_utf8(result.stdout)?;
-    let digest = text.split_whitespace().next().unwrap_or("");
-    if !result.status.success()
-        || digest.len() != 64
-        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        bail!("Could not fingerprint the reference media");
-    }
-    Ok(digest.to_string())
+    crate::inputs::sha256_file(path, "reference media").map_err(anyhow::Error::msg)
 }
 
 pub fn capture_boundary(shot: &Shot, asset: &Asset, destination: &Path) -> Result<BoundaryResult> {

@@ -3,8 +3,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const WINDOWS_STUDIO: &str = "Studio generation requires the private MCP bridge, which is not enabled in this Windows preview. Local editing is available.";
-
 /// Never broaden the Unix mode. Windows files inherit the user's workspace ACL.
 pub trait PrivateOptions {
     fn private_file(&mut self) -> &mut Self;

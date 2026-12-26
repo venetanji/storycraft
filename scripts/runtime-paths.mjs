@@ -5,7 +5,9 @@ import {fileURLToPath} from 'node:url';
 
 const app=dirname(dirname(fileURLToPath(import.meta.url)));
 export function dataRoot(env=process.env,home=homedir()) {
-  return env.STORYCRAFT_DATA_DIR||env.SHOWCRAFT_DATA_DIR||join(env.XDG_DATA_HOME||join(home,'.local/share'),'storycraft');
+  return env.STORYCRAFT_DATA_DIR||env.SHOWCRAFT_DATA_DIR||
+    (process.platform === 'win32' && env.APPDATA && join(env.APPDATA,'local','storycraft','data')) ||
+    join(env.XDG_DATA_HOME||join(home,'.local/share'),'storycraft');
 }
 function packageDirectory(name,version) {
   const cache=join(homedir(),'.npm/_npx');

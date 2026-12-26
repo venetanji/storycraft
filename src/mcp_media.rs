@@ -54,9 +54,16 @@ fn open_import_source(path: &Path) -> Result<File, String> {
         .open(path)
         .map_err(|e| e.to_string())
 }
-#[cfg(not(unix))]
-fn open_import_source(_: &Path) -> Result<File, String> {
-    Err("Studio import requires the private Unix MCP bridge.".into())
+#[cfg(windows)]
+fn open_import_source(path: &Path) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| e.to_string())
 }
 
 fn import_from_roots(
@@ -151,6 +158,7 @@ fn import_from_roots(
         }
     }
     fs::remove_file(&temporary.0).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
     File::open(&assets)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| error.to_string())?;
@@ -184,23 +192,11 @@ fn check_size(metadata: &fs::Metadata, expected_bytes: u64) -> Result<(), String
 }
 
 fn check_digest(path: &Path, expected: &str) -> Result<String, String> {
-    let output = Command::new("sha256sum")
-        .arg("--")
-        .arg(path)
-        .output()
-        .map_err(|error| format!("Could not fingerprint the output: {error}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let digest = text.split_whitespace().next().unwrap_or("");
-    if !output.status.success()
-        || digest.len() != 64
-        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err("Could not fingerprint the output".into());
-    }
+    let digest = crate::inputs::sha256_file(path, "output")?;
     if !digest.eq_ignore_ascii_case(expected) {
         return Err("The output SHA-256 does not match its receipt".into());
     }
-    Ok(digest.to_ascii_lowercase())
+    Ok(digest)
 }
 
 fn validate_media(path: &Path, kind: &Kind) -> Result<(&'static str, Option<VideoInfo>), String> {
@@ -840,4 +836,30 @@ mod tests {
         assert!(import(root.path(), &source, Kind::Video).is_err());
         assert!(files(root.path()).is_empty());
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn private_bridge_verifies_and_reimports_windows_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("reference image.png");
+    image::RgbImage::new(2, 2).save(&source).unwrap();
+    let data = fs::read(&source).unwrap();
+    let digest = crate::inputs::sha256_bytes(&data);
+    let key = Uuid::new_v4().to_string();
+    let import = |hash: &str| {
+        import_from_roots(
+            dir.path(),
+            &source,
+            hash,
+            data.len() as u64,
+            &Kind::Image,
+            &key,
+            dir.path(),
+        )
+    };
+    assert!(import(&"0".repeat(64)).is_err());
+    let first = import(&digest).unwrap();
+    assert_eq!(fs::read(&first.path).unwrap(), data);
+    assert_eq!(import(&digest).unwrap().path, first.path);
 }

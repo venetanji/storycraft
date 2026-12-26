@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 #[cfg(unix)]
 use std::os::unix::{
     fs::{FileTypeExt, MetadataExt, PermissionsExt},
-    net::{UnixListener, UnixStream},
+    net::UnixListener,
 };
 use std::{
     collections::BTreeMap,
@@ -12,7 +12,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -41,17 +41,16 @@ pub struct ControlCall {
     deadline: Instant,
 }
 
-// There is deliberately no unauthenticated fallback listener.
 #[cfg(windows)]
-pub struct Controller {
-    journal: Journal,
-}
+mod windows;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as ControlStream;
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 #[cfg(windows)]
-impl Controller {
-    pub fn start(_: &Path, _: ui_channel::Sender<Event>) -> Result<Self, String> {
-        Err("This Windows preview supports local editing; Studio requires the private Unix MCP bridge.".into())
-    }
-}
+pub use windows::Controller;
+#[cfg(windows)]
+use windows::Pipe as ControlStream;
 #[cfg(unix)]
 pub struct Controller {
     path: PathBuf,
@@ -193,7 +192,7 @@ impl Controller {
                                 }
                             }
                             let _permit = Permit(clients);
-                            serve_client(stream, tx, &stopping);
+                            serve_client(&mut stream, tx, &stopping);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -233,8 +232,7 @@ fn socket_identity(path: &Path) -> Option<(u64, u64)> {
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({"id":id,"error":{"code":code,"message":message}})
 }
-#[cfg(unix)]
-fn write_frame(stream: &mut UnixStream, value: &Value) -> Result<(), String> {
+fn write_frame(stream: &mut ControlStream, value: &Value) -> Result<(), String> {
     stream
         .set_write_timeout(Some(REQUEST_TIMEOUT))
         .map_err(|e| e.to_string())?;
@@ -250,8 +248,7 @@ fn write_frame(stream: &mut UnixStream, value: &Value) -> Result<(), String> {
     bytes.push(b'\n');
     stream.write_all(&bytes).map_err(|e| e.to_string())
 }
-#[cfg(unix)]
-fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
+fn read_request(stream: &mut ControlStream) -> Result<Request, String> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -292,12 +289,11 @@ fn read_request(stream: &mut UnixStream) -> Result<Request, String> {
     }
     Ok(request)
 }
-#[cfg(unix)]
-fn serve_client(mut stream: UnixStream, tx: ui_channel::Sender<Event>, stop: &AtomicBool) {
-    let request = match read_request(&mut stream) {
+fn serve_client(stream: &mut ControlStream, tx: ui_channel::Sender<Event>, stop: &AtomicBool) {
+    let request = match read_request(stream) {
         Ok(request) => request,
         Err(error) => {
-            let _ = write_frame(&mut stream, &rpc_error(Value::Null, -32600, &error));
+            let _ = write_frame(stream, &rpc_error(Value::Null, -32600, &error));
             return;
         }
     };
@@ -318,7 +314,7 @@ fn serve_client(mut stream: UnixStream, tx: ui_channel::Sender<Event>, stop: &At
         .is_err()
     {
         let _ = write_frame(
-            &mut stream,
+            stream,
             &rpc_error(id, -32001, "Storycraft document owner stopped"),
         );
         return;
@@ -329,7 +325,7 @@ fn serve_client(mut stream: UnixStream, tx: ui_channel::Sender<Event>, stop: &At
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             let _ = write_frame(
-                &mut stream,
+                stream,
                 &rpc_error(
                     id,
                     -32001,
@@ -340,13 +336,13 @@ fn serve_client(mut stream: UnixStream, tx: ui_channel::Sender<Event>, stop: &At
         };
         match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(value) => {
-                let _ = write_frame(&mut stream, &value);
+                let _ = write_frame(stream, &value);
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => {
                 let _ = write_frame(
-                    &mut stream,
+                    stream,
                     &rpc_error(id, -32001, "Control response channel closed"),
                 );
                 return;
@@ -429,9 +425,11 @@ impl Journal {
             file.write_all(&bytes).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             fs::rename(&temp, &self.path).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
             File::open(self.path.parent().unwrap())
                 .and_then(|f| f.sync_all())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            Ok::<(), String>(())
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -944,34 +942,8 @@ fn string(params: &Value, key: &str) -> Result<String, String> {
     Ok(value.into())
 }
 pub(super) fn fingerprint(params: &Value) -> Result<String, String> {
-    use std::process::{Command, Stdio};
     let bytes = serde_json::to_vec(params).map_err(|e| e.to_string())?;
-    let mut child = Command::new("sha256sum")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    child
-        .stdin
-        .take()
-        .ok_or("Cannot open fingerprint input")?
-        .write_all(&bytes)
-        .map_err(|e| e.to_string())?;
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    let digest = String::from_utf8(output.stdout)
-        .map_err(|e| e.to_string())?
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
-    if !output.status.success()
-        || digest.len() != 64
-        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err("Cannot fingerprint control operation".into());
-    }
-    Ok(digest)
+    Ok(crate::inputs::sha256_bytes(&bytes))
 }
 fn boolean(params: &Value, key: &str, default: bool) -> Result<bool, String> {
     match params.get(key) {
@@ -1744,6 +1716,7 @@ fn import_asset(project: &mut Project, params: &Value, root: &Path) -> Result<Va
         }
         to.sync_all().map_err(|e| e.to_string())?;
         fs::rename(&temp, &destination).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
         File::open(&assets)
             .and_then(|directory| directory.sync_all())
             .map_err(|e| e.to_string())?;
@@ -1783,6 +1756,7 @@ fn import_asset(project: &mut Project, params: &Value, root: &Path) -> Result<Va
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn navigate_focuses_the_exact_concept_without_editing_the_project() {

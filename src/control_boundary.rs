@@ -172,6 +172,7 @@ impl BoundaryState {
             file.write_all(&bytes)?;
             file.sync_all()?;
             fs::rename(&temporary, root.join("control-boundaries.json"))?;
+            #[cfg(unix)]
             File::open(root)?.sync_all()?;
             Ok::<_, anyhow::Error>(())
         })();

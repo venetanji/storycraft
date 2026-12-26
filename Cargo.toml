@@ -4,6 +4,7 @@ version = "0.0.1-rc3"
 edition = "2021"
 
 [dependencies]
+ring = "0.17"
 eframe = "0.31"
 egui_extras = { version = "0.31", features = ["all_loaders"] }
 egui_commonmark = { version = "0.20", default-features = false }
@@ -32,3 +33,6 @@ tempfile = "3"
 raw-window-handle = "0.6"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }

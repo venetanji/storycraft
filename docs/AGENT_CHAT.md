@@ -21,7 +21,7 @@ request.
 
 ## External MCP
 
-Choose **External MCP** in **Settings → Agent** to continue in your separately configured agent. **Copy shot context** copies the inspected text snapshot, without an embedded composer or send. The existing private local [Storycraft MCP setup](../README.md#mcp-and-automation) is separate from Codex chat. On Windows, the Unix bridge isn’t available; the snapshot can still be copied manually. Studio generation still requires an agent with the proper BFL Studio connection and does not happen in the discussion drawer.
+Choose **External MCP** in **Settings → Agent** to continue in your separately configured agent. **Copy shot context** copies the inspected text snapshot, without an embedded composer or send. The existing private local [Storycraft MCP setup](../README.md#mcp-and-automation) is separate from Codex chat. Windows source builds use a private named pipe for this connection. Studio generation still requires an agent with the proper BFL Studio connection and does not happen in the discussion drawer.
 
 ## Custom Responses API
 

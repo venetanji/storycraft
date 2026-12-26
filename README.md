@@ -32,7 +32,7 @@ The two icons at the right of Production switch the same drawer between **Agent*
 ## MCP and automation
 
 - [Agent chat](docs/AGENT_CHAT.md): configure embedded Codex chat, a trusted Responses API endpoint, or an external MCP agent. Review the shot context before sending it.
-- [Studio MCP](docs/STUDIO-MCP.md): configure image and video generation through an authenticated Studio connection. The read-only model catalog in **Settings → Agent** does not grant generation access. Windows is a local editor preview without the private Unix MCP bridge.
+- [Studio MCP](docs/STUDIO-MCP.md): configure image and video generation through an authenticated Studio connection. The read-only model catalog in **Settings → Agent** does not grant generation access. Windows source builds use a private local named pipe. See [Windows setup](docs/DESKTOP_PREVIEWS.md).
 - [Production through Storycraft MCP](docs/MCP-WORKFLOW.md) and [batch generation](docs/BATCH-GENERATION.md): inspect exact references, review and submit bounded batches, and recover saved operations instead of resubmitting them.
 - [Prompt authoring](docs/PROMPT-AUTHORING.md): read this before preparing production prompts or changing their compilation.
 
