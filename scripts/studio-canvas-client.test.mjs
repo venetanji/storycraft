@@ -1,3 +1,4 @@
+import './fixtures/windows-codex.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,chmod,rm} from 'node:fs/promises';
@@ -76,7 +77,7 @@ test('authentication, discovery and transport failures stop catalog waits immedi
 
 test('the stdio client waits for its scoped catalog before invoking work once',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'storycraft-catalog-ready-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:10}));
   const log=join(dir,'rpc.jsonl'),binary=join(dir,'codex');
   await writeFile(binary,`#!${process.execPath}
 import {appendFileSync} from 'node:fs';
@@ -101,7 +102,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   const names=['PATH','STORYCRAFT_STUDIO_CWD','STORYCRAFT_CATALOG_FIXTURE_LOG'];
   const before=Object.fromEntries(names.map(name=>[name,process.env[name]]));
   t.after(()=>{for(const name of names)if(before[name]===undefined)delete process.env[name];else process.env[name]=before[name];});
-  process.env.PATH=dir+':'+process.env.PATH;
+  if (process.platform !== 'win32') process.env.PATH=dir+':'+process.env.PATH;
   process.env.STORYCRAFT_STUDIO_CWD=dir;
   process.env.STORYCRAFT_CATALOG_FIXTURE_LOG=log;
   let works=0;
@@ -118,7 +119,7 @@ createInterface({input:process.stdin}).on('line',line=>{
 
 test('Studio sign-in uses the project thread and waits for its refreshed tool catalog',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'storycraft-project-oauth-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:10}));
   const server='bfl-studio-canvas',threadId='project-thread',tools=['get_asset'];
   const scopes='models:read library:read media:preview media:download generations:read generations:prepare generations:submit generations:run canvas:read canvas:write canvas:run';
   const url=new URL('https://bfl-studio.preview.bfl.ai/oauth/authorize');
@@ -179,7 +180,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await chmod(binary,0o700);
   const before={PATH:process.env.PATH,STORYCRAFT_STUDIO_CWD:process.env.STORYCRAFT_STUDIO_CWD};
   t.after(()=>{for(const [key,value] of Object.entries(before))if(value===undefined)delete process.env[key];else process.env[key]=value;});
-  process.env.PATH=dir+':'+process.env.PATH;
+  if (process.platform !== 'win32') process.env.PATH=dir+':'+process.env.PATH;
   process.env.STORYCRAFT_STUDIO_CWD=dir;
   const authorizationLinks=[];
   const result=await withStudioCanvas(server,async call=>{
@@ -192,7 +193,7 @@ createInterface({input:process.stdin}).on('line',line=>{
 
 test('a client exit between catalog reads rejects without waiting on a new RPC timeout',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'storycraft-catalog-exit-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:10}));
   const binary=join(dir,'codex');
   await writeFile(binary,`#!${process.execPath}
 import {createInterface} from 'node:readline';
@@ -210,7 +211,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   await chmod(binary,0o700);
   const before={PATH:process.env.PATH,STORYCRAFT_STUDIO_CWD:process.env.STORYCRAFT_STUDIO_CWD};
   t.after(()=>{for(const [key,value] of Object.entries(before))if(value===undefined)delete process.env[key];else process.env[key]=value;});
-  process.env.PATH=dir+':'+process.env.PATH;
+  if (process.platform !== 'win32') process.env.PATH=dir+':'+process.env.PATH;
   process.env.STORYCRAFT_STUDIO_CWD=dir;
   const start=Date.now();
   await assert.rejects(withStudioCanvas('fixture',()=>assert.fail('work ran after disconnect'),{tools:['read_canvas']}),
@@ -221,7 +222,7 @@ createInterface({input:process.stdin}).on('line',line=>{
 for(const paidTool of ['run_canvas','resume_canvas_submissions'])
 test(`${paidTool} waits past the general RPC deadline without dispatching again`,async t=>{
   const dir=await mkdtemp(join(tmpdir(),'storycraft-run-receipt-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:10}));
   const binary=join(dir,'codex'),log=join(dir,'tools.jsonl');
   await writeFile(binary,`#!${process.execPath}
 import {appendFileSync} from 'node:fs';
@@ -246,7 +247,7 @@ createInterface({input:process.stdin}).on('line',line=>{
   const names=['PATH','STORYCRAFT_STUDIO_CWD',override];
   const before=Object.fromEntries(names.map(name=>[name,process.env[name]]));
   t.after(()=>{for(const name of names)if(before[name]===undefined)delete process.env[name];else process.env[name]=before[name];});
-  process.env.PATH=dir+':'+process.env.PATH;
+  if (process.platform !== 'win32') process.env.PATH=dir+':'+process.env.PATH;
   process.env.STORYCRAFT_STUDIO_CWD=dir;
   t.mock.timers.enable({apis:['setTimeout']});
   const tools=[paidTool,'read_canvas'];

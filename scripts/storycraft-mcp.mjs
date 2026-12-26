@@ -12,13 +12,22 @@ import {dataRoot,mcpSdkDirectory} from './runtime-paths.mjs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 const MAX_REQUEST = 256 * 1024;
 const MAX_RESPONSE = 16 * 1024 * 1024;
 export const defaultSocket = () => process.env.STORYCRAFT_SOCKET || join(dataRoot(), 'storycraft.sock');
+
+function controlEndpoint(socketPath) {
+  if (process.platform !== 'win32') return resolve(socketPath);
+  const token = readFileSync(resolve(socketPath), 'utf8');
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(token)) {
+    throw new Error('Invalid Storycraft endpoint');
+  }
+  return '\\\\.\\pipe\\storycraft-' + token;
+}
 
 export function command(method, params = {}, socketPath = defaultSocket()) {
   const libraryCommand = libraryCommands.get(method);
@@ -101,7 +110,7 @@ export function command(method, params = {}, socketPath = defaultSocket()) {
     let request;
     try { request = JSON.stringify({ id, method, params }); } catch (error) { rejectCall(error); return; }
     if (Buffer.byteLength(request) > MAX_REQUEST) { rejectCall(new Error('Control request exceeds 256 KiB')); return; }
-    const socket = net.createConnection({ path: resolve(socketPath) });
+    const socket = net.createConnection({ path: controlEndpoint(socketPath) });
     let received = Buffer.alloc(0);
     let finished = false;
     const finish = (error, result) => {

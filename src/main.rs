@@ -834,9 +834,6 @@ impl App {
         Ok(token)
     }
     fn queue_prepared(&mut self, prepared: PreparedGeneration, desktop: bool) -> Result<String, String> {
-        if cfg!(windows) && prepared.backend == Backend::BflStudio {
-            return Err(platform::WINDOWS_STUDIO.into());
-        }
         if prepared.backend != self.w.backend
             || (prepared.backend == Backend::Easel && prepared.base != self.w.easel)
         {
@@ -1658,9 +1655,6 @@ impl App {
                     ui.selectable_value(&mut self.w.backend, Backend::Easel, "Easel");
                 });
         });
-        if cfg!(windows) {
-            ui.small(platform::WINDOWS_STUDIO);
-        }
         if previous != self.w.backend {
             self.models.clear();
             self.model = self.w.backend.default_model(&self.kind).into();

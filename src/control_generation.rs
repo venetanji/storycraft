@@ -420,6 +420,7 @@ impl GenerationState {
             file.write_all(&serde_json::to_vec(self)?)?;
             file.sync_all()?;
             std::fs::rename(&temp, &path)?;
+            #[cfg(unix)]
             std::fs::File::open(root)?.sync_all()?;
             Ok::<_, anyhow::Error>(())
         })();

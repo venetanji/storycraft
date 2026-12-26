@@ -101,25 +101,7 @@ impl Api {
         };
         let bytes = tokio::fs::read(path).await?;
         if let Some(expected) = expected {
-            use tokio::io::AsyncWriteExt;
-            let mut child = tokio::process::Command::new("sha256sum")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| anyhow!("Could not verify the reference image"))?;
-            stdin.write_all(&bytes).await?;
-            drop(stdin);
-            let result = child.wait_with_output().await?;
-            if !result.status.success()
-                || String::from_utf8_lossy(&result.stdout)
-                    .split_whitespace()
-                    .next()
-                    != Some(expected)
-            {
+            if crate::inputs::sha256_bytes(&bytes) != expected {
                 bail!("The reference image changed after review. Review the generation again.");
             }
         }

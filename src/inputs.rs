@@ -668,20 +668,32 @@ pub fn freeze_files(root: &Path, inputs: &mut CompiledInputs) -> Result<(), Stri
 }
 
 pub(crate) fn sha256_file(path: &Path, name: &str) -> Result<String, String> {
-    let output = Command::new("sha256sum")
-        .arg("--")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("Could not fingerprint {name}: {e}"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let digest = text.split_whitespace().next().unwrap_or("");
-    if !output.status.success()
-        || digest.len() != 64
-        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(format!("Could not fingerprint {name}."));
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Could not open {name}: {e}"))?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0; 65536];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buffer)
+            .map_err(|e| format!("Could not fingerprint {name}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buffer[..n]);
     }
-    Ok(digest.to_ascii_lowercase())
+    Ok(hex_digest(digest.finish()))
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
+    hex_digest(ring::digest::digest(&ring::digest::SHA256, bytes))
+}
+
+fn hex_digest(digest: ring::digest::Digest) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    hex
 }
 
 fn validate_media_reference(path: &Path, kind: &Kind, extension: &str) -> Result<(), String> {

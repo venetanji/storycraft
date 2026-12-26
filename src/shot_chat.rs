@@ -1048,9 +1048,7 @@ impl App {
         }
         if self.chat.mode == Mode::External {
             ui.small("Use a separately connected agent. Storycraft does not create a chat connection or send text in this mode.");
-            ui.small(if cfg!(windows) {
-                platform::WINDOWS_STUDIO
-            } else if self.controller.is_some() {
+            ui.small(if self.controller.is_some() {
                 "Private local MCP bridge ready for a separately configured agent."
             } else {
                 "Private local MCP bridge is unavailable in this workspace."
@@ -1235,7 +1233,7 @@ impl App {
         ui.separator();
         if self.chat.mode == Mode::External {
             ui.label("External MCP");
-            ui.small(if cfg!(windows){platform::WINDOWS_STUDIO}else if self.controller.is_some(){"Connect your external agent to the private Storycraft MCP bridge. This drawer does not send messages."}else{"Private local bridge unavailable. You can still copy this snapshot manually."});
+            ui.small(if self.controller.is_some(){"Connect your external agent to the private Storycraft MCP bridge. This drawer does not send messages."}else{"Private local bridge unavailable. You can still copy this snapshot manually."});
             if interface::control_button(ui, "Open Settings → Agent").clicked() {
                 self.open_agent_settings();
             }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -8,9 +9,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { agentTool, command, tools } from './storycraft-mcp.mjs';
 import { mcpSdkDirectory } from './runtime-paths.mjs';
 
+const fixtureArgs = process.platform === 'win32'
+  ? ['--import', new URL('./fixtures/windows-codex.mjs', import.meta.url).href] : [];
+
 async function fixture(run, project, handler) {
   const dir = await mkdtemp(join(tmpdir(), 'storycraft-mcp-'));
   const socket = join(dir, 'control.sock');
+  let endpoint = socket;
+  if (process.platform === 'win32') {
+    const token = randomUUID();
+    await writeFile(socket, token);
+    endpoint = '\\\\.\\pipe\\storycraft-' + token;
+  }
   const requests = [];
   const server = net.createServer(stream => {
     let bytes = '';
@@ -27,7 +37,7 @@ async function fixture(run, project, handler) {
       stream.end(JSON.stringify({ id: request.id, result }) + '\n');
     });
   });
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve); });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(endpoint, resolve); });
   try { await run(socket, requests); } finally { await new Promise(resolve => server.close(resolve)); await rm(dir, { recursive: true, force: true }); }
 }
 
@@ -198,7 +208,7 @@ lines.on('line',line=>{
   await fixture(async(socket,requests)=>{
     const client=new Client({name:'packaged-bulk-qa',version:'1'});
     try {
-      await client.connect(new StdioClientTransport({command:process.execPath,args:[join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_DATA_DIR:workspace,STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'}));
+      await client.connect(new StdioClientTransport({command:process.execPath,args:[...fixtureArgs,join(scripts,'storycraft-mcp.mjs'),'--socket',socket],env:{...process.env,FIXTURE_BIN:bin,PATH:process.platform==='win32'?process.env.PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_DATA_DIR:workspace,STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'}));
       const tools=await client.listTools();assert.ok(tools.tools.some(t=>t.name==='storycraft_canvas_inspect'));
       assert.ok(tools.tools.some(t=>t.name==='storycraft_library_upload_batch'));
       const reused=await client.callTool({name:'storycraft_library_upload_batch',arguments:{project_id:'project',items:[item]}});
@@ -290,8 +300,8 @@ createInterface({input:process.stdin}).on('line',line=>{
   await fixture(async(socket,requests)=>{
     let client=new Client({name:'resume-sdk-qa',version:'1'});
     const transport=()=>new StdioClientTransport({command:process.execPath,
-      args:[fileURLToPath(new URL('./storycraft-mcp.mjs',import.meta.url)),'--socket',socket],
-      env:{...process.env,PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,
+      args:[...fixtureArgs,fileURLToPath(new URL('./storycraft-mcp.mjs',import.meta.url)),'--socket',socket],
+      env:{...process.env,FIXTURE_BIN:bin,PATH:process.platform==='win32'?process.env.PATH:bin+':'+process.env.PATH,FIXTURE_DATA:data,FIXTURE_LOG:log,
         STORYCRAFT_CANVAS_SERVER:'fixture',STORYCRAFT_DATA_DIR:dir,STORYCRAFT_MCP_SDK:sdk},stderr:'pipe'});
     try {
       await client.connect(transport());

@@ -299,11 +299,7 @@ impl App {
                         job.status_label()
                     ));
                 } else if blocked {
-                    ui.label(if cfg!(windows) {
-                        platform::WINDOWS_STUDIO
-                    } else {
-                        "The private MCP bridge is unavailable. No Studio request can be queued."
-                    });
+                    ui.label("The private MCP bridge is unavailable. No Studio request can be queued.");
                 } else {
                     ui.small(if self.w.backend==Backend::BflStudio{"Storycraft submits these reviewed inputs through Studio and checks the resulting take."}else{"Submits these inputs once to Easel. Existing video cuts keep their trim."});
                 }

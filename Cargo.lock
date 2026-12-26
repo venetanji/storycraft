@@ -3703,6 +3703,7 @@ dependencies = [
  "raw-window-handle",
  "reqwest",
  "rfd",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3713,6 +3714,7 @@ dependencies = [
  "uuid",
  "wayland-client",
  "wayland-protocols",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

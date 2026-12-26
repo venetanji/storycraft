@@ -134,10 +134,20 @@ test('rejects wrong size, SHA, MIME and an outside-target symlink locally', asyn
   await assert.rejects(libraryUpload({...f.params, bytes:f.params.bytes + 1}, f.deps), /reviewed size/);
   await assert.rejects(libraryUpload({...f.params, sha256:'0'.repeat(64)}, f.deps), /SHA-256/);
   await assert.rejects(libraryUpload({...f.params, mime:'audio/wav'}, f.deps), /signature/);
-  const outside = join(f.dir, 'outside.mp3');
-  const shortcut = join(f.projectMedia, 'shortcut.mp3');
+  // Directory junctions exercise canonical containment on Windows without
+  // requiring administrator privileges or Developer Mode for file symlinks.
+  const outsideDir = join(f.dir, 'outside');
+  await mkdir(outsideDir);
+  const outside = join(outsideDir, 'outside.mp3');
+  const shortcut = process.platform === 'win32'
+    ? join(f.projectMedia, 'shortcut', 'outside.mp3')
+    : join(f.projectMedia, 'shortcut.mp3');
   await writeFile(outside, mp3());
-  await symlink(outside, shortcut);
+  if (process.platform === 'win32') {
+    await symlink(outsideDir, join(f.projectMedia, 'shortcut'), 'junction');
+  } else {
+    await symlink(outside, shortcut);
+  }
   await assert.rejects(libraryUpload({...f.params, path:shortcut}, f.deps), /canonical local file/);
   assert.equal(f.calls.length, 0);
 });
@@ -477,7 +487,7 @@ test('Library download refuses a symlink out of the standard cache', async t => 
   const f = await downloadFixture(t);
   const outside = join(f.deps.root,'elsewhere');
   await mkdir(outside);
-  await symlink(outside,join(f.deps.root,'canvas-media'),'dir');
+  await symlink(outside,join(f.deps.root,'canvas-media'),process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(libraryDownload(f.params,f.deps), /cache must resolve inside/);
   assert.deepEqual(await readdir(outside), []);
   assert.equal(f.calls.length, 0);
